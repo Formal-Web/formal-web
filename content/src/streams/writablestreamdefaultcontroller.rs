@@ -57,6 +57,10 @@ impl StartAlgorithm {
 pub(crate) enum WriteAlgorithm {
     ReturnUndefined,
     JavaScript(SourceMethod),
+    FileSystemWritable {
+        #[ignore_trace]
+        stream_id: u64,
+    },
 }
 
 impl WriteAlgorithm {
@@ -84,6 +88,9 @@ impl WriteAlgorithm {
                     }
                 }
             }
+            Self::FileSystemWritable { stream_id } => {
+                crate::filesystem::writable::write_a_chunk(*stream_id, chunk, ec)
+            }
         }
     }
 }
@@ -93,6 +100,10 @@ impl WriteAlgorithm {
 pub(crate) enum CloseAlgorithm {
     ReturnUndefined,
     JavaScript(SourceMethod),
+    FileSystemWritable {
+        #[ignore_trace]
+        stream_id: u64,
+    },
 }
 
 impl CloseAlgorithm {
@@ -107,6 +118,9 @@ impl CloseAlgorithm {
                     Err(error_value) => rejected_promise(error_value, ec),
                 }
             }
+            Self::FileSystemWritable { stream_id } => {
+                crate::filesystem::writable::close_algorithm(*stream_id, ec)
+            }
         }
     }
 }
@@ -116,6 +130,10 @@ impl CloseAlgorithm {
 pub(crate) enum AbortAlgorithm {
     ReturnUndefined,
     JavaScript(SourceMethod),
+    FileSystemWritable {
+        #[ignore_trace]
+        stream_id: u64,
+    },
 }
 
 impl AbortAlgorithm {
@@ -133,6 +151,9 @@ impl AbortAlgorithm {
                     Ok(value) => promise_from_value(value, ec),
                     Err(error_value) => rejected_promise(error_value, ec),
                 }
+            }
+            Self::FileSystemWritable { stream_id } => {
+                crate::filesystem::writable::abort_algorithm(*stream_id, reason, ec)
             }
         }
     }
@@ -330,6 +351,16 @@ impl WritableStreamDefaultController {
     ) -> Completion<AbortAlgorithm, Types> {
         self.abort_algorithm.get(ec).ok_or_else(|| {
             ec.new_type_error("WritableStreamDefaultController is missing its abort algorithm")
+        })
+    }
+
+    pub(crate) fn file_system_abort_stream_id(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<Option<u64>, Types> {
+        Ok(match self.abort_algorithm.get(ec) {
+            Some(AbortAlgorithm::FileSystemWritable { stream_id }) => Some(stream_id),
+            _ => None,
         })
     }
 

@@ -8,7 +8,9 @@
 // redirects, timing, and response handover are not implemented; the step notes
 // in `fetch`, `main_fetch`, and `scheme_fetch` mark each gap.
 //
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use blitz_traits::net::{Body, Request};
 use data_url::DataUrl;
@@ -24,6 +26,8 @@ use url_crate::Url;
 use uuid::Uuid;
 
 use crate::{LocalContentStateRef, PendingNetworkHandler};
+
+pub(crate) mod response;
 
 /// The header list a fetch carries to the net process or to the embedder.
 /// <https://fetch.spec.whatwg.org/#concept-request-header-list>
@@ -117,6 +121,13 @@ impl InternalFetchRequest {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct BlobUrlContext {
+    pub(crate) store: Rc<RefCell<HashMap<String, crate::fileapi::Blob>>>,
+    pub(crate) content_process: Uuid,
+    pub(crate) storage_key: String,
+}
+
 /// The content-process state needed to start a fetch: the IPC endpoints that
 /// answer it and the table holding the response continuation.
 pub(crate) struct FetchContext<'a> {
@@ -127,6 +138,7 @@ pub(crate) struct FetchContext<'a> {
     pub(crate) network_extension_sender: &'a IpcSender<NetworkRequest>,
     pub(crate) embedder_schemes: &'a HashSet<String>,
     pub(crate) local_state: &'a LocalContentStateRef,
+    pub(crate) blob_url: Option<BlobUrlContext>,
 }
 
 /// <https://fetch.spec.whatwg.org/#concept-fetch>
@@ -278,6 +290,73 @@ fn scheme_fetch(
     // Step 2: Let request be fetchParams’s request.
     // Step 3: Switch on request’s current URL’s scheme and run the associated steps:
     match url.scheme() {
+        "blob" => {
+            // Step 3.1: Let blobURLEntry be request's current URL's blob URL entry.
+            let blob_context = context.blob_url.as_ref();
+            let mut lookup_url = url.clone();
+            lookup_url.set_fragment(None);
+            let blob = blob_context.and_then(|blob_context| {
+                blob_context
+                    .store
+                    .borrow()
+                    .get(lookup_url.as_str())
+                    .cloned()
+            });
+            let blob = match blob {
+                Some(blob) => blob,
+                None => {
+                    log::error!("blob URL fetch failed: no entry for {}", url.as_str());
+                    return context
+                        .content_command_sender
+                        .send(Command::FailDocumentFetch { handler_id })
+                        .map_err(|error| {
+                            format!("failed to deliver a blob URL response: {error}")
+                        });
+                }
+            };
+            let media_type = if blob.media_type().is_empty() {
+                String::from("application/octet-stream")
+            } else {
+                blob.media_type()
+            };
+            if let Some(bytes) = blob.memory_bytes() {
+                return context
+                    .content_command_sender
+                    .send(Command::CompleteDocumentFetch {
+                        handler_id,
+                        response: WireFetchResponse {
+                            final_url: url.to_string(),
+                            status: 200,
+                            content_type: media_type,
+                            body: bytes,
+                        },
+                    })
+                    .map_err(|error| format!("failed to deliver a blob URL response: {error}"));
+            }
+            let Some(blob_context) = blob_context else {
+                log::error!("blob URL fetch failed: blob URL store has no file system context");
+                return context
+                    .content_command_sender
+                    .send(Command::FailDocumentFetch { handler_id })
+                    .map_err(|error| format!("failed to deliver a blob URL response: {error}"));
+            };
+            let request = NetworkRequest::BlobFetch {
+                request_id: Uuid::new_v4(),
+                content_process: blob_context.content_process,
+                storage_key: blob_context.storage_key.clone(),
+                blob: blob.serialized(),
+                final_url: url.to_string(),
+                content_type: media_type,
+                reply_to: ResponseRecipient::ContentProcess {
+                    content_command_sender: context.content_command_sender.clone(),
+                    handler_id,
+                },
+            };
+            context
+                .network_extension_sender
+                .send(request)
+                .map_err(|error| format!("failed to send blob URL read: {error}"))
+        }
         "data" => {
             // Step 3.16: Let dataURLStruct be the result of running the data: URL processor on request’s current URL.
             let data_url_struct = data_url_processor(url);

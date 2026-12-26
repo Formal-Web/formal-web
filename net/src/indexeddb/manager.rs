@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
+use crate::filesystem::FileSystemCopyHandle;
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use ipc_messages::content::{Command, EventLoopId};
 use ipc_messages::indexeddb::{
@@ -58,6 +59,9 @@ enum OpenStep {
 /// The parallel side of an open request (<https://w3c.github.io/IndexedDB/#request-open-request>).
 #[derive(Clone)]
 struct OpenRequest {
+    /// The content process token that made the request.
+    content_process: Uuid,
+
     /// Whether this request opens or deletes a database.
     kind: OpenKind,
 
@@ -99,6 +103,9 @@ struct OpenRequest {
 /// A database connection (<https://w3c.github.io/IndexedDB/#database-connection>).
 #[derive(Clone)]
 struct ConnectionState {
+    /// The content process token that opened this connection.
+    content_process: Uuid,
+
     /// The event loop of the document that opened this connection.
     env: EventLoopId,
 
@@ -130,6 +137,9 @@ enum TransactionWork {
 struct TransactionState {
     /// The transaction's identifier in the parallel state.
     id: IdbStateId,
+
+    /// The content process token owning the connection.
+    content_process: Uuid,
 
     /// Creation order used for transaction scheduling (<https://w3c.github.io/IndexedDB/#transaction-scheduling>).
     order: u64,
@@ -215,8 +225,12 @@ struct RequestState {
 
 /// Commands the net main loop sends to the IndexedDB manager thread.
 pub(crate) enum ManagerCommand {
-    /// One content-to-net Indexed Database message.
-    Request(IndexedDbRequest),
+    /// One content-to-net Indexed Database message, with the net main loop's
+    /// file system ordering sequence.
+    Request {
+        request: IndexedDbRequest,
+        sequence: u64,
+    },
 
     /// Replace the TLA tracer as configured by the user agent.
     SetTracer(TLATracer),
@@ -244,11 +258,15 @@ pub(crate) struct IndexedDbHandle {
 }
 
 impl IndexedDbHandle {
-    pub(crate) fn spawn(root: PathBuf, tracer: TLATracer) -> Self {
+    pub(crate) fn spawn(
+        root: PathBuf,
+        tracer: TLATracer,
+        file_system: Option<FileSystemCopyHandle>,
+    ) -> Self {
         let (sender, receiver) = unbounded::<ManagerCommand>();
         let join = std::thread::Builder::new()
             .name(String::from("idb-manager"))
-            .spawn(move || run_manager(root, tracer, receiver));
+            .spawn(move || run_manager(root, tracer, receiver, file_system));
         match join {
             Ok(join) => Self {
                 sender: Some(sender),
@@ -264,11 +282,11 @@ impl IndexedDbHandle {
         }
     }
 
-    pub(crate) fn handle_request(&self, request: IndexedDbRequest) {
+    pub(crate) fn handle_request(&self, request: IndexedDbRequest, sequence: u64) {
         let Some(sender) = &self.sender else {
             return;
         };
-        if let Err(error) = sender.send(ManagerCommand::Request(request)) {
+        if let Err(error) = sender.send(ManagerCommand::Request { request, sequence }) {
             log::error!("failed to send IndexedDB request to manager thread: {error}");
         }
     }
@@ -323,14 +341,21 @@ impl Drop for IndexedDbHandle {
     }
 }
 
-fn run_manager(root: PathBuf, tracer: TLATracer, receiver: Receiver<ManagerCommand>) {
+fn run_manager(
+    root: PathBuf,
+    tracer: TLATracer,
+    receiver: Receiver<ManagerCommand>,
+    file_system: Option<FileSystemCopyHandle>,
+) {
     let (completion_sender, completion_receiver) = unbounded::<JobCompletion>();
-    let mut manager = IndexedDbManager::new(root, tracer, completion_sender);
+    let mut manager = IndexedDbManager::new(root, tracer, completion_sender, file_system);
     loop {
         select! {
             recv(receiver) -> command => {
                 match command {
-                    Ok(ManagerCommand::Request(request)) => manager.handle_request(request),
+                    Ok(ManagerCommand::Request { request, sequence }) => {
+                        manager.handle_request(request, sequence)
+                    }
                     Ok(ManagerCommand::SetTracer(tracer)) => manager.set_tracer(tracer),
                     Ok(ManagerCommand::RegisterContentProcess(content_process)) => {
                         manager.register_content_process(content_process)
@@ -388,10 +413,18 @@ pub(crate) struct IndexedDbManager {
 
     /// Worker threads executing blocking SQLite work.
     pool: DbThreadPool,
+
+    /// The file system queue, for copying file references on put.
+    file_system: Option<FileSystemCopyHandle>,
 }
 
 impl IndexedDbManager {
-    fn new(root: PathBuf, tracer: TLATracer, completion_sender: Sender<JobCompletion>) -> Self {
+    fn new(
+        root: PathBuf,
+        tracer: TLATracer,
+        completion_sender: Sender<JobCompletion>,
+        file_system: Option<FileSystemCopyHandle>,
+    ) -> Self {
         let pool = DbThreadPool::new(completion_sender);
         Self {
             root,
@@ -405,6 +438,7 @@ impl IndexedDbManager {
             next_transaction_order: 0,
             tracer,
             pool,
+            file_system,
         }
     }
 
@@ -446,18 +480,28 @@ impl IndexedDbManager {
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbfactory-open>
+    #[allow(clippy::too_many_arguments)]
     fn open(
         &mut self,
         env: EventLoopId,
         reply: IdbReplyTarget,
         open_request: u64,
+        content_process: Uuid,
         storage_key: String,
         name: IdbName,
         version: Option<u64>,
     ) {
         // Step 5: Run these steps in parallel:
         // Step 5.1: Let result be the result of opening a database connection, with storageKey, name, version if given and undefined otherwise, and request.
-        self.open_a_database_connection(env, reply, open_request, storage_key, name, version);
+        self.open_a_database_connection(
+            env,
+            reply,
+            open_request,
+            content_process,
+            storage_key,
+            name,
+            version,
+        );
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbfactory-deletedatabase>
@@ -466,16 +510,17 @@ impl IndexedDbManager {
         env: EventLoopId,
         reply: IdbReplyTarget,
         open_request: u64,
+        content_process: Uuid,
         storage_key: String,
         name: IdbName,
     ) {
         // Step 4: Run these steps in parallel:
         // Step 4.1: Let result be the result of deleting a database, with storageKey, name, and request.
-        self.delete_a_database(env, reply, open_request, storage_key, name);
+        self.delete_a_database(env, reply, open_request, content_process, storage_key, name);
     }
 
     /// Routes one content-to-net Indexed Database message into the parallel state.
-    pub(crate) fn handle_request(&mut self, request: IndexedDbRequest) {
+    pub(crate) fn handle_request(&mut self, request: IndexedDbRequest, sequence: u64) {
         match request {
             IndexedDbRequest::ForceCloseDatabaseConnection {
                 factory,
@@ -501,7 +546,15 @@ impl IndexedDbManager {
                     );
                     return;
                 }
-                self.open(env, reply, open_request, storage_key, name, version)
+                self.open(
+                    env,
+                    reply,
+                    open_request,
+                    content_process,
+                    storage_key,
+                    name,
+                    version,
+                )
             }
             IndexedDbRequest::DeleteDatabase {
                 env,
@@ -517,7 +570,7 @@ impl IndexedDbManager {
                     );
                     return;
                 }
-                self.delete_database(env, reply, open_request, storage_key, name)
+                self.delete_database(env, reply, open_request, content_process, storage_key, name)
             }
             IndexedDbRequest::Databases {
                 reply,
@@ -653,7 +706,14 @@ impl IndexedDbManager {
                 transaction,
                 source,
                 operation,
-            } => self.add_to_parallel_request_list(reply, request, transaction, source, operation),
+            } => self.add_to_parallel_request_list(
+                reply,
+                request,
+                transaction,
+                source,
+                operation,
+                sequence,
+            ),
             IndexedDbRequest::CommitTransaction {
                 reply, transaction, ..
             } => self.begin_commit_a_transaction(reply, transaction),
@@ -704,17 +764,20 @@ impl IndexedDbManager {
     }
 
     /// <https://w3c.github.io/IndexedDB/#open-a-database-connection>
+    #[allow(clippy::too_many_arguments)]
     fn open_a_database_connection(
         &mut self,
         env: EventLoopId,
         reply: IdbReplyTarget,
         open_request: u64,
+        content_process: Uuid,
         storage_key: String,
         name: IdbName,
         version: Option<u64>,
     ) {
         let id = IdbStateId::new(reply.factory, open_request);
         let request = OpenRequest {
+            content_process,
             kind: OpenKind::Open,
             storage_key,
             name,
@@ -741,11 +804,13 @@ impl IndexedDbManager {
         env: EventLoopId,
         reply: IdbReplyTarget,
         open_request: u64,
+        content_process: Uuid,
         storage_key: String,
         name: IdbName,
     ) {
         let id = IdbStateId::new(reply.factory, open_request);
         let request = OpenRequest {
+            content_process,
             kind: OpenKind::Delete,
             storage_key,
             name,
@@ -848,6 +913,7 @@ impl IndexedDbManager {
         self.next_transaction_order += 1;
         let state = TransactionState {
             id: transaction_id,
+            content_process: connection_state.content_process,
             order,
             connection: connection_id,
             mode,
@@ -882,10 +948,55 @@ impl IndexedDbManager {
         request: u64,
         transaction: u64,
         source: IdbSource,
-        operation: IdbOperation,
+        mut operation: IdbOperation,
+        sequence: u64,
     ) {
         let request_id = IdbStateId::new(reply.factory, request);
         let transaction_id = IdbStateId::new(reply.factory, transaction);
+        let mut barrier_handled = false;
+        if let Some(tx) = self.transactions.get(&transaction_id) {
+            let needs_copy = match &operation {
+                IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => {
+                    value.contains_file_reference()
+                }
+                IdbOperation::UpdateCursorRecord { value, .. } => value.contains_file_reference(),
+                _ => false,
+            };
+            if needs_copy && let Some(file_system) = self.file_system.clone() {
+                let storage_key = tx.database_key.0.clone();
+                let content_process = tx.content_process;
+                let value = match &operation {
+                    IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => {
+                        value.clone()
+                    }
+                    IdbOperation::UpdateCursorRecord { value, .. } => value.clone(),
+                    _ => unreachable!("checked needs_copy"),
+                };
+                barrier_handled = true;
+                match file_system.copy_record_for_storage(
+                    sequence,
+                    content_process,
+                    storage_key,
+                    &value,
+                ) {
+                    Ok(copied) => match &mut operation {
+                        IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => {
+                            *value = copied
+                        }
+                        IdbOperation::UpdateCursorRecord { value, .. } => *value = copied,
+                        _ => {}
+                    },
+                    Err(error) => {
+                        operation = IdbOperation::Fail {
+                            error: IdbError::new(&error.name, &error.message),
+                        };
+                    }
+                }
+            }
+        }
+        if !barrier_handled && let Some(file_system) = self.file_system.clone() {
+            file_system.release_barrier(sequence);
+        }
         let label = format!(
             "execute_request {} in {}",
             trace_state_id(request_id),
@@ -1722,6 +1833,7 @@ impl IndexedDbManager {
         self.connections.insert(
             id,
             ConnectionState {
+                content_process: request.content_process,
                 env: request.env,
                 storage_key: request.storage_key.clone(),
                 name: request.name.clone(),
@@ -2066,6 +2178,7 @@ impl IndexedDbManager {
             transaction_id,
             TransactionState {
                 id: transaction_id,
+                content_process: request.content_process,
                 order,
                 connection: id,
                 mode: IdbTransactionMode::Versionchange,

@@ -11,8 +11,11 @@ use crate::js::Engine;
 ///
 /// Returns a type implementing both [`js_engine::JsEngine<crate::js::Types>`] and
 /// [`js_engine::ExecutionContext<crate::js::Types>`].
-pub(crate) fn build_context(document: Rc<RefCell<BaseDocument>>) -> Result<Engine, String> {
-    build_context_inner(document)
+pub(crate) fn build_context(
+    document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
+) -> Result<Engine, String> {
+    build_context_inner(document, secure_context)
 }
 
 /// Create a new realm associated with an existing engine.
@@ -21,8 +24,9 @@ pub(crate) fn build_context(document: Rc<RefCell<BaseDocument>>) -> Result<Engin
 pub(crate) fn build_realm(
     engine: &mut Engine,
     document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
 ) -> Result<Engine, String> {
-    build_realm_inner(engine, document)
+    build_realm_inner(engine, document, secure_context)
 }
 
 /// Build a fresh JavaScript engine for a dedicated worker agent's realm,
@@ -34,6 +38,7 @@ pub(crate) fn build_worker_realm(
     document: Rc<RefCell<BaseDocument>>,
     name: String,
     worker_type: crate::html::WorkerType,
+    secure_context: bool,
 ) -> Result<Engine, String> {
     // The Boa backend builds the realm's global object through its host hooks
     // and needs a factory that constructs the DedicatedWorkerGlobalScope
@@ -62,11 +67,14 @@ pub(crate) fn build_worker_realm(
     // registration, and the worker global scope's prototype wiring
     // (see `setup_worker_realm`).  On Boa the global object was already
     // built by the realm-creation host hooks from the factory above.
-    setup_worker_realm(&mut engine, document, name, worker_type)?;
+    setup_worker_realm(&mut engine, document, name, worker_type, secure_context)?;
     Ok(engine)
 }
 
-fn build_context_inner(document: Rc<RefCell<BaseDocument>>) -> Result<Engine, String> {
+fn build_context_inner(
+    document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
+) -> Result<Engine, String> {
     // The Boa backend builds the realm's global object through its host hooks
     // and needs a factory that constructs the Window platform object once the
     // execution context exists. V8 creates the Window in `setup_realm` and
@@ -88,7 +96,7 @@ fn build_context_inner(document: Rc<RefCell<BaseDocument>>) -> Result<Engine, St
     };
     #[cfg(not(boa_backend))]
     let mut engine = js_engine::create_engine()?;
-    setup_realm(&mut engine, document)?;
+    setup_realm(&mut engine, document, secure_context)?;
     Ok(engine)
 }
 
@@ -96,9 +104,10 @@ fn build_context_inner(document: Rc<RefCell<BaseDocument>>) -> Result<Engine, St
 fn build_realm_inner(
     engine: &mut Engine,
     document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
 ) -> Result<Engine, String> {
     let mut child = engine.new_child_realm();
-    setup_realm(&mut child, document)?;
+    setup_realm(&mut child, document, secure_context)?;
     Ok(child)
 }
 
@@ -106,16 +115,21 @@ fn build_realm_inner(
 fn build_realm_inner(
     _engine: &mut Engine,
     document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
 ) -> Result<Engine, String> {
     // Boa: create a new realm within the existing context.
     // Currently falls back to a full build since Boa's multi-realm support
     // rebuilds the whole context.
-    build_context_inner(document)
+    build_context_inner(document, secure_context)
 }
 
 /// Shared setup for engines using the generic interface-registration path.
 /// Initializes the global object, Window, Document, prototypes, etc.
-fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Result<(), String> {
+fn setup_realm(
+    engine: &mut Engine,
+    _document: Rc<RefCell<BaseDocument>>,
+    secure_context: bool,
+) -> Result<(), String> {
     #[cfg(not(boa_backend))]
     let document = _document;
     use crate::compression::{CompressionStream, DecompressionStream};
@@ -123,12 +137,18 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
         AbortController, AbortSignal, DOMException, Document, Element, Event, EventTarget, Node,
     };
     use crate::encoding::{TextDecoder, TextDecoderStream, TextEncoder, TextEncoderStream};
+    use crate::fetch::response::Response;
+    use crate::fileapi::{Blob, File, FileList, FileReader};
+    use crate::filesystem::{
+        FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemHandle,
+        FileSystemWritableFileStream,
+    };
     #[cfg(not(boa_backend))]
     use crate::html::GlobalScope;
     use crate::html::{
         CanvasRenderingContext2D, DOMStringList, HTMLAnchorElement, HTMLCanvasElement, HTMLElement,
         HTMLIFrameElement, HTMLImageElement, HTMLInputElement, HTMLMediaElement, HTMLVideoElement,
-        Location, MessageChannel, MessageEvent, MessagePort, OffscreenCanvas,
+        Location, MessageChannel, MessageEvent, MessagePort, Navigator, OffscreenCanvas,
         OffscreenCanvasRenderingContext2D, PageTransitionEvent, Window, WindowProxy, Worker,
     };
     use crate::indexeddb::{
@@ -136,6 +156,7 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
         IdbObjectStore, IdbOpenDBRequest, IdbRecord, IdbRequest, IdbTransaction,
         IdbVersionChangeEvent,
     };
+    use crate::storage::StorageManager;
     use crate::streams::{
         ByteLengthQueuingStrategy, CountQueuingStrategy, ReadableByteStreamController,
         ReadableStream, ReadableStreamBYOBReader, ReadableStreamBYOBRequest,
@@ -147,8 +168,9 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     use crate::url::{Url, UrlSearchParams};
     use crate::url_pattern::UrlPattern;
     use crate::webidl::bindings::{
-        get_registry_constructor, get_registry_prototype, initialize_registry,
-        register_interface_spec, wire_registry_constructor_prototype, wire_registry_prototype,
+        RealmExposure, get_registry_constructor, get_registry_prototype, initialize_registry,
+        register_interface_spec_in_realm_with_secure_context, wire_registry_constructor_prototype,
+        wire_registry_prototype,
     };
     use js_engine::ExecutionContext as _;
 
@@ -193,7 +215,12 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     // Step 5: Register all interface specs.
     macro_rules! reg {
         ($ty:ty) => {
-            register_interface_spec::<crate::js::Types, $ty, _>(engine).map_err(|error| {
+            register_interface_spec_in_realm_with_secure_context::<crate::js::Types, $ty, _>(
+                engine,
+                RealmExposure::Window,
+                secure_context,
+            )
+            .map_err(|error| {
                 format!(
                     "failed to register {}: {:?}",
                     stringify!($ty),
@@ -267,6 +294,17 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     reg!(IdbCursor);
     reg!(IdbCursorWithValue);
     reg!(IdbRecord);
+    reg!(Navigator);
+    reg!(StorageManager);
+    reg!(Response);
+    reg!(Blob);
+    reg!(File);
+    reg!(FileList);
+    reg!(FileReader);
+    reg!(FileSystemHandle);
+    reg!(FileSystemFileHandle);
+    reg!(FileSystemDirectoryHandle);
+    reg!(FileSystemWritableFileStream);
 
     // Step 6: Wire prototype chains.
     wire_registry_prototype::<crate::js::Types, UIEvent, Event>(engine);
@@ -295,6 +333,15 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     wire_registry_prototype::<crate::js::Types, IdbDatabase, EventTarget>(engine);
     wire_registry_prototype::<crate::js::Types, IdbTransaction, EventTarget>(engine);
     wire_registry_prototype::<crate::js::Types, IdbCursorWithValue, IdbCursor>(engine);
+    wire_registry_prototype::<crate::js::Types, File, Blob>(engine);
+    wire_registry_prototype::<crate::js::Types, FileReader, EventTarget>(engine);
+    wire_registry_prototype::<crate::js::Types, FileSystemFileHandle, FileSystemHandle>(engine);
+    wire_registry_prototype::<crate::js::Types, FileSystemDirectoryHandle, FileSystemHandle>(
+        engine,
+    );
+    wire_registry_prototype::<crate::js::Types, FileSystemWritableFileStream, WritableStream>(
+        engine,
+    );
 
     // Step 6b: Wire constructor prototype chains so subclass constructors
     // inherit from their parent interface object (WebIDL "create an interface
@@ -326,6 +373,21 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
     wire_registry_constructor_prototype::<crate::js::Types, IdbDatabase, EventTarget>(engine);
     wire_registry_constructor_prototype::<crate::js::Types, IdbTransaction, EventTarget>(engine);
     wire_registry_constructor_prototype::<crate::js::Types, IdbCursorWithValue, IdbCursor>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, File, Blob>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, FileReader, EventTarget>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, FileSystemFileHandle, FileSystemHandle>(
+        engine,
+    );
+    wire_registry_constructor_prototype::<
+        crate::js::Types,
+        FileSystemDirectoryHandle,
+        FileSystemHandle,
+    >(engine);
+    wire_registry_constructor_prototype::<
+        crate::js::Types,
+        FileSystemWritableFileStream,
+        WritableStream,
+    >(engine);
 
     // Step 6c: DOMException inherits from the realm's Error constructor.
     if let Some(de_proto) = get_registry_prototype::<crate::js::Types, DOMException>(engine) {
@@ -515,6 +577,92 @@ fn setup_realm(engine: &mut Engine, _document: Rc<RefCell<BaseDocument>>) -> Res
         }
     }
 
+    register_directory_async_iterator(engine)?;
+
+    Ok(())
+}
+
+fn register_directory_async_iterator(engine: &mut Engine) -> Result<(), String> {
+    use crate::filesystem::FileSystemDirectoryHandle;
+    use crate::js::bindings::filesystem::{
+        directory_entries_static, directory_keys_static, directory_values_static,
+    };
+    use crate::webidl::bindings::get_registry_prototype;
+    use js_engine::ExecutionContext as _;
+    let Some(proto) = get_registry_prototype::<crate::js::Types, FileSystemDirectoryHandle>(engine)
+    else {
+        return Ok(());
+    };
+    let entries = engine.create_builtin_fn_static(
+        directory_entries_static,
+        0,
+        engine.property_key_from_str("entries"),
+        false,
+    );
+    let entries_value = <crate::js::Types as js_engine::JsTypes>::value_from_object(
+        <crate::js::Types as js_engine::JsTypes>::object_from_function(entries),
+    );
+    let entries_key = engine.property_key_from_str("entries");
+    let entry_desc = js_engine::records::PropertyDescriptor::<crate::js::Types> {
+        value: Some(entries_value.clone()),
+        writable: Some(true),
+        enumerable: Some(true),
+        configurable: Some(true),
+        get: None,
+        set: None,
+    };
+    engine
+        .define_property_or_throw(proto.clone(), entries_key, entry_desc)
+        .map_err(|error| format!("failed to install directory entries: {error:?}"))?;
+
+    for (name, static_fn) in [
+        (
+            "keys",
+            directory_keys_static
+                as fn(
+                    &[<crate::js::Types as js_engine::JsTypes>::JsValue],
+                    <crate::js::Types as js_engine::JsTypes>::JsValue,
+                    &mut dyn js_engine::ExecutionContext<crate::js::Types>,
+                ) -> js_engine::Completion<
+                    <crate::js::Types as js_engine::JsTypes>::JsValue,
+                    crate::js::Types,
+                >,
+        ),
+        ("values", directory_values_static),
+    ] {
+        let function = engine.create_builtin_fn_static(
+            static_fn,
+            0,
+            engine.property_key_from_str(name),
+            false,
+        );
+        let value = <crate::js::Types as js_engine::JsTypes>::value_from_object(
+            <crate::js::Types as js_engine::JsTypes>::object_from_function(function),
+        );
+        let desc = js_engine::records::PropertyDescriptor::<crate::js::Types> {
+            value: Some(value),
+            writable: Some(true),
+            enumerable: Some(true),
+            configurable: Some(true),
+            get: None,
+            set: None,
+        };
+        engine
+            .define_property_or_throw(proto.clone(), engine.property_key_from_str(name), desc)
+            .map_err(|error| format!("failed to install directory {name}: {error:?}"))?;
+    }
+    let async_iterator_key = engine.property_key_from_well_known_symbol("asyncIterator");
+    let iterator_desc = js_engine::records::PropertyDescriptor::<crate::js::Types> {
+        value: Some(entries_value),
+        writable: Some(true),
+        enumerable: Some(false),
+        configurable: Some(true),
+        get: None,
+        set: None,
+    };
+    engine
+        .define_property_or_throw(proto, async_iterator_key, iterator_desc)
+        .map_err(|error| format!("failed to install directory asyncIterator: {error:?}"))?;
     Ok(())
 }
 
@@ -535,12 +683,19 @@ fn setup_worker_realm(
     _document: Rc<RefCell<BaseDocument>>,
     _name: String,
     _worker_type: crate::html::WorkerType,
+    secure_context: bool,
 ) -> Result<(), String> {
     use crate::compression::{CompressionStream, DecompressionStream};
     use crate::dom::{
         AbortController, AbortSignal, DOMException, Document, Element, Event, EventTarget, Node,
     };
     use crate::encoding::{TextDecoder, TextDecoderStream, TextEncoder, TextEncoderStream};
+    use crate::fetch::response::Response;
+    use crate::fileapi::{Blob, File, FileList, FileReader, FileReaderSync};
+    use crate::filesystem::{
+        FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemHandle,
+        FileSystemSyncAccessHandle, FileSystemWritableFileStream,
+    };
     #[cfg(not(boa_backend))]
     use crate::html::GlobalScope;
     use crate::html::{
@@ -553,6 +708,7 @@ fn setup_worker_realm(
         IdbObjectStore, IdbOpenDBRequest, IdbRecord, IdbRequest, IdbTransaction,
         IdbVersionChangeEvent,
     };
+    use crate::storage::StorageManager;
     use crate::streams::{
         ByteLengthQueuingStrategy, CountQueuingStrategy, ReadableByteStreamController,
         ReadableStream, ReadableStreamBYOBReader, ReadableStreamBYOBRequest,
@@ -563,8 +719,8 @@ fn setup_worker_realm(
     use crate::url::{Url, UrlSearchParams};
     use crate::url_pattern::UrlPattern;
     use crate::webidl::bindings::{
-        get_registry_prototype, initialize_registry, register_interface_spec,
-        wire_registry_constructor_prototype, wire_registry_prototype,
+        get_registry_prototype, initialize_registry, wire_registry_constructor_prototype,
+        wire_registry_prototype,
     };
     use js_engine::ExecutionContext as _;
 
@@ -628,7 +784,16 @@ fn setup_worker_realm(
     // UI events) are not registered.
     macro_rules! reg {
         ($ty:ty) => {
-            register_interface_spec::<crate::js::Types, $ty, _>(engine).map_err(|error| {
+            crate::webidl::bindings::register_interface_spec_in_realm_with_secure_context::<
+                crate::js::Types,
+                $ty,
+                _,
+            >(
+                engine,
+                crate::webidl::bindings::RealmExposure::DedicatedWorker,
+                secure_context,
+            )
+            .map_err(|error| {
                 format!(
                     "failed to register {}: {:?}",
                     stringify!($ty),
@@ -691,6 +856,18 @@ fn setup_worker_realm(
     reg!(IdbCursor);
     reg!(IdbCursorWithValue);
     reg!(IdbRecord);
+    reg!(StorageManager);
+    reg!(Response);
+    reg!(Blob);
+    reg!(File);
+    reg!(FileList);
+    reg!(FileReader);
+    reg!(FileReaderSync);
+    reg!(FileSystemHandle);
+    reg!(FileSystemFileHandle);
+    reg!(FileSystemDirectoryHandle);
+    reg!(FileSystemWritableFileStream);
+    reg!(FileSystemSyncAccessHandle);
 
     // Step 6: Wire prototype chains.
     wire_registry_prototype::<crate::js::Types, MessageEvent, Event>(engine);
@@ -711,6 +888,15 @@ fn setup_worker_realm(
     wire_registry_prototype::<crate::js::Types, IdbDatabase, EventTarget>(engine);
     wire_registry_prototype::<crate::js::Types, IdbTransaction, EventTarget>(engine);
     wire_registry_prototype::<crate::js::Types, IdbCursorWithValue, IdbCursor>(engine);
+    wire_registry_prototype::<crate::js::Types, File, Blob>(engine);
+    wire_registry_prototype::<crate::js::Types, FileReader, EventTarget>(engine);
+    wire_registry_prototype::<crate::js::Types, FileSystemFileHandle, FileSystemHandle>(engine);
+    wire_registry_prototype::<crate::js::Types, FileSystemDirectoryHandle, FileSystemHandle>(
+        engine,
+    );
+    wire_registry_prototype::<crate::js::Types, FileSystemWritableFileStream, WritableStream>(
+        engine,
+    );
 
     // Step 6b: Wire constructor prototype chains.
     wire_registry_constructor_prototype::<crate::js::Types, MessagePort, EventTarget>(engine);
@@ -732,6 +918,21 @@ fn setup_worker_realm(
     wire_registry_constructor_prototype::<crate::js::Types, IdbDatabase, EventTarget>(engine);
     wire_registry_constructor_prototype::<crate::js::Types, IdbTransaction, EventTarget>(engine);
     wire_registry_constructor_prototype::<crate::js::Types, IdbCursorWithValue, IdbCursor>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, File, Blob>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, FileReader, EventTarget>(engine);
+    wire_registry_constructor_prototype::<crate::js::Types, FileSystemFileHandle, FileSystemHandle>(
+        engine,
+    );
+    wire_registry_constructor_prototype::<
+        crate::js::Types,
+        FileSystemDirectoryHandle,
+        FileSystemHandle,
+    >(engine);
+    wire_registry_constructor_prototype::<
+        crate::js::Types,
+        FileSystemWritableFileStream,
+        WritableStream,
+    >(engine);
 
     // Step 6c: DOMException inherits from the realm's Error constructor.
     if let Some(de_proto) = get_registry_prototype::<crate::js::Types, DOMException>(engine) {
@@ -781,5 +982,6 @@ fn setup_worker_realm(
     crate::js::bindings::testutils::install_testutils_namespace(engine)
         .map_err(|error| format!("failed to install TestUtils namespace: {:?}", error))?;
 
+    register_directory_async_iterator(engine)?;
     Ok(())
 }

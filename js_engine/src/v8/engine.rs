@@ -2209,6 +2209,18 @@ impl JsEngine<V8Types> for V8Engine {
         ExecutionContext::detach_array_buffer(self, array_buffer, key)
     }
 
+    fn array_buffer_detach_key_supported(&self) -> bool {
+        true
+    }
+
+    fn set_array_buffer_detach_key(
+        &mut self,
+        array_buffer: &V8ArrayBuffer,
+        key: V8Value,
+    ) -> Completion<(), V8Types> {
+        ExecutionContext::set_array_buffer_detach_key(self, array_buffer, key)
+    }
+
     fn clone_array_buffer(
         &mut self,
         source: V8ArrayBuffer,
@@ -4064,6 +4076,24 @@ impl ExecutionContext<V8Types> for V8Engine {
                     "ArrayBuffer detach key did not match",
                 )),
             }
+        })
+    }
+
+    fn array_buffer_detach_key_supported(&self) -> bool {
+        true
+    }
+
+    fn set_array_buffer_detach_key(
+        &mut self,
+        array_buffer: &V8ArrayBuffer,
+        key: V8Value,
+    ) -> Completion<(), V8Types> {
+        let isolate_id = self.isolate_id;
+        v8_engine_scope_with_context!(scope, self, &self.realm_state.realm.context, {
+            let local = local_typed_object(scope, isolate_id, &array_buffer.0, &array_buffer.1)?;
+            let key = local_value(scope, isolate_id, &key)?;
+            local.set_detach_key(key);
+            Ok(())
         })
     }
 

@@ -1,4 +1,7 @@
 use js_engine::gc_struct;
+use js_engine::{Completion, ExecutionContext, JsTypes};
+
+use crate::js::Types;
 
 use crate::html::navigator::{navigator_language, navigator_platform, navigator_user_agent};
 
@@ -35,6 +38,14 @@ impl WorkerNavigator {
     pub(crate) fn on_line(&self) -> bool {
         // The onLine getter steps are to return this's online status.
         true
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-navigatorgpu-gpu>
+    pub(crate) fn gpu(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<<Types as JsTypes>::JsObject, Types> {
+        crate::webgpu::gpu::gpu_object(ec)
     }
 
     /// <https://html.spec.whatwg.org/#dom-navigator-hardwareconcurrency>

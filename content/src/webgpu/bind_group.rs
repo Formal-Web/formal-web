@@ -1,0 +1,31 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use js_engine::gc_struct;
+
+use crate::webgpu::common::GpuObjectBase;
+use crate::webgpu::handle::ObjectHandle;
+
+/// <https://www.w3.org/TR/webgpu/#gpubindgroup>
+#[gc_struct]
+pub(crate) struct GpuBindGroup {
+    #[ignore_trace]
+    pub(crate) handle: ObjectHandle,
+    #[ignore_trace]
+    label: Rc<RefCell<String>>,
+}
+
+impl GpuObjectBase for GpuBindGroup {
+    fn label(&self) -> &Rc<RefCell<String>> {
+        &self.label
+    }
+}
+
+impl GpuBindGroup {
+    pub(crate) fn new(handle: ObjectHandle) -> Self {
+        Self {
+            handle,
+            label: Rc::new(RefCell::new(String::new())),
+        }
+    }
+}

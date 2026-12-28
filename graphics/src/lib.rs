@@ -4,6 +4,7 @@ pub mod compositor;
 #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 pub mod iosurface;
 pub mod renderer;
+pub mod webgpu;
 
 #[cfg(all(not(target_os = "macos"), feature = "zero_copy"))]
 compile_error!(
@@ -248,6 +249,7 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
     // the process's first command, so every composition this process delivers is
     // traced.
     let mut tla_tracer = TLATracer::new("RenderingOpportunity", "formal-web:graphics", None);
+    let mut webgpu_runtime = webgpu::WebGpuRuntime::start();
 
     // Use crossbeam's never() channel when there's no backend so the select! loop
     // has a single uniform structure regardless of whether a backend exists.
@@ -324,6 +326,7 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
                     &channels,
                     &event_sender,
                     &mut tla_tracer,
+                    &webgpu_runtime,
                 ) {
                     break;
                 }
@@ -373,6 +376,7 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
     // The poll thread may still be blocked in device.poll(Wait) for the current
     // submission; that completes, the next recv() sees the closed channel, and
     // the thread exits.
+    webgpu_runtime.shutdown();
     drop(webviews);
     drop(channels);
     if let Err(error) = poll_thread.join() {
@@ -556,6 +560,7 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
     channels: &ReadbackChannels<R::RenderData>,
     composed_scene_sender: &ipc::IpcSender<GraphicsEvent>,
     tla_tracer: &mut TLATracer,
+    webgpu_runtime: &webgpu::WebGpuRuntime,
 ) -> bool {
     match cmd {
         GraphicsCommand::SetTraceSender(sender) => tla_tracer.set_sender(sender),
@@ -1136,6 +1141,9 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
             }
         }
 
+        GraphicsCommand::WebGpu(command) => {
+            webgpu_runtime.send(command, shmem_regions.clone());
+        }
         GraphicsCommand::Shutdown => return true,
     }
     false

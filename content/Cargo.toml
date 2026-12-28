@@ -56,6 +56,7 @@ url_crate = { package = "url", version = "2" }
 uuid = { version = "1", features = ["serde", "v4"] }
 xml5ever = "0.40.0"
 verification = { path = "../verification" }
+wgpu-types = { version = "30", features = ["serde"] }
 
 # js_engine is always needed; backend selection is via feature flags.
 js_engine = { path = "../js_engine", default-features = false }

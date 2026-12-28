@@ -26,6 +26,7 @@ pub mod streams;
 pub mod ui_events;
 #[cfg(all(boa_backend, feature = "wasm"))]
 pub mod wasm;
+pub mod webgpu;
 pub mod webidl;
 
 use crate::dom::document::DocumentReadiness;
@@ -116,6 +117,7 @@ use ipc_messages::media::{
 };
 use ipc_messages::network::Request as NetworkRequest;
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
+use ipc_messages::webgpu::WebGpuReply;
 use log::{debug, error, info, warn};
 use std::{
     cell::{Cell, RefCell},
@@ -660,6 +662,10 @@ pub(crate) struct ContentProcess {
     /// `ContentBootstrap` and fixed for the life of the process. A fetch for
     /// one of them goes to the user agent instead of to net.
     embedder_schemes: Rc<HashSet<String>>,
+    /// Sender handed to each realm's GPU client to register with the backend.
+    webgpu_reply_sender: ipc::IpcSender<WebGpuReply>,
+    /// The window event loop's WebGPU reply channel receiver.
+    webgpu_reply_rx: crossbeam_channel::Receiver<ipc::IpcIncoming<WebGpuReply>>,
 }
 
 impl ContentProcess {
@@ -674,7 +680,10 @@ impl ContentProcess {
         content_command_sender: ipc::IpcSender<Command>,
         trace_sender: Option<TraceSender>,
         embedder_schemes: Vec<String>,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        let (webgpu_reply_sender, webgpu_reply_receiver) = ipc::channel::<WebGpuReply>()
+            .map_err(|error| format!("failed to create WebGPU reply channel: {error}"))?;
+        let webgpu_reply_rx = ipc::crossbeam_proxy(webgpu_reply_receiver);
         let clipboard_cache = new_clipboard_cache();
         // HR Time "estimated monotonic time of the Unix epoch": simultaneous
         // wall-clock and monotonic readings at process start, so epoch
@@ -687,7 +696,7 @@ impl ContentProcess {
             .unwrap_or(0.0);
         let (worker_event_sender, worker_event_receiver) = crossbeam_channel::unbounded();
         let workers = Vec::new();
-        Self {
+        Ok(Self {
             event_sender,
             event_loop_id,
             local_state: Rc::new(RefCell::new(LocalContentState {
@@ -730,7 +739,9 @@ impl ContentProcess {
             task_queue: TaskQueue::new(),
             pending_spins: PendingSpins::new(),
             embedder_schemes: Rc::new(embedder_schemes.into_iter().collect()),
-        }
+            webgpu_reply_sender,
+            webgpu_reply_rx,
+        })
     }
 
     /// Build the realm, its Window and the environment settings object as one
@@ -786,10 +797,12 @@ impl ContentProcess {
         let new_document_registry = Rc::clone(&self.new_document_registry);
         let content_command_sender = self.content_command_sender.clone();
         let indexed_db_next_id = Rc::clone(&self.indexed_db_next_id);
+        let webgpu_reply_sender = self.webgpu_reply_sender.clone();
         with_global_scope(
             &mut settings.realm_execution_context,
             |global_scope, _ec| {
                 global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_webgpu_reply_sender(webgpu_reply_sender);
                 global_scope.set_file_system_environment_id(EventLoopId::new());
                 global_scope.set_content_command_sender(content_command_sender.clone());
                 global_scope.set_indexed_db_next_id(indexed_db_next_id);
@@ -2090,8 +2103,10 @@ impl ContentProcess {
             let new_document_registry = Rc::clone(&self.new_document_registry);
             let content_command_sender = self.content_command_sender.clone();
             let indexed_db_next_id = Rc::clone(&self.indexed_db_next_id);
+            let webgpu_reply_sender = self.webgpu_reply_sender.clone();
             with_global_scope(settings.ec(), |global_scope, _ec| {
                 global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_webgpu_reply_sender(webgpu_reply_sender);
                 global_scope.set_file_system_environment_id(EventLoopId::new());
                 global_scope.set_content_command_sender(content_command_sender);
                 global_scope.set_trace_sender(trace_sender);
@@ -2541,6 +2556,16 @@ impl ContentProcess {
             // alive after the document is gone.
             if let Err(error) = Self::clear_document_event_listeners(&mut content_document) {
                 error!("failed to clear event listeners during document teardown: {error}");
+            }
+            if let Err(error) = crate::webgpu::release_client(content_document.settings.ec()) {
+                error!(
+                    "failed to release WebGPU client for destroyed document: {}",
+                    content_document
+                        .settings
+                        .ec()
+                        .to_rust_string(error)
+                        .unwrap_or_default()
+                );
             }
             if let Err(error) = with_global_scope(
                 content_document.settings.ec(),
@@ -5422,6 +5447,7 @@ impl ContentProcess {
             Task::RunFileReader { document_id, task } => {
                 self.run_file_reader_task(document_id, task)
             }
+            Task::RunWebGpuReply { reply } => self.run_webgpu_reply_task(reply),
         };
 
         #[cfg(all(boa_backend, feature = "wasm"))]
@@ -5445,7 +5471,53 @@ impl ContentProcess {
         // Note: Not implemented, as for step 2.5.
         // Step 2.8: "Perform a microtask checkpoint."
         self.perform_microtask_checkpoint()?;
+        self.drain_webgpu_after_task();
         Ok(())
+    }
+
+    fn run_webgpu_reply_task(&mut self, reply: WebGpuReply) -> Result<(), String> {
+        let document_ids: Vec<DocumentId> = self.documents.keys().copied().collect();
+        for document_id in document_ids {
+            let Some(content_document) = self.documents.get_mut(&document_id) else {
+                continue;
+            };
+            let ec = content_document.settings.ec();
+            let matches = with_global_scope(ec, |global_scope, _ec| {
+                Ok(global_scope.webgpu_client_id() == Some(reply.client))
+            })
+            .unwrap_or(false);
+            if matches {
+                return crate::webgpu::handle_webgpu_reply(ec, reply).map_err(|error| {
+                    format!(
+                        "WebGPU reply failed: {}",
+                        ec.to_rust_string(error).unwrap_or_default()
+                    )
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_webgpu_after_task(&mut self) {
+        let document_ids: Vec<DocumentId> = self.documents.keys().copied().collect();
+        for document_id in document_ids {
+            let Some(content_document) = self.documents.get_mut(&document_id) else {
+                continue;
+            };
+            let ec = content_document.settings.ec();
+            if let Err(error) = crate::webgpu::flush_if_needed(ec) {
+                error!(
+                    "WebGPU flush failed: {}",
+                    ec.to_rust_string(error).unwrap_or_default()
+                );
+            }
+            if let Err(error) = crate::webgpu::drain_collected(ec) {
+                error!(
+                    "WebGPU collected object drain failed: {}",
+                    ec.to_rust_string(error).unwrap_or_default()
+                );
+            }
+        }
     }
 
     fn run_indexed_db_task(
@@ -6272,19 +6344,17 @@ pub fn run_content_process_with_server(
         }
     };
 
-    let mut process = {
-        ContentProcess::new(
-            event_sender.clone(),
-            wasm_signal_sender,
-            event_loop_id,
-            network_process_token,
-            network_extension_sender,
-            graphics_sender,
-            content_command_sender,
-            trace_sender,
-            embedder_schemes,
-        )
-    };
+    let mut process = ContentProcess::new(
+        event_sender.clone(),
+        wasm_signal_sender,
+        event_loop_id,
+        network_process_token,
+        network_extension_sender,
+        graphics_sender,
+        content_command_sender,
+        trace_sender,
+        embedder_schemes,
+    )?;
 
     run_content_message_loop(&cmd_rx, &wasm_rx, &mut process)
 }
@@ -6374,6 +6444,7 @@ fn run_content_message_loop(
                 // realm.  Worker-owned (nested) workers report to their owner
                 // worker agent's own inbox instead.
                 let worker_event_arm = select.recv(&process.worker_event_receiver);
+                let webgpu_reply_arm = select.recv(&process.webgpu_reply_rx);
 
                 let operation = select.select();
                 let arm = operation.index();
@@ -6418,6 +6489,15 @@ fn run_content_message_loop(
                             if let Err(error) = process.handle_worker_event(event) {
                                 error!("worker event error: {error}");
                             }
+                        }
+                        Err(_) => return Ok(()),
+                    }
+                } else if arm == webgpu_reply_arm {
+                    match operation.recv(&process.webgpu_reply_rx) {
+                        Ok(incoming) => {
+                            process.task_queue.queue_a_task(Task::RunWebGpuReply {
+                                reply: incoming.payload,
+                            });
                         }
                         Err(_) => return Ok(()),
                     }

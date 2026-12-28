@@ -28,6 +28,7 @@ use ipc_messages::content::{
 };
 use ipc_messages::media::{MediaPipelineId, VideoPaintId};
 use ipc_messages::network::Request as NetworkRequest;
+use ipc_messages::webgpu::{ClientId, ObjectId, RequestId, WebGpuReply};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, JsTypesGcExt, PromiseResolvers, gc_struct};
 use log::{debug, error};
@@ -45,6 +46,8 @@ use crate::html::images_processing_model::{
 use crate::indexeddb::IdbFactory;
 use crate::js::{Engine, Types};
 use crate::storage::StorageManager;
+use crate::webgpu::handle::ObjectHandle;
+use crate::webgpu::pending::WebGpuPending;
 use crate::webidl::Callback;
 use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::dom_exception::encoding_error_value;
@@ -432,6 +435,31 @@ pub struct GlobalScope {
     #[ignore_trace]
     graphics_sender: Rc<RefCell<Option<IpcSender<ipc_messages::graphics::GraphicsCommand>>>>,
 
+    /// The realm's [SameObject] `navigator.gpu` platform object.
+    webgpu_gpu_object: GcCell<Option<JsObject>>,
+
+    /// Pending WebGPU promise resolvers and captured state.
+    webgpu_pending: GcCell<Vec<WebGpuPending>>,
+
+    /// The GPUDevice platform objects created for this realm, by object id.
+    webgpu_device_objects: GcCell<Vec<(usize, JsObject)>>,
+
+    /// The WebGPU client id of this realm's GPU object, once created.
+    #[ignore_trace]
+    webgpu_client_id: Rc<RefCell<Option<ClientId>>>,
+
+    /// The event loop's WebGPU reply channel sender.
+    #[ignore_trace]
+    webgpu_reply_sender: Rc<RefCell<Option<IpcSender<WebGpuReply>>>>,
+
+    /// Object ids whose wrappers were collected and await release.
+    #[ignore_trace]
+    webgpu_collected: Rc<RefCell<Vec<ObjectId>>>,
+
+    /// Whether a submission awaits the end-of-task flush.
+    #[ignore_trace]
+    webgpu_needs_flush: Rc<Cell<bool>>,
+
     /// Monotonic-clock reading captured at the same moment as
     /// `epoch_anchor_wall_ms`; together they convert monotonic readings to
     /// epoch-relative milliseconds (HR Time "estimated monotonic time of the
@@ -552,6 +580,13 @@ impl GlobalScope {
             media_pipeline_registry: Rc::new(RefCell::new(None)),
             canvas_registry: Rc::new(RefCell::new(None)),
             graphics_sender: Rc::new(RefCell::new(None)),
+            webgpu_gpu_object: gc_cell_new(None, ec),
+            webgpu_pending: gc_cell_new(Vec::new(), ec),
+            webgpu_device_objects: gc_cell_new(Vec::new(), ec),
+            webgpu_client_id: Rc::new(RefCell::new(None)),
+            webgpu_reply_sender: Rc::new(RefCell::new(None)),
+            webgpu_collected: Rc::new(RefCell::new(Vec::new())),
+            webgpu_needs_flush: Rc::new(Cell::new(false)),
             epoch_anchor: Rc::new(std::cell::Cell::new(None)),
             epoch_anchor_wall_ms: Rc::new(std::cell::Cell::new(None)),
             paint_dirty: Rc::new(RefCell::new(None)),
@@ -2235,6 +2270,117 @@ impl GlobalScope {
         self.wasm_state
             .as_ref()
             .and_then(|state| state.consume_wasm_request(request_id, ec))
+    }
+
+    pub(crate) fn set_webgpu_reply_sender(&self, sender: IpcSender<WebGpuReply>) {
+        self.webgpu_reply_sender.borrow_mut().replace(sender);
+    }
+
+    pub(crate) fn webgpu_reply_sender(&self) -> Option<IpcSender<WebGpuReply>> {
+        self.webgpu_reply_sender.borrow().clone()
+    }
+
+    pub(crate) fn webgpu_gpu_object(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Option<JsObject> {
+        self.webgpu_gpu_object.get(ec)
+    }
+
+    pub(crate) fn set_webgpu_gpu_object(
+        &self,
+        object: JsObject,
+        client: ClientId,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) {
+        self.webgpu_gpu_object.set(Some(object), ec);
+        self.webgpu_client_id.borrow_mut().replace(client);
+    }
+
+    pub(crate) fn webgpu_client_id(&self) -> Option<ClientId> {
+        *self.webgpu_client_id.borrow()
+    }
+
+    pub(crate) fn add_webgpu_pending(
+        &self,
+        pending: WebGpuPending,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) {
+        self.webgpu_pending.borrow_mut(ec).push(pending);
+    }
+
+    pub(crate) fn take_webgpu_pending(
+        &self,
+        request: RequestId,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Option<WebGpuPending> {
+        let position = {
+            let pending = self.webgpu_pending.borrow(ec);
+            pending
+                .iter()
+                .position(|entry| entry.request_id() == Some(request))?
+        };
+        Some(self.webgpu_pending.remove(position, ec))
+    }
+
+    pub(crate) fn take_webgpu_pending_for_device(
+        &self,
+        device: ObjectId,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Vec<WebGpuPending> {
+        let mut taken = Vec::new();
+        loop {
+            let position = {
+                let pending = self.webgpu_pending.borrow(ec);
+                pending
+                    .iter()
+                    .position(|entry| entry.device_id() == Some(device))
+            };
+            let Some(position) = position else {
+                break;
+            };
+            taken.push(self.webgpu_pending.remove(position, ec));
+        }
+        taken
+    }
+
+    pub(crate) fn webgpu_object_handle(&self, id: ObjectId) -> ObjectHandle {
+        ObjectHandle::new(id, Rc::clone(&self.webgpu_collected))
+    }
+
+    pub(crate) fn take_webgpu_collected(&self) -> Vec<ObjectId> {
+        std::mem::take(&mut *self.webgpu_collected.borrow_mut())
+    }
+
+    pub(crate) fn set_webgpu_needs_flush(&self, needs_flush: bool) {
+        self.webgpu_needs_flush.set(needs_flush);
+    }
+
+    pub(crate) fn take_webgpu_needs_flush(&self) -> bool {
+        self.webgpu_needs_flush.replace(false)
+    }
+
+    pub(crate) fn register_webgpu_device(
+        &self,
+        device: ObjectId,
+        object: JsObject,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) {
+        self.webgpu_device_objects
+            .borrow_mut(ec)
+            .push((device.0, object));
+    }
+
+    pub(crate) fn webgpu_device_object(
+        &self,
+        device: ObjectId,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Option<JsObject> {
+        let objects = self.webgpu_device_objects.get(ec);
+        objects
+            .into_iter()
+            .find(|(id, _)| *id == device.0)
+            .map(|(_, object)| object)
     }
 }
 

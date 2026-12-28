@@ -40,6 +40,7 @@ impl WebIdlInterface<Types> for Navigator {
         define_getter(def, "hardwareConcurrency", get_hardware_concurrency);
         if secure_context {
             define_getter(def, "storage", get_storage);
+            define_getter(def, "gpu", get_gpu);
         }
     }
 }
@@ -123,4 +124,15 @@ pub(crate) fn get_storage(
         global_scope.storage_manager_object(ec)
     })?;
     Ok(Types::value_from_object(object))
+}
+
+/// <https://www.w3.org/TR/webgpu/#dom-navigatorgpu-gpu>
+pub(crate) fn get_gpu(
+    this: &JsValue,
+    _: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    with_navigator(this, ec, |navigator, ec| {
+        Ok(Types::value_from_object(navigator.gpu(ec)?))
+    })
 }

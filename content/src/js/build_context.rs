@@ -168,6 +168,25 @@ fn setup_realm(
     use crate::ui_events::{MouseEvent, UIEvent};
     use crate::url::{Url, UrlSearchParams};
     use crate::url_pattern::UrlPattern;
+    use crate::webgpu::adapter::{
+        GpuAdapter, GpuAdapterInfo, GpuSupportedFeatures, GpuSupportedLimits, WgslLanguageFeatures,
+    };
+    use crate::webgpu::bind_group::GpuBindGroup;
+    use crate::webgpu::buffer::GpuBuffer;
+    use crate::webgpu::command_encoder::{
+        GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder,
+    };
+    use crate::webgpu::device::GpuDevice;
+    use crate::webgpu::error::{
+        GpuError, GpuInternalError, GpuOutOfMemoryError, GpuPipelineError, GpuUncapturedErrorEvent,
+        GpuValidationError,
+    };
+    use crate::webgpu::gpu::Gpu;
+    use crate::webgpu::pipeline::{GpuBindGroupLayout, GpuComputePipeline};
+    use crate::webgpu::queue::GpuQueue;
+    use crate::webgpu::shader_module::{
+        GpuCompilationInfo, GpuCompilationMessage, GpuShaderModule,
+    };
     use crate::webidl::bindings::{
         RealmExposure, get_registry_constructor, get_registry_prototype, initialize_registry,
         register_interface_spec_in_realm_with_secure_context, wire_registry_constructor_prototype,
@@ -211,6 +230,8 @@ fn setup_realm(
     // Step 4: Install console namespace.
     crate::js::install_console_namespace(engine)
         .map_err(|error| format!("failed to install console: {:?}", error))?;
+    crate::js::bindings::webgpu::install_namespaces(engine)
+        .map_err(|error| format!("failed to install WebGPU namespaces: {:?}", error))?;
 
     // Step 5: Register all interface specs.
     macro_rules! reg {
@@ -297,6 +318,30 @@ fn setup_realm(
     reg!(IdbRecord);
     reg!(Navigator);
     reg!(StorageManager);
+    reg!(Gpu);
+    reg!(GpuAdapter);
+    reg!(GpuSupportedFeatures);
+    reg!(WgslLanguageFeatures);
+    reg!(GpuSupportedLimits);
+    reg!(GpuAdapterInfo);
+    reg!(GpuDevice);
+    reg!(GpuBuffer);
+    reg!(GpuQueue);
+    reg!(GpuShaderModule);
+    reg!(GpuCompilationInfo);
+    reg!(GpuCompilationMessage);
+    reg!(GpuComputePipeline);
+    reg!(GpuBindGroupLayout);
+    reg!(GpuBindGroup);
+    reg!(GpuCommandEncoder);
+    reg!(GpuCommandBuffer);
+    reg!(GpuComputePassEncoder);
+    reg!(GpuError);
+    reg!(GpuValidationError);
+    reg!(GpuOutOfMemoryError);
+    reg!(GpuInternalError);
+    reg!(GpuPipelineError);
+    reg!(GpuUncapturedErrorEvent);
     reg!(Response);
     reg!(Blob);
     reg!(File);
@@ -340,6 +385,12 @@ fn setup_realm(
     wire_registry_prototype::<Types, FileSystemFileHandle, FileSystemHandle>(engine);
     wire_registry_prototype::<Types, FileSystemDirectoryHandle, FileSystemHandle>(engine);
     wire_registry_prototype::<Types, FileSystemWritableFileStream, WritableStream>(engine);
+    wire_registry_prototype::<Types, GpuDevice, EventTarget>(engine);
+    wire_registry_prototype::<Types, GpuUncapturedErrorEvent, Event>(engine);
+    wire_registry_prototype::<Types, GpuValidationError, GpuError>(engine);
+    wire_registry_prototype::<Types, GpuOutOfMemoryError, GpuError>(engine);
+    wire_registry_prototype::<Types, GpuInternalError, GpuError>(engine);
+    wire_registry_prototype::<Types, GpuPipelineError, DOMException>(engine);
 
     // Step 6b: Wire constructor prototype chains so subclass constructors
     // inherit from their parent interface object (WebIDL "create an interface
@@ -379,6 +430,12 @@ fn setup_realm(
     wire_registry_constructor_prototype::<Types, FileSystemWritableFileStream, WritableStream>(
         engine,
     );
+    wire_registry_constructor_prototype::<Types, GpuDevice, EventTarget>(engine);
+    wire_registry_constructor_prototype::<Types, GpuUncapturedErrorEvent, Event>(engine);
+    wire_registry_constructor_prototype::<Types, GpuValidationError, GpuError>(engine);
+    wire_registry_constructor_prototype::<Types, GpuOutOfMemoryError, GpuError>(engine);
+    wire_registry_constructor_prototype::<Types, GpuInternalError, GpuError>(engine);
+    wire_registry_constructor_prototype::<Types, GpuPipelineError, DOMException>(engine);
 
     // Step 6c: DOMException inherits from the realm's Error constructor.
     if let Some(de_proto) = get_registry_prototype::<Types, DOMException>(engine) {
@@ -699,6 +756,25 @@ fn setup_worker_realm(
     };
     use crate::url::{Url, UrlSearchParams};
     use crate::url_pattern::UrlPattern;
+    use crate::webgpu::adapter::{
+        GpuAdapter, GpuAdapterInfo, GpuSupportedFeatures, GpuSupportedLimits, WgslLanguageFeatures,
+    };
+    use crate::webgpu::bind_group::GpuBindGroup;
+    use crate::webgpu::buffer::GpuBuffer;
+    use crate::webgpu::command_encoder::{
+        GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder,
+    };
+    use crate::webgpu::device::GpuDevice;
+    use crate::webgpu::error::{
+        GpuError, GpuInternalError, GpuOutOfMemoryError, GpuPipelineError, GpuUncapturedErrorEvent,
+        GpuValidationError,
+    };
+    use crate::webgpu::gpu::Gpu;
+    use crate::webgpu::pipeline::{GpuBindGroupLayout, GpuComputePipeline};
+    use crate::webgpu::queue::GpuQueue;
+    use crate::webgpu::shader_module::{
+        GpuCompilationInfo, GpuCompilationMessage, GpuShaderModule,
+    };
     use crate::webidl::bindings::{
         RealmExposure, get_registry_prototype, initialize_registry,
         register_interface_spec_in_realm_with_secure_context, wire_registry_constructor_prototype,
@@ -757,6 +833,8 @@ fn setup_worker_realm(
     // Step 4: Install console namespace.
     crate::js::install_console_namespace(engine)
         .map_err(|error| format!("failed to install console: {:?}", error))?;
+    crate::js::bindings::webgpu::install_namespaces(engine)
+        .map_err(|error| format!("failed to install WebGPU namespaces: {:?}", error))?;
 
     // Step 5: Register the interfaces a worker realm exposes: the base
     // interfaces, the DOM/node interfaces the environment settings object
@@ -834,6 +912,30 @@ fn setup_worker_realm(
     reg!(IdbCursorWithValue);
     reg!(IdbRecord);
     reg!(StorageManager);
+    reg!(Gpu);
+    reg!(GpuAdapter);
+    reg!(GpuSupportedFeatures);
+    reg!(WgslLanguageFeatures);
+    reg!(GpuSupportedLimits);
+    reg!(GpuAdapterInfo);
+    reg!(GpuDevice);
+    reg!(GpuBuffer);
+    reg!(GpuQueue);
+    reg!(GpuShaderModule);
+    reg!(GpuCompilationInfo);
+    reg!(GpuCompilationMessage);
+    reg!(GpuComputePipeline);
+    reg!(GpuBindGroupLayout);
+    reg!(GpuBindGroup);
+    reg!(GpuCommandEncoder);
+    reg!(GpuCommandBuffer);
+    reg!(GpuComputePassEncoder);
+    reg!(GpuError);
+    reg!(GpuValidationError);
+    reg!(GpuOutOfMemoryError);
+    reg!(GpuInternalError);
+    reg!(GpuPipelineError);
+    reg!(GpuUncapturedErrorEvent);
     reg!(Response);
     reg!(Blob);
     reg!(File);
@@ -868,6 +970,12 @@ fn setup_worker_realm(
     wire_registry_prototype::<Types, FileSystemFileHandle, FileSystemHandle>(engine);
     wire_registry_prototype::<Types, FileSystemDirectoryHandle, FileSystemHandle>(engine);
     wire_registry_prototype::<Types, FileSystemWritableFileStream, WritableStream>(engine);
+    wire_registry_prototype::<Types, GpuDevice, EventTarget>(engine);
+    wire_registry_prototype::<Types, GpuUncapturedErrorEvent, Event>(engine);
+    wire_registry_prototype::<Types, GpuValidationError, GpuError>(engine);
+    wire_registry_prototype::<Types, GpuOutOfMemoryError, GpuError>(engine);
+    wire_registry_prototype::<Types, GpuInternalError, GpuError>(engine);
+    wire_registry_prototype::<Types, GpuPipelineError, DOMException>(engine);
 
     // Step 6b: Wire constructor prototype chains.
     wire_registry_constructor_prototype::<Types, MessagePort, EventTarget>(engine);
@@ -896,6 +1004,12 @@ fn setup_worker_realm(
     wire_registry_constructor_prototype::<Types, FileSystemWritableFileStream, WritableStream>(
         engine,
     );
+    wire_registry_constructor_prototype::<Types, GpuDevice, EventTarget>(engine);
+    wire_registry_constructor_prototype::<Types, GpuUncapturedErrorEvent, Event>(engine);
+    wire_registry_constructor_prototype::<Types, GpuValidationError, GpuError>(engine);
+    wire_registry_constructor_prototype::<Types, GpuOutOfMemoryError, GpuError>(engine);
+    wire_registry_constructor_prototype::<Types, GpuInternalError, GpuError>(engine);
+    wire_registry_constructor_prototype::<Types, GpuPipelineError, DOMException>(engine);
 
     // Step 6c: DOMException inherits from the realm's Error constructor.
     if let Some(de_proto) = get_registry_prototype::<Types, DOMException>(engine) {

@@ -16,6 +16,7 @@ pub(crate) mod url;
 pub(crate) mod url_pattern;
 #[cfg(all(boa_backend, feature = "wasm"))]
 pub(crate) mod wasm;
+pub(crate) mod webgpu;
 
 pub(crate) use dom::install_document_property;
 #[cfg(all(boa_backend, feature = "wasm"))]

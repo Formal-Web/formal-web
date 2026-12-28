@@ -467,6 +467,22 @@ pub trait ExecutionContext<T: JsTypes + JsTypesWithRealm>: EcmascriptHost<T> {
         key: Option<T::JsValue>,
     ) -> Completion<(), T>;
 
+    /// Whether the backend can attach a detachment key to an ArrayBuffer so
+    /// that script cannot transfer it out of the realm.
+    fn array_buffer_detach_key_supported(&self) -> bool {
+        false
+    }
+
+    /// Set the [[ArrayBufferDetachKey]] of an ArrayBuffer. Backends that do
+    /// not support a detach key leave it undefined.
+    fn set_array_buffer_detach_key(
+        &mut self,
+        _array_buffer: &T::ArrayBuffer,
+        _key: T::JsValue,
+    ) -> Completion<(), T> {
+        Ok(())
+    }
+
     /// <https://tc39.es/ecma262/#sec-getvaluefrombuffer>
     fn get_value_from_buffer(
         &mut self,
@@ -1075,6 +1091,20 @@ pub trait JsEngine<T: JsTypes> {
         array_buffer: T::ArrayBuffer,
         key: Option<T::JsValue>,
     ) -> Completion<(), T>;
+
+    /// Whether the backend can attach a detachment key to an ArrayBuffer.
+    fn array_buffer_detach_key_supported(&self) -> bool {
+        false
+    }
+
+    /// Set the [[ArrayBufferDetachKey]] of an ArrayBuffer.
+    fn set_array_buffer_detach_key(
+        &mut self,
+        _array_buffer: &T::ArrayBuffer,
+        _key: T::JsValue,
+    ) -> Completion<(), T> {
+        Ok(())
+    }
 
     /// <https://tc39.es/ecma262/#sec-clonearraybuffer>
     fn clone_array_buffer(

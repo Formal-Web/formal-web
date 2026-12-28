@@ -1,0 +1,138 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use ipc_messages::webgpu::{AdapterOptions, Call, ClientId, ObjectId, RequestId};
+use js_engine::gc_struct;
+use js_engine::{Completion, ExecutionContext, JsTypes};
+
+use crate::js::Types;
+use crate::js::platform_objects::with_global_scope;
+use crate::webgpu::adapter::WgslLanguageFeatures;
+use crate::webgpu::pending::WebGpuPending;
+use crate::webgpu::{add_pending, send_call};
+use crate::webidl::bindings::create_interface_instance;
+
+type JsObject = <Types as JsTypes>::JsObject;
+type JsValue = <Types as JsTypes>::JsValue;
+
+/// <https://www.w3.org/TR/webgpu/#gpu-interface>
+#[gc_struct]
+pub(crate) struct Gpu {
+    #[ignore_trace]
+    pub(crate) client: ClientId,
+    #[ignore_trace]
+    pub(crate) next_object: Rc<Cell<usize>>,
+    #[ignore_trace]
+    pub(crate) next_request: Rc<Cell<usize>>,
+}
+
+impl Gpu {
+    pub(crate) fn new(client: ClientId) -> Self {
+        Self {
+            client,
+            next_object: Rc::new(Cell::new(1)),
+            next_request: Rc::new(Cell::new(1)),
+        }
+    }
+
+    pub(crate) fn allocate_object(&self) -> ObjectId {
+        let id = self.next_object.get();
+        self.next_object.set(id + 1);
+        ObjectId(id)
+    }
+
+    pub(crate) fn allocate_request(&self) -> RequestId {
+        let id = self.next_request.get();
+        self.next_request.set(id + 1);
+        RequestId(id)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
+    pub(crate) fn request_adapter(
+        &self,
+        options: AdapterOptions,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsValue, Types> {
+        // Step 1: Let contentTimeline be the current Content timeline.
+        let _ = "content timeline";
+        // Step 2: Let promise be a new promise.
+        let (promise, resolvers) = ec.new_promise_pending()?;
+        // Step 3: Issue the initialization steps on the Device timeline of this.
+        let request = self.allocate_request();
+        let adapter = self.allocate_object();
+        add_pending(
+            ec,
+            WebGpuPending::Adapter {
+                request,
+                adapter,
+                next_object: Rc::clone(&self.next_object),
+                next_request: Rc::clone(&self.next_request),
+                resolvers,
+            },
+        )?;
+        send_call(
+            ec,
+            self.client,
+            Call::RequestAdapter {
+                request,
+                adapter,
+                options,
+            },
+        )?;
+        // Step 4: Return promise.
+        Ok(promise)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpu-getpreferredcanvasformat>
+    pub(crate) fn get_preferred_canvas_format(&self) -> String {
+        // Return either "rgba8unorm" or "bgra8unorm", depending on which
+        // format is optimal for displaying WebGPU canvases on this system.
+        String::from("rgba8unorm")
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpu-wgsllanguagefeatures>
+    pub(crate) fn wgsl_language_features(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsValue, Types> {
+        let object = create_interface_instance::<Types, WgslLanguageFeatures>(
+            WgslLanguageFeatures::new(),
+            ec,
+        )?;
+        Ok(Types::value_from_object(object))
+    }
+}
+
+/// Return the realm's [SameObject] `navigator.gpu`, creating it on first use.
+pub(crate) fn gpu_object(ec: &mut dyn ExecutionContext<Types>) -> Completion<JsObject, Types> {
+    with_global_scope(ec, |global_scope, ec| {
+        if let Some(object) = global_scope.webgpu_gpu_object(ec) {
+            return Ok(object);
+        }
+        let event_loop = global_scope
+            .event_loop_id()
+            .ok_or_else(|| ec.new_type_error("the realm has no event loop for a WebGPU client"))?;
+        let client = ClientId {
+            event_loop,
+            uuid: uuid::Uuid::new_v4(),
+        };
+        let Some(reply_sender) = global_scope.webgpu_reply_sender() else {
+            return Err(ec.new_type_error("WebGPU reply channel is unavailable"));
+        };
+        let gpu = Gpu::new(client);
+        let object = create_interface_instance::<Types, Gpu>(gpu, ec)?;
+        global_scope.set_webgpu_gpu_object(object.clone(), client, ec);
+        let command = ipc_messages::graphics::GraphicsCommand::WebGpu(
+            ipc_messages::webgpu::WebGpuCommand::RegisterClient {
+                client,
+                reply: reply_sender,
+            },
+        );
+        if let Some(graphics_sender) = global_scope.graphics_sender()
+            && let Err(send_error) = graphics_sender.send(command)
+        {
+            log::error!("failed to register WebGPU client: {send_error}");
+        }
+        Ok(object)
+    })
+}

@@ -8,3 +8,4 @@ pub mod sandboxing;
 
 pub mod media;
 pub mod safe_passing_of_structured_data;
+pub mod webgpu;

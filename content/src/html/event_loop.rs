@@ -174,6 +174,13 @@ pub(crate) enum Task {
         document_id: DocumentId,
         task: FileReaderTask,
     },
+
+    /// A WebGPU reply task: create the reply's script objects and settle the
+    /// pending promise in the realm that owns the client.
+    /// <https://www.w3.org/TR/webgpu/#content-timeline>
+    RunWebGpuReply {
+        reply: ipc_messages::webgpu::WebGpuReply,
+    },
 }
 
 /// A task and the time it was queued, so the event loop can order a due timer

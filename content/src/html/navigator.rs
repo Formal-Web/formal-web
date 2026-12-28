@@ -1,5 +1,8 @@
 use js_engine::gc_struct;
+use js_engine::{Completion, ExecutionContext, JsTypes};
 use std::thread;
+
+use crate::js::Types;
 
 /// <https://html.spec.whatwg.org/#the-navigator-object>
 #[gc_struct]
@@ -37,6 +40,14 @@ impl Navigator {
         // The onLine getter steps are to return true if this's relevant
         // settings object is offline is false; otherwise false.
         true
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-navigatorgpu-gpu>
+    pub(crate) fn gpu(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<<Types as JsTypes>::JsObject, Types> {
+        crate::webgpu::gpu::gpu_object(ec)
     }
 
     /// <https://html.spec.whatwg.org/#dom-navigator-hardwareconcurrency>

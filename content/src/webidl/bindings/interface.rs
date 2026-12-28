@@ -114,6 +114,18 @@ pub(crate) trait WebIdlInterface<T: JsTypes + JsTypesWithRealm>: 'static {
     fn define_members(def: &mut InterfaceDefinition<T>)
     where
         Self: Sized;
+
+    /// Define members that are not expressible as regular Web IDL attribute or
+    /// operation definitions (for example a setlike's `%Symbol.iterator%`).
+    fn define_prototype_extras(
+        _proto: &T::JsObject,
+        _ec: &mut dyn ExecutionContext<T>,
+    ) -> Completion<(), T>
+    where
+        Self: Sized,
+    {
+        Ok(())
+    }
 }
 
 /// <https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface>
@@ -304,6 +316,7 @@ where
 
     super::attribute::define_regular_attributes::<Ty, E>(engine, &proto_val, &def.attributes)?;
     super::operation::define_regular_operations::<Ty, E>(engine, &proto_val, &def.operations)?;
+    I::define_prototype_extras(&proto, engine)?;
 
     // <https://webidl.spec.whatwg.org/#ref-for-define-the-constants①>
     // "Define the constants on the interface prototype object."
@@ -604,6 +617,7 @@ where
 
     super::attribute::define_regular_attributes::<Ty, E>(engine, &ns_val, &def.attributes)?;
     super::operation::define_regular_operations::<Ty, E>(engine, &ns_val, &def.operations)?;
+    super::constant::define_constants::<Ty>(ns_obj.clone(), engine, &def.constants)?;
     let desc = JsPropertyDescriptor {
         value: Some(ns_val),
         writable: Some(true),

@@ -87,6 +87,7 @@ impl WebIdlInterface<Types> for WorkerNavigator {
         });
         if secure_context {
             define_getter(def, "storage", get_storage);
+            define_getter(def, "gpu", get_worker_gpu);
         }
         def.add_attribute(AttributeDef {
             id: "hardwareConcurrency",
@@ -139,5 +140,16 @@ fn get_hardware_concurrency(
 ) -> Completion<JsValue, Types> {
     with_worker_navigator_ref(this, ec, |navigator, ec| {
         Ok(ec.value_from_number(navigator.hardware_concurrency() as f64))
+    })
+}
+
+/// <https://www.w3.org/TR/webgpu/#dom-navigatorgpu-gpu>
+fn get_worker_gpu(
+    this: &JsValue,
+    _args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    with_worker_navigator_ref(this, ec, |navigator, ec| {
+        Ok(Types::value_from_object(navigator.gpu(ec)?))
     })
 }

@@ -322,6 +322,12 @@ demo page's "Animate sources".
 
 ## Known issues
 
+- **Module scripts only run from the navigation path.** `execute_parser_scripts`
+  still warns and skips module scripts, import maps and `import.meta` are
+  absent, and the document module map tracks completion and failure
+  document-wide: one failed graph fails every pending module script and dynamic
+  import in the document.
+
 - **A physical click repaints the whole document.** blitz focuses the clicked
   element on pointer-down (`set_focus_to`) and requests a repaint for it, so
   pressing a button re-records the page's scene. Separately, a document that

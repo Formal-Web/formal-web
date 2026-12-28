@@ -640,6 +640,54 @@ impl JsEngine<BoaTypes> for BoaContext {
         todo!("Boa module evaluation")
     }
 
+    fn compile_module(
+        &mut self,
+        _key: &str,
+        _base_url: &str,
+        _source: &str,
+        _realm: &boa_engine::realm::Realm,
+    ) -> Completion<Vec<String>, BoaTypes>
+    where
+        BoaTypes: JsTypesWithRealm,
+    {
+        Err(self.new_type_error("module scripts are not supported by the Boa backend"))
+    }
+
+    fn evaluate_compiled_module(
+        &mut self,
+        _key: &str,
+        _realm: &boa_engine::realm::Realm,
+    ) -> Completion<(), BoaTypes>
+    where
+        BoaTypes: JsTypesWithRealm,
+    {
+        Err(self.new_type_error("module scripts are not supported by the Boa backend"))
+    }
+
+    fn complete_dynamic_import(
+        &mut self,
+        _id: u64,
+        _module_key: &str,
+        _realm: &boa_engine::realm::Realm,
+    ) -> Completion<(), BoaTypes>
+    where
+        BoaTypes: JsTypesWithRealm,
+    {
+        Err(self.new_type_error("module scripts are not supported by the Boa backend"))
+    }
+
+    fn reject_dynamic_import(
+        &mut self,
+        _id: u64,
+        _message: &str,
+        _realm: &boa_engine::realm::Realm,
+    ) -> Completion<(), BoaTypes>
+    where
+        BoaTypes: JsTypesWithRealm,
+    {
+        Err(self.new_type_error("module scripts are not supported by the Boa backend"))
+    }
+
     // ── §25 ArrayBuffer — creation ──────────────────────────────────────
 
     fn allocate_array_buffer(

@@ -39,6 +39,7 @@ pub(crate) mod images_processing_model;
 mod location;
 pub(crate) mod message_event;
 pub(crate) mod messageport;
+pub(crate) mod module_script;
 mod navigator;
 pub(crate) use navigator::Navigator;
 pub(crate) mod page_transition_event;

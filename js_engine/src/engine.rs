@@ -1073,6 +1073,42 @@ pub trait JsEngine<T: JsTypes> {
     where
         T: JsTypesWithRealm;
 
+    /// <https://html.spec.whatwg.org/#creating-a-javascript-module-script>
+    fn compile_module(
+        &mut self,
+        key: &str,
+        base_url: &str,
+        source: &str,
+        realm: &T::Realm,
+    ) -> Completion<Vec<String>, T>
+    where
+        T: JsTypesWithRealm;
+
+    /// <https://tc39.es/ecma262/#sec-evaluatemodule>
+    fn evaluate_compiled_module(&mut self, key: &str, realm: &T::Realm) -> Completion<(), T>
+    where
+        T: JsTypesWithRealm;
+
+    /// <https://html.spec.whatwg.org/#finishloadingimportedmodule>
+    fn complete_dynamic_import(
+        &mut self,
+        id: u64,
+        module_key: &str,
+        realm: &T::Realm,
+    ) -> Completion<(), T>
+    where
+        T: JsTypesWithRealm;
+
+    /// <https://html.spec.whatwg.org/#finishloadingimportedmodule>
+    fn reject_dynamic_import(
+        &mut self,
+        id: u64,
+        message: &str,
+        realm: &T::Realm,
+    ) -> Completion<(), T>
+    where
+        T: JsTypesWithRealm;
+
     // ────────────────────────────────────────────────────────────────────────
     // §25.1 ArrayBuffer Abstract Operations — creation
     // ────────────────────────────────────────────────────────────────────────
@@ -1147,6 +1183,8 @@ pub type PromiseRejectionTrackerHook<T> =
 pub type EnqueuePromiseJobHook<T> =
     Rc<dyn Fn(Box<dyn FnOnce()>, Option<<T as JsTypesWithRealm>::Realm>)>;
 pub type LoadImportedModuleHook<T> = Rc<dyn Fn(ModuleRequest<T>, PromiseCapability<T>)>;
+pub type ResolveModuleSpecifierHook = Rc<dyn Fn(&str, &str) -> Option<String>>;
+pub type ImportModuleDynamicallyHook = Rc<dyn Fn(u64, &str, &str)>;
 
 /// <https://html.spec.whatwg.org/#javascript-specification-host-hooks>
 pub struct HostHooks<T: JsTypesWithRealm> {
@@ -1161,6 +1199,12 @@ pub struct HostHooks<T: JsTypesWithRealm> {
 
     /// <https://html.spec.whatwg.org/#hostloadimportedmodule>
     pub load_imported_module: Option<LoadImportedModuleHook<T>>,
+
+    /// <https://html.spec.whatwg.org/#resolve-a-module-specifier>
+    pub resolve_module_specifier: Option<ResolveModuleSpecifierHook>,
+
+    /// <https://html.spec.whatwg.org/#hostloadimportedmodule>
+    pub import_module_dynamically: Option<ImportModuleDynamicallyHook>,
 }
 
 impl<T: JsTypesWithRealm> HostHooks<T> {
@@ -1170,6 +1214,8 @@ impl<T: JsTypesWithRealm> HostHooks<T> {
             promise_rejection_tracker: None,
             enqueue_promise_job: None,
             load_imported_module: None,
+            resolve_module_specifier: None,
+            import_module_dynamically: None,
         }
     }
 }

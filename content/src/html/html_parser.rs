@@ -247,9 +247,11 @@ pub enum PendingParserScript {
         src: String,
         is_async: bool,
         is_defer: bool,
+        is_module: bool,
     },
     Inline {
         source: String,
+        is_module: bool,
     },
 }
 
@@ -307,11 +309,17 @@ pub fn execute_parser_scripts(
 ) -> Result<(), String> {
     for script in scripts {
         match script {
-            PendingParserScript::External { src, .. } => {
-                warn!("external script fetch is not implemented yet: {src}");
+            PendingParserScript::External { src, is_module, .. } => {
+                if is_module {
+                    warn!("module script fetch is not implemented for this document: {src}");
+                } else {
+                    warn!("external script fetch is not implemented yet: {src}");
+                }
             }
-            PendingParserScript::Inline { source } => {
-                if let Err(error) = settings.evaluate_script(&source) {
+            PendingParserScript::Inline { source, is_module } => {
+                if is_module {
+                    warn!("inline module script is not implemented for this document");
+                } else if let Err(error) = settings.evaluate_script(&source) {
                     error!("[parser script] content error: {error}");
                 }
             }
@@ -324,17 +332,23 @@ pub fn execute_parser_scripts(
 fn parser_script_for_node(document: &BaseDocument, node_id: NodeId) -> Option<PendingParserScript> {
     let node = document.get_node(node_id)?;
     let element = node.element_data()?;
-    if let Some(script_type) = element.attr(blitz_dom::local_name!("type")) {
-        let script_type = normalized_script_type(script_type);
-        if script_type == "module" || !is_classic_javascript_type(&script_type) {
-            return None;
-        }
+    let script_type = element
+        .attr(blitz_dom::local_name!("type"))
+        .map(normalized_script_type);
+    let is_module = script_type.as_deref() == Some("module");
+    if let Some(script_type) = script_type.as_deref()
+        && !script_type.is_empty()
+        && !is_classic_javascript_type(script_type)
+        && !is_module
+    {
+        return None;
     }
     if let Some(src) = element.attr(blitz_dom::local_name!("src")) {
         return Some(PendingParserScript::External {
             src: src.to_owned(),
             is_async: element.attr(blitz_dom::local_name!("async")).is_some(),
             is_defer: element.attr(blitz_dom::local_name!("defer")).is_some(),
+            is_module,
         });
     }
     let source = node.text_content();
@@ -342,5 +356,5 @@ fn parser_script_for_node(document: &BaseDocument, node_id: NodeId) -> Option<Pe
         return None;
     }
 
-    Some(PendingParserScript::Inline { source })
+    Some(PendingParserScript::Inline { source, is_module })
 }

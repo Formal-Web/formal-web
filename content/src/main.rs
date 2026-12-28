@@ -53,8 +53,11 @@ use crate::html::workers::dedicated_worker_agent::{
 };
 use crate::html::{
     EnvironmentSettingsObject, HTMLImageElement, HTMLVideoElement, JsHtmlParserProvider,
-    MessageEvent, PendingParserScript, SandboxingFlagSet, Window, execute_parser_scripts,
-    fire_a_page_transition_event, parse_html_into_document, process_iframe_attributes,
+    MessageEvent, PendingParserScript, SandboxingFlagSet, Window,
+    environment_settings_object::DynamicImportRequest,
+    execute_parser_scripts, fire_a_page_transition_event,
+    module_script::resolve_a_module_specifier,
+    parse_html_into_document, process_iframe_attributes,
     run_dom_post_connection_steps_for_document, run_dom_removing_steps_for_document,
     run_iframe_load_event_steps_for_traversable, run_iframe_post_connection_steps,
     run_iframe_removing_steps,
@@ -88,7 +91,7 @@ use blitz_traits::shell::{ClipboardError, ColorScheme, ShellProvider, Viewport};
 use data_url::DataUrl;
 use html5ever::local_name;
 use ipc_messages::filesystem::FileSystemRequest;
-use js_engine::{EcmascriptHost, ExecutionContext, JsTypes};
+use js_engine::{EcmascriptHost, ExecutionContext, JsEngine, JsTypes};
 
 use crate::fetch::{FetchContext, InternalFetchRequest, fetch};
 use ipc_messages::content::Command::{
@@ -207,6 +210,11 @@ pub(crate) enum PendingNetworkHandler {
         document_id: DocumentId,
         script_id: u64,
     },
+    /// One node of a module script graph being fetched.
+    ModuleScript {
+        document_id: DocumentId,
+        url: String,
+    },
 }
 
 pub(crate) struct LocalContentState {
@@ -294,10 +302,47 @@ impl ShellProvider for ContentShellProvider {
 
 #[derive(Clone)]
 enum DeferredScriptState {
-    Inline { source: String },
-    ExternalPending { src: String },
-    ExternalReady { source: String },
-    ExternalFailed { src: String },
+    Inline {
+        source: String,
+    },
+    ExternalPending {
+        src: String,
+    },
+    ExternalReady {
+        source: String,
+    },
+    ExternalFailed {
+        src: String,
+    },
+    ModulePending {
+        key: String,
+        base_url: String,
+        source: Option<String>,
+    },
+    ModuleReady {
+        key: String,
+    },
+    ModuleFailed {
+        key: String,
+    },
+}
+
+/// <https://html.spec.whatwg.org/#concept-document-module-map>
+struct ModuleRecord {
+    base_url: String,
+    state: ModuleRecordState,
+}
+
+struct PendingDynamicImport {
+    id: u64,
+    key: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModuleRecordState {
+    Fetching,
+    Compiled,
+    Failed,
 }
 
 /// One entry of a document's list of scripts that will execute when the
@@ -431,6 +476,11 @@ pub(crate) struct ContentDocument {
     deferred_scripts: Vec<DeferredScript>,
     /// <https://html.spec.whatwg.org/#set-of-scripts-that-will-execute-as-soon-as-possible>
     async_scripts: Vec<DeferredScript>,
+    /// <https://html.spec.whatwg.org/#concept-document-module-map>
+    module_map: HashMap<String, ModuleRecord>,
+    pending_module_fetches: usize,
+    module_load_failed: bool,
+    pending_dynamic_imports: Vec<PendingDynamicImport>,
     /// <https://html.spec.whatwg.org/#has-a-style-sheet-that-is-blocking-scripts>
     /// <https://html.spec.whatwg.org/#delay-the-load-event>
     /// Shared with the document's `DocumentProviders`, whose hooks add and
@@ -1054,7 +1104,8 @@ impl ContentProcess {
         let document_id = match &pending {
             PendingNetworkHandler::Asset { document_id, .. }
             | PendingNetworkHandler::Image { document_id, .. }
-            | PendingNetworkHandler::DeferredScript { document_id, .. } => Some(*document_id),
+            | PendingNetworkHandler::DeferredScript { document_id, .. }
+            | PendingNetworkHandler::ModuleScript { document_id, .. } => Some(*document_id),
         };
         let blob_url = document_id
             .and_then(|document_id| self.documents.get(&document_id))
@@ -1078,12 +1129,44 @@ impl ContentProcess {
         )
     }
 
-    fn deferred_script_state(script: PendingParserScript) -> DeferredScriptState {
+    fn deferred_script_state(
+        script: PendingParserScript,
+        script_id: u64,
+        document_base_url: &Url,
+    ) -> DeferredScriptState {
         match script {
-            PendingParserScript::Inline { source } => DeferredScriptState::Inline { source },
-            PendingParserScript::External { src, .. } => {
-                DeferredScriptState::ExternalPending { src }
-            }
+            PendingParserScript::Inline {
+                source,
+                is_module: false,
+            } => DeferredScriptState::Inline { source },
+            PendingParserScript::Inline {
+                source,
+                is_module: true,
+            } => DeferredScriptState::ModulePending {
+                key: format!("inline-module-{script_id}"),
+                base_url: document_base_url.as_str().to_owned(),
+                source: Some(source),
+            },
+            PendingParserScript::External {
+                src,
+                is_module: false,
+                ..
+            } => DeferredScriptState::ExternalPending { src },
+            PendingParserScript::External {
+                src,
+                is_module: true,
+                ..
+            } => match document_base_url.join(&src) {
+                Ok(url) => {
+                    let url = url.as_str().to_owned();
+                    DeferredScriptState::ModulePending {
+                        key: url.clone(),
+                        base_url: url,
+                        source: None,
+                    }
+                }
+                Err(_) => DeferredScriptState::ModuleFailed { key: src },
+            },
         }
     }
 
@@ -1149,13 +1232,24 @@ impl ContentProcess {
             match script {
                 DeferredScriptState::ExternalPending { src }
                 | DeferredScriptState::ExternalFailed { src } => src.clone(),
-                DeferredScriptState::Inline { .. } | DeferredScriptState::ExternalReady { .. } => {
-                    return;
-                }
+                DeferredScriptState::ModulePending { key, .. }
+                | DeferredScriptState::ModuleFailed { key } => key.clone(),
+                DeferredScriptState::Inline { .. }
+                | DeferredScriptState::ExternalReady { .. }
+                | DeferredScriptState::ModuleReady { .. } => return,
             }
         };
+        let is_module = matches!(
+            self.script_state(document_id, script_id),
+            Some(DeferredScriptState::ModulePending { .. })
+                | Some(DeferredScriptState::ModuleFailed { .. })
+        );
         if let Some(script) = self.deferred_script_state_mut(document_id, script_id) {
-            *script = DeferredScriptState::ExternalFailed { src: failed_src };
+            *script = if is_module {
+                DeferredScriptState::ModuleFailed { key: failed_src }
+            } else {
+                DeferredScriptState::ExternalFailed { src: failed_src }
+            };
         }
         if self.is_async_script(document_id, script_id) {
             self.run_unblocked_async_scripts(document_id);
@@ -1214,6 +1308,8 @@ impl ContentProcess {
                     script.state,
                     DeferredScriptState::ExternalReady { .. }
                         | DeferredScriptState::ExternalFailed { .. }
+                        | DeferredScriptState::ModuleReady { .. }
+                        | DeferredScriptState::ModuleFailed { .. }
                 )
             })
             .filter(|script| {
@@ -1239,10 +1335,16 @@ impl ContentProcess {
             DeferredScriptState::ExternalReady { source } => {
                 self.run_script_source(document_id, script_id, source);
             }
+            DeferredScriptState::ModuleReady { key } => {
+                self.run_module_script(document_id, script_id, key);
+            }
             // Note: The spec fires an event named `error` at the script element
             // whose fetch failed; the element's `error` event is not implemented.
-            DeferredScriptState::ExternalFailed { .. } => {}
-            DeferredScriptState::Inline { .. } | DeferredScriptState::ExternalPending { .. } => {}
+            DeferredScriptState::ExternalFailed { .. }
+            | DeferredScriptState::ModuleFailed { .. } => {}
+            DeferredScriptState::Inline { .. }
+            | DeferredScriptState::ExternalPending { .. }
+            | DeferredScriptState::ModulePending { .. } => {}
         }
         if let Some(content_document) = self.documents.get_mut(&document_id) {
             content_document
@@ -1305,6 +1407,447 @@ impl ContentProcess {
         Ok(())
     }
 
+    /// <https://html.spec.whatwg.org/#execute-the-script-block>
+    fn run_module_script(&mut self, document_id: DocumentId, script_id: u64, key: &str) {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return;
+        };
+        if !content_document.settings.scripts_allowed() {
+            return;
+        }
+        let engine = &mut content_document.settings.realm_execution_context;
+        let realm = engine.current_realm();
+        if let Err(error) = JsEngine::evaluate_compiled_module(engine, key, &realm) {
+            let message = engine
+                .to_rust_string(error)
+                .unwrap_or_else(|_| String::from("unknown module evaluation error"));
+            error!("[module eval #{script_id}] content error: {message}");
+        }
+        if let Err(error) = content_document.settings.perform_a_microtask_checkpoint() {
+            error!("failed to run the module script's microtask checkpoint: {error}");
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/#fetching-scripts>
+    fn start_module_script(
+        &mut self,
+        document_id: DocumentId,
+        script_id: u64,
+        key: String,
+        base_url: String,
+        source: Option<String>,
+    ) {
+        if let Some(content_document) = self.documents.get(&document_id) {
+            content_document
+                .load_state
+                .borrow_mut()
+                .delay_the_load_event(LoadEventDelayHolder::Script { script_id });
+        }
+        let Some(source) = source else {
+            let existing = self
+                .documents
+                .get(&document_id)
+                .and_then(|content_document| content_document.module_map.get(&key))
+                .map(|record| record.state);
+            match existing {
+                Some(ModuleRecordState::Compiled) => {
+                    self.maybe_complete_module_graph(document_id);
+                }
+                Some(ModuleRecordState::Failed) => {
+                    self.fail_module_graph(document_id, &key, false);
+                }
+                Some(ModuleRecordState::Fetching) => {}
+                None => {
+                    let Some(traversable_id) = self
+                        .documents
+                        .get(&document_id)
+                        .map(|content_document| content_document.traversable_id)
+                    else {
+                        return;
+                    };
+                    if let Some(content_document) = self.documents.get_mut(&document_id) {
+                        content_document.module_map.insert(
+                            key.clone(),
+                            ModuleRecord {
+                                base_url: base_url.clone(),
+                                state: ModuleRecordState::Fetching,
+                            },
+                        );
+                        content_document.pending_module_fetches += 1;
+                    }
+                    let request_url = match Url::parse(&key) {
+                        Ok(url) => url,
+                        Err(error) => {
+                            error!("module script URL could not be parsed: {key}: {error}");
+                            self.fail_module_graph(document_id, &key, true);
+                            return;
+                        }
+                    };
+                    let handler_id = DocumentFetchId::new();
+                    if let Err(error) = self.request_remote_fetch(
+                        handler_id,
+                        traversable_id,
+                        PendingNetworkHandler::ModuleScript {
+                            document_id,
+                            url: key.clone(),
+                        },
+                        Request::get(request_url),
+                    ) {
+                        error!("failed to start module fetch for `{key}`: {error}");
+                        self.fail_module_graph(document_id, &key, true);
+                    }
+                }
+            }
+            return;
+        };
+        let already_registered = self
+            .documents
+            .get(&document_id)
+            .is_some_and(|content_document| content_document.module_map.contains_key(&key));
+        if !already_registered && let Some(content_document) = self.documents.get_mut(&document_id)
+        {
+            content_document.module_map.insert(
+                key.clone(),
+                ModuleRecord {
+                    base_url: base_url.clone(),
+                    state: ModuleRecordState::Fetching,
+                },
+            );
+        }
+        if let Err(error) = self.compile_module_node(document_id, &key, &base_url, source) {
+            error!("[module fetch] content error: {error}");
+            self.fail_module_graph(document_id, &key, false);
+            return;
+        }
+        self.maybe_complete_module_graph(document_id);
+    }
+
+    /// <https://html.spec.whatwg.org/#fetching-scripts>
+    fn compile_module_node(
+        &mut self,
+        document_id: DocumentId,
+        key: &str,
+        base_url: &str,
+        source: String,
+    ) -> Result<(), String> {
+        let requests = {
+            let content_document = self
+                .documents
+                .get_mut(&document_id)
+                .ok_or_else(|| format!("unknown document id: {document_id}"))?;
+            if !content_document.settings.scripts_allowed() {
+                return Ok(());
+            }
+            let engine = &mut content_document.settings.realm_execution_context;
+            let realm = engine.current_realm();
+            match JsEngine::compile_module(engine, key, base_url, &source, &realm) {
+                Ok(requests) => requests,
+                Err(error) => {
+                    let message = engine
+                        .to_rust_string(error)
+                        .unwrap_or_else(|_| String::from("unknown module compile error"));
+                    return Err(format!("failed to compile module `{key}`: {message}"));
+                }
+            }
+        };
+        let mut child_fetches = Vec::new();
+        let mut resolve_error = None;
+        {
+            let content_document = self
+                .documents
+                .get_mut(&document_id)
+                .ok_or_else(|| format!("unknown document id: {document_id}"))?;
+            if let Some(record) = content_document.module_map.get_mut(key) {
+                record.state = ModuleRecordState::Compiled;
+            }
+            for specifier in requests {
+                let Some(url) = resolve_a_module_specifier(base_url, &specifier) else {
+                    resolve_error = Some(format!(
+                        "failed to resolve module specifier `{specifier}` from `{base_url}`"
+                    ));
+                    break;
+                };
+                if !content_document.module_map.contains_key(&url) {
+                    content_document.module_map.insert(
+                        url.clone(),
+                        ModuleRecord {
+                            base_url: url.clone(),
+                            state: ModuleRecordState::Fetching,
+                        },
+                    );
+                    content_document.pending_module_fetches += 1;
+                    child_fetches.push(url);
+                }
+            }
+        }
+        if let Some(error) = resolve_error {
+            return Err(error);
+        }
+        for url in child_fetches {
+            let Some(traversable_id) = self
+                .documents
+                .get(&document_id)
+                .map(|content_document| content_document.traversable_id)
+            else {
+                return Err(format!("unknown document id: {document_id}"));
+            };
+            let request_url = Url::parse(&url)
+                .map_err(|error| format!("module URL could not be parsed `{url}`: {error}"))?;
+            let handler_id = DocumentFetchId::new();
+            if let Err(error) = self.request_remote_fetch(
+                handler_id,
+                traversable_id,
+                PendingNetworkHandler::ModuleScript {
+                    document_id,
+                    url: url.clone(),
+                },
+                Request::get(request_url),
+            ) {
+                if let Some(content_document) = self.documents.get_mut(&document_id) {
+                    content_document.pending_module_fetches =
+                        content_document.pending_module_fetches.saturating_sub(1);
+                    content_document.module_load_failed = true;
+                }
+                return Err(format!("failed to start module fetch for `{url}`: {error}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn complete_module_fetch(&mut self, document_id: DocumentId, url: &str, body: Vec<u8>) {
+        let Some(base_url) = self
+            .documents
+            .get(&document_id)
+            .and_then(|content_document| content_document.module_map.get(url))
+            .map(|record| record.base_url.clone())
+        else {
+            return;
+        };
+        let failed = self
+            .documents
+            .get(&document_id)
+            .is_none_or(|content_document| content_document.module_load_failed);
+        if failed {
+            if let Some(content_document) = self.documents.get_mut(&document_id) {
+                content_document.pending_module_fetches =
+                    content_document.pending_module_fetches.saturating_sub(1);
+            }
+            return;
+        }
+        let source = String::from_utf8_lossy(&body).into_owned();
+        let result = self.compile_module_node(document_id, url, &base_url, source);
+        match result {
+            Ok(()) => {
+                if let Some(content_document) = self.documents.get_mut(&document_id) {
+                    content_document.pending_module_fetches =
+                        content_document.pending_module_fetches.saturating_sub(1);
+                }
+                self.maybe_complete_module_graph(document_id);
+            }
+            Err(error) => {
+                error!("[module fetch] content error: {error}");
+                self.fail_module_graph(document_id, url, true);
+            }
+        }
+    }
+
+    fn fail_module_graph(
+        &mut self,
+        document_id: DocumentId,
+        url: &str,
+        decrement_pending_fetch: bool,
+    ) {
+        let pending_dynamic_imports = {
+            let Some(content_document) = self.documents.get_mut(&document_id) else {
+                return;
+            };
+            if let Some(record) = content_document.module_map.get_mut(url) {
+                record.state = ModuleRecordState::Failed;
+            }
+            if decrement_pending_fetch {
+                content_document.pending_module_fetches =
+                    content_document.pending_module_fetches.saturating_sub(1);
+            }
+            content_document.module_load_failed = true;
+            std::mem::take(&mut content_document.pending_dynamic_imports)
+        };
+        for pending in pending_dynamic_imports {
+            self.reject_dynamic_import(document_id, pending.id, "module failed to load");
+        }
+        self.fail_pending_module_scripts(document_id);
+    }
+
+    fn fail_pending_module_scripts(&mut self, document_id: DocumentId) {
+        let mut script_ids = Vec::new();
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return;
+        };
+        for script in content_document.deferred_scripts.iter_mut() {
+            if let DeferredScriptState::ModulePending { key, .. } = &script.state {
+                script.state = DeferredScriptState::ModuleFailed { key: key.clone() };
+                script_ids.push(script.script_id);
+            }
+        }
+        for script in content_document.async_scripts.iter_mut() {
+            if let DeferredScriptState::ModulePending { key, .. } = &script.state {
+                script.state = DeferredScriptState::ModuleFailed { key: key.clone() };
+                script_ids.push(script.script_id);
+            }
+        }
+        for script_id in script_ids {
+            self.release_the_load_event(document_id, LoadEventDelayHolder::Script { script_id });
+        }
+        self.notify_spins(SpinEvent::ScriptReady { document_id });
+    }
+
+    fn maybe_complete_module_graph(&mut self, document_id: DocumentId) {
+        let (script_ids, dynamic_imports) = {
+            let Some(content_document) = self.documents.get_mut(&document_id) else {
+                return;
+            };
+            if content_document.pending_module_fetches != 0 || content_document.module_load_failed {
+                return;
+            }
+            let mut script_ids = Vec::new();
+            for script in content_document.deferred_scripts.iter_mut() {
+                if let DeferredScriptState::ModulePending { key, .. } = &script.state {
+                    script.state = DeferredScriptState::ModuleReady { key: key.clone() };
+                    script_ids.push(script.script_id);
+                }
+            }
+            for script in content_document.async_scripts.iter_mut() {
+                if let DeferredScriptState::ModulePending { key, .. } = &script.state {
+                    script.state = DeferredScriptState::ModuleReady { key: key.clone() };
+                    script_ids.push(script.script_id);
+                }
+            }
+            (
+                script_ids,
+                std::mem::take(&mut content_document.pending_dynamic_imports),
+            )
+        };
+        for script_id in script_ids {
+            self.release_the_load_event(document_id, LoadEventDelayHolder::Script { script_id });
+        }
+        for pending in dynamic_imports {
+            self.complete_dynamic_import(document_id, pending.id, &pending.key);
+        }
+        self.notify_spins(SpinEvent::ScriptReady { document_id });
+    }
+
+    fn drain_dynamic_import_requests(&mut self) {
+        let mut requests = Vec::new();
+        for (document_id, content_document) in self.documents.iter_mut() {
+            for request in content_document.settings.take_dynamic_import_requests() {
+                requests.push((*document_id, request));
+            }
+        }
+        for (document_id, request) in requests {
+            self.start_dynamic_import(document_id, request);
+        }
+    }
+
+    fn start_dynamic_import(&mut self, document_id: DocumentId, request: DynamicImportRequest) {
+        let Some(key) = resolve_a_module_specifier(&request.referrer_base_url, &request.specifier)
+        else {
+            self.reject_dynamic_import(
+                document_id,
+                request.id,
+                &format!(
+                    "Failed to resolve module specifier \"{}\"",
+                    request.specifier
+                ),
+            );
+            return;
+        };
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return;
+        };
+        if content_document.module_load_failed {
+            self.reject_dynamic_import(document_id, request.id, "module graph failed to load");
+            return;
+        }
+        let state = content_document
+            .module_map
+            .get(&key)
+            .map(|record| record.state);
+        content_document
+            .pending_dynamic_imports
+            .push(PendingDynamicImport {
+                id: request.id,
+                key: key.clone(),
+            });
+        match state {
+            Some(ModuleRecordState::Compiled) => {
+                self.maybe_complete_module_graph(document_id);
+            }
+            Some(ModuleRecordState::Failed) => {
+                self.fail_module_graph(document_id, &key, false);
+            }
+            Some(ModuleRecordState::Fetching) => {}
+            None => {
+                let traversable_id = content_document.traversable_id;
+                content_document.module_map.insert(
+                    key.clone(),
+                    ModuleRecord {
+                        base_url: key.clone(),
+                        state: ModuleRecordState::Fetching,
+                    },
+                );
+                content_document.pending_module_fetches += 1;
+                let request_url = match Url::parse(&key) {
+                    Ok(url) => url,
+                    Err(error) => {
+                        error!("dynamic import URL could not be parsed: {key}: {error}");
+                        self.fail_module_graph(document_id, &key, true);
+                        return;
+                    }
+                };
+                let handler_id = DocumentFetchId::new();
+                if let Err(error) = self.request_remote_fetch(
+                    handler_id,
+                    traversable_id,
+                    PendingNetworkHandler::ModuleScript {
+                        document_id,
+                        url: key.clone(),
+                    },
+                    Request::get(request_url),
+                ) {
+                    error!("failed to start dynamic module fetch for `{key}`: {error}");
+                    self.fail_module_graph(document_id, &key, true);
+                }
+            }
+        }
+    }
+
+    fn complete_dynamic_import(&mut self, document_id: DocumentId, id: u64, key: &str) {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return;
+        };
+        let engine = &mut content_document.settings.realm_execution_context;
+        let realm = engine.current_realm();
+        if let Err(error) = JsEngine::complete_dynamic_import(engine, id, key, &realm) {
+            let message = engine
+                .to_rust_string(error)
+                .unwrap_or_else(|_| String::from("unknown dynamic import error"));
+            error!("[dynamic import #{id}] error: {message}");
+        }
+    }
+
+    fn reject_dynamic_import(&mut self, document_id: DocumentId, id: u64, message: &str) {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return;
+        };
+        let engine = &mut content_document.settings.realm_execution_context;
+        let realm = engine.current_realm();
+        if let Err(error) = JsEngine::reject_dynamic_import(engine, id, message, &realm) {
+            let display = engine
+                .to_rust_string(error)
+                .unwrap_or_else(|_| String::from("unknown dynamic import rejection error"));
+            error!("[dynamic import #{id}] rejection error: {display}");
+        }
+    }
+
     fn allocate_navigable_id(&self) -> Result<NavigableId, String> {
         Ok(NavigableId::new())
     }
@@ -1350,6 +1893,10 @@ impl ContentProcess {
                     page_showing: false,
                     deferred_scripts: Vec::new(),
                     async_scripts: Vec::new(),
+                    module_map: HashMap::new(),
+                    pending_module_fetches: 0,
+                    module_load_failed: false,
+                    pending_dynamic_imports: Vec::new(),
                     load_state: Rc::new(RefCell::new(DocumentLoadState::new())),
                     ready_for_post_load_tasks: false,
                     navigable_container_states: HashMap::new(),
@@ -1435,12 +1982,17 @@ impl ContentProcess {
             | DeferredScriptState::ExternalReady { source } => {
                 self.run_script_source(document_id, script_id, source);
             }
+            DeferredScriptState::ModuleReady { key } => {
+                self.run_module_script(document_id, script_id, key);
+            }
             // Note: The spec fires an event named `error` at the script element
             // whose fetch failed; the element's `error` event is not implemented.
-            DeferredScriptState::ExternalFailed { .. } => {}
+            DeferredScriptState::ExternalFailed { .. }
+            | DeferredScriptState::ModuleFailed { .. } => {}
             // Note: The spin only resumes once the head script is ready, so a
             // pending fetch is never executed.
-            DeferredScriptState::ExternalPending { .. } => {}
+            DeferredScriptState::ExternalPending { .. }
+            | DeferredScriptState::ModulePending { .. } => {}
         }
         // Step 1.3: Remove the first script element from document's list of scripts
         // that will execute when the document has finished parsing (i.e. shift out
@@ -1866,6 +2418,10 @@ impl ContentProcess {
                 page_showing: false,
                 deferred_scripts: Vec::new(),
                 async_scripts: Vec::new(),
+                module_map: HashMap::new(),
+                pending_module_fetches: 0,
+                module_load_failed: false,
+                pending_dynamic_imports: Vec::new(),
                 load_state: Rc::new(RefCell::new(DocumentLoadState::new())),
                 ready_for_post_load_tasks: false,
                 navigable_container_states: HashMap::new(),
@@ -2262,16 +2818,30 @@ impl ContentProcess {
         let (deferred_scripts, async_scripts) = if settings.scripts_allowed() {
             let mut deferred_scripts = Vec::new();
             let mut async_scripts = Vec::new();
+            let document_base_url = settings.creation_url.clone();
             for (index, parser_script) in parser_scripts.into_iter().enumerate() {
                 let (is_async, parser_blocking) = match &parser_script {
                     PendingParserScript::External {
-                        is_async, is_defer, ..
-                    } => (*is_async, !is_async && !is_defer),
-                    PendingParserScript::Inline { .. } => (false, true),
+                        is_async,
+                        is_defer,
+                        is_module,
+                        ..
+                    } => {
+                        if *is_module {
+                            (*is_async, false)
+                        } else {
+                            (*is_async, !is_async && !is_defer)
+                        }
+                    }
+                    PendingParserScript::Inline { is_module, .. } => (false, !is_module),
                 };
                 let script = DeferredScript {
                     script_id: index as u64,
-                    state: Self::deferred_script_state(parser_script),
+                    state: Self::deferred_script_state(
+                        parser_script,
+                        index as u64,
+                        &document_base_url,
+                    ),
                     parser_blocking,
                 };
                 if is_async {
@@ -2302,6 +2872,10 @@ impl ContentProcess {
                 page_showing: false,
                 deferred_scripts,
                 async_scripts,
+                module_map: HashMap::new(),
+                pending_module_fetches: 0,
+                module_load_failed: false,
+                pending_dynamic_imports: Vec::new(),
                 load_state: load_state_for_document,
                 ready_for_post_load_tasks: false,
                 navigable_container_states: HashMap::new(),
@@ -2355,7 +2929,10 @@ impl ContentProcess {
                         }
                         DeferredScriptState::Inline { .. }
                         | DeferredScriptState::ExternalReady { .. }
-                        | DeferredScriptState::ExternalFailed { .. } => None,
+                        | DeferredScriptState::ExternalFailed { .. }
+                        | DeferredScriptState::ModulePending { .. }
+                        | DeferredScriptState::ModuleReady { .. }
+                        | DeferredScriptState::ModuleFailed { .. } => None,
                     })
                     .collect::<Vec<_>>()
             })
@@ -2366,6 +2943,40 @@ impl ContentProcess {
                 error!("[deferred fetch] content error: {error}");
                 self.mark_deferred_script_failed(document_id, script_id);
             }
+        }
+
+        let module_starts = self
+            .documents
+            .get(&document_id)
+            .map(|content_document| {
+                content_document
+                    .deferred_scripts
+                    .iter()
+                    .chain(content_document.async_scripts.iter())
+                    .filter_map(|script| match &script.state {
+                        DeferredScriptState::ModulePending {
+                            key,
+                            base_url,
+                            source,
+                        } => Some((
+                            script.script_id,
+                            key.clone(),
+                            base_url.clone(),
+                            source.clone(),
+                        )),
+                        DeferredScriptState::Inline { .. }
+                        | DeferredScriptState::ExternalPending { .. }
+                        | DeferredScriptState::ExternalReady { .. }
+                        | DeferredScriptState::ExternalFailed { .. }
+                        | DeferredScriptState::ModuleReady { .. }
+                        | DeferredScriptState::ModuleFailed { .. } => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        for (script_id, key, base_url, source) in module_starts {
+            self.start_module_script(document_id, script_id, key, base_url, source);
         }
 
         self.report_document_title(traversable_id, top_level_traversable_id, document_id);
@@ -2760,6 +3371,10 @@ impl ContentProcess {
                     ..
                 }
                 | PendingNetworkHandler::DeferredScript {
+                    document_id: pending_document_id,
+                    ..
+                }
+                | PendingNetworkHandler::ModuleScript {
                     document_id: pending_document_id,
                     ..
                 } => *pending_document_id != document_id,
@@ -4860,6 +5475,26 @@ impl ContentProcess {
                 self.note_ui_state_update(traversable_id);
                 Ok(())
             }
+            PendingNetworkHandler::ModuleScript { document_id, url } => {
+                if deferred_script_response_is_executable(&response) {
+                    self.complete_module_fetch(document_id, &url, response.body);
+                } else {
+                    warn!(
+                        "content module script rejected: url={} status={} content-type={}",
+                        response.final_url, response.status, response.content_type,
+                    );
+                    self.fail_module_graph(document_id, &url, true);
+                }
+                let Some(content_document) = self.documents.get(&document_id) else {
+                    error!(
+                        "[content] complete_document_fetch (module script): document {document_id} not found"
+                    );
+                    return Ok(());
+                };
+                let traversable_id = content_document.traversable_id;
+                self.note_ui_state_update(traversable_id);
+                Ok(())
+            }
         }
     }
 
@@ -4911,6 +5546,18 @@ impl ContentProcess {
                     "fail deferred-script fetch handler={} traversable={} document={} script_id={}",
                     handler_id, traversable_id, document_id, script_id,
                 ));
+                self.note_ui_state_update(traversable_id);
+                Ok(())
+            }
+            PendingNetworkHandler::ModuleScript { document_id, url } => {
+                self.fail_module_graph(document_id, &url, true);
+                let Some(content_document) = self.documents.get(&document_id) else {
+                    error!(
+                        "[content] fail_document_fetch (module script): document {document_id} not found"
+                    );
+                    return Ok(());
+                };
+                let traversable_id = content_document.traversable_id;
                 self.note_ui_state_update(traversable_id);
                 Ok(())
             }
@@ -5500,6 +6147,7 @@ impl ContentProcess {
             self.drain_wasm_results();
         }
         steps?;
+        self.drain_dynamic_import_requests();
 
         // Run the iframe DOM mutation steps the task's DOM work recorded.
         self.drain_dom_hook_steps();
@@ -5513,6 +6161,7 @@ impl ContentProcess {
         // Note: Not implemented, as for step 2.5.
         // Step 2.8: "Perform a microtask checkpoint."
         self.perform_microtask_checkpoint()?;
+        self.drain_dynamic_import_requests();
         self.drain_webgpu_after_task();
         Ok(())
     }

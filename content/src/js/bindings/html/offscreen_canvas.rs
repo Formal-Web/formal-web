@@ -1,7 +1,7 @@
 type JsValue = <crate::js::Types as JsTypes>::JsValue;
 type Types = crate::js::Types;
 
-use crate::html::OffscreenCanvas;
+use crate::html::{OffscreenCanvas, OffscreenCanvasContext};
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
 use crate::webidl::enforce_range_unsigned_long_long;
 
@@ -38,7 +38,7 @@ impl WebIdlInterface<crate::js::Types> for OffscreenCanvas {
         def.add_attribute(AttributeDef {
             id: "width",
             getter: get_width,
-            setter: None,
+            setter: Some(set_width),
             static_: false,
             unforgeable: false,
             promise_type: false,
@@ -51,7 +51,7 @@ impl WebIdlInterface<crate::js::Types> for OffscreenCanvas {
         def.add_attribute(AttributeDef {
             id: "height",
             getter: get_height,
-            setter: None,
+            setter: Some(set_height),
             static_: false,
             unforgeable: false,
             promise_type: false,
@@ -107,6 +107,28 @@ fn get_height(
     Ok(ec.value_from_number(f64::from(height)))
 }
 
+fn set_width(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<JsValue, crate::js::Types> {
+    let undefined = ec.value_undefined();
+    let value = ec.to_uint32(args.first().cloned().unwrap_or(undefined))?;
+    try_with_offscreen_canvas_ref(this, ec, |canvas, ec| canvas.set_width(value, ec))??;
+    Ok(ec.value_undefined())
+}
+
+fn set_height(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<JsValue, crate::js::Types> {
+    let undefined = ec.value_undefined();
+    let value = ec.to_uint32(args.first().cloned().unwrap_or(undefined))?;
+    try_with_offscreen_canvas_ref(this, ec, |canvas, ec| canvas.set_height(value, ec))??;
+    Ok(ec.value_undefined())
+}
+
 fn get_context(
     this: &JsValue,
     args: &[JsValue],
@@ -129,10 +151,17 @@ fn get_context(
     let context =
         try_with_offscreen_canvas_ref(this, ec, |canvas, ec| canvas.get_context(&context_id, ec))??;
     match context {
-        Some(context) => {
+        Some(OffscreenCanvasContext::Context2D(context)) => {
             let reflector = context.reflector.clone().ok_or_else(|| {
                 ec.new_type_error("OffscreenCanvasRenderingContext2D has no reflector")
             })?;
+            Ok(Types::value_from_object(reflector))
+        }
+        Some(OffscreenCanvasContext::WebGpu(context)) => {
+            let reflector = context
+                .reflector
+                .clone()
+                .ok_or_else(|| ec.new_type_error("GPUCanvasContext has no reflector"))?;
             Ok(Types::value_from_object(reflector))
         }
         None => Ok(ec.value_null()),

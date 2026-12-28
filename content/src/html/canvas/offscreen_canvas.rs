@@ -9,6 +9,7 @@ use log::error;
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
+use crate::webgpu::canvas::GpuCanvasContext;
 use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::invalid_state_error_value;
 
@@ -21,7 +22,15 @@ type JsObject = <Types as JsTypes>::JsObject;
 pub(crate) enum OffscreenCanvasContextMode {
     None,
     Context2D,
+    WebGpu,
     Detached,
+}
+
+/// The context returned by OffscreenCanvas.getContext.
+#[derive(Clone)]
+pub(crate) enum OffscreenCanvasContext {
+    Context2D(OffscreenCanvasRenderingContext2D),
+    WebGpu(GpuCanvasContext),
 }
 
 /// <https://html.spec.whatwg.org/#offscreencanvas>
@@ -37,11 +46,11 @@ pub struct OffscreenCanvas {
 
     /// <https://html.spec.whatwg.org/#dom-offscreencanvas-width>
     #[ignore_trace]
-    width: u32,
+    width: Rc<Cell<u32>>,
 
     /// <https://html.spec.whatwg.org/#dom-offscreencanvas-height>
     #[ignore_trace]
-    height: u32,
+    height: Rc<Cell<u32>>,
 
     /// The OffscreenCanvas object's context mode; `Rc`-shared because the
     /// bindings and the transfer steps run on a clone of the platform object.
@@ -51,6 +60,9 @@ pub struct OffscreenCanvas {
     /// The cached OffscreenCanvasRenderingContext2D object returned by
     /// `getContext("2d")`, so a second call returns the same object.
     context_2d: GcCell<Option<OffscreenCanvasRenderingContext2D>>,
+
+    /// The cached GPUCanvasContext object returned by `getContext("webgpu")`.
+    context_webgpu: GcCell<Option<GpuCanvasContext>>,
 }
 
 impl OffscreenCanvas {
@@ -63,10 +75,11 @@ impl OffscreenCanvas {
         Self {
             reflector: None,
             canvas_id,
-            width,
-            height,
+            width: Rc::new(Cell::new(width)),
+            height: Rc::new(Cell::new(height)),
             context_mode: Rc::new(Cell::new(OffscreenCanvasContextMode::None)),
             context_2d: gc_cell_new(None, ec),
+            context_webgpu: gc_cell_new(None, ec),
         }
     }
 
@@ -127,12 +140,54 @@ impl OffscreenCanvas {
 
     /// <https://html.spec.whatwg.org/#dom-offscreencanvas-width>
     pub(crate) fn width(&self) -> u32 {
-        self.width
+        self.width.get()
     }
 
     /// <https://html.spec.whatwg.org/#dom-offscreencanvas-height>
     pub(crate) fn height(&self) -> u32 {
-        self.height
+        self.height.get()
+    }
+
+    /// <https://html.spec.whatwg.org/#dom-offscreencanvas-width>
+    pub(crate) fn set_width(
+        &self,
+        value: u32,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        // Step 1: If the given value is equal to this's width, return.
+        if self.width.get() == value {
+            return Ok(());
+        }
+        // Step 2: Set this's width to the given value.
+        self.width.set(value);
+        // Step 3: If this's context mode is 2d or bitmaprenderer, reset the
+        // rendering context to its default state. The WebGPU context's current
+        // texture is expired by the size change.
+        if let Some(context) = self.context_webgpu.get(ec) {
+            context.expire_current_texture();
+        }
+        Ok(())
+    }
+
+    /// <https://html.spec.whatwg.org/#dom-offscreencanvas-height>
+    pub(crate) fn set_height(
+        &self,
+        value: u32,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        // Step 1: If the given value is equal to this's height, return.
+        if self.height.get() == value {
+            return Ok(());
+        }
+        // Step 2: Set this's height to the given value.
+        self.height.set(value);
+        // Step 3: If this's context mode is 2d or bitmaprenderer, reset the
+        // rendering context to its default state. The WebGPU context's current
+        // texture is expired by the size change.
+        if let Some(context) = self.context_webgpu.get(ec) {
+            context.expire_current_texture();
+        }
+        Ok(())
     }
 
     /// The canvas id linking this OffscreenCanvas to its placeholder canvas
@@ -157,7 +212,7 @@ impl OffscreenCanvas {
         &self,
         context_id: &str,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<Option<OffscreenCanvasRenderingContext2D>, Types> {
+    ) -> Completion<Option<OffscreenCanvasContext>, Types> {
         // Step 1: "If options is not an object, then set options to null."
         // Step 2: "Set options to the result of converting options to a JavaScript value."
         // Note: options are not passed or modeled.
@@ -167,7 +222,11 @@ impl OffscreenCanvas {
             // detached / any: throw an "InvalidStateError" DOMException.
             (OffscreenCanvasContextMode::Detached, _) => Err(invalid_state_error_value(ec)),
             // 2d / "2d": return the same object as was returned the last time.
-            (OffscreenCanvasContextMode::Context2D, "2d") => Ok(self.context_2d.borrow(ec).clone()),
+            (OffscreenCanvasContextMode::Context2D, "2d") => Ok(self
+                .context_2d
+                .borrow(ec)
+                .clone()
+                .map(OffscreenCanvasContext::Context2D)),
             // none / "2d": follow the offscreen 2D context creation algorithm, and return its result.
             (OffscreenCanvasContextMode::None, "2d") => {
                 let context = self.create_offscreen_2d_context(ec)?;
@@ -175,11 +234,43 @@ impl OffscreenCanvas {
                 // switch the mode so a later call takes the "2d" row.
                 *self.context_2d.borrow_mut(ec) = Some(context.clone());
                 self.context_mode.set(OffscreenCanvasContextMode::Context2D);
-                Ok(Some(context))
+                Ok(Some(OffscreenCanvasContext::Context2D(context)))
             }
+            // none / "webgpu": follow the WebGPU canvas context creation algorithm.
+            (OffscreenCanvasContextMode::None, "webgpu") => {
+                let context = self.create_offscreen_webgpu_context(ec)?;
+                *self.context_webgpu.borrow_mut(ec) = Some(context.clone());
+                self.context_mode.set(OffscreenCanvasContextMode::WebGpu);
+                Ok(Some(OffscreenCanvasContext::WebGpu(context)))
+            }
+            // webgpu / "webgpu": return the same object as was returned the last time.
+            (OffscreenCanvasContextMode::WebGpu, "webgpu") => Ok(self
+                .context_webgpu
+                .borrow(ec)
+                .clone()
+                .map(OffscreenCanvasContext::WebGpu)),
             // Every other cell: return null.
             _ => Ok(None),
         }
+    }
+
+    fn create_offscreen_webgpu_context(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<GpuCanvasContext, Types> {
+        let document_id = with_global_scope(ec, |global_scope, ec| {
+            global_scope
+                .document_id()
+                .ok_or_else(|| ec.new_type_error("OffscreenCanvas has no associated document"))
+        })?;
+        let domain = GpuCanvasContext::new_offscreen(self.canvas_id, self.clone(), document_id, ec);
+        let object = create_interface_instance::<Types, GpuCanvasContext>(domain, ec)?;
+        let context = ec
+            .with_object_any(&object)
+            .and_then(|data| data.downcast_ref::<GpuCanvasContext>().cloned())
+            .ok_or_else(|| ec.new_type_error("GPUCanvasContext object has no platform data"))?;
+        self.register_canvas_with_graphics(ec)?;
+        Ok(context)
     }
 
     /// <https://html.spec.whatwg.org/#offscreen-2d-context-creation-algorithm>
@@ -192,7 +283,7 @@ impl OffscreenCanvas {
         // Note: options are not passed or modeled.
         // Step 3: "Let context be a new OffscreenCanvasRenderingContext2D object."
         let context_object = create_interface_instance::<Types, OffscreenCanvasRenderingContext2D>(
-            OffscreenCanvasRenderingContext2D::new(self.canvas_id, self.width, self.height),
+            OffscreenCanvasRenderingContext2D::new(self.canvas_id, self.width(), self.height()),
             ec,
         )?;
         // The platform data is cloned back out of the created object; its

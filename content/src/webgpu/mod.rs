@@ -1,6 +1,7 @@
 pub(crate) mod adapter;
 pub(crate) mod bind_group;
 pub(crate) mod buffer;
+pub(crate) mod canvas;
 pub(crate) mod command_encoder;
 pub(crate) mod common;
 pub(crate) mod device;
@@ -9,8 +10,12 @@ pub(crate) mod gpu;
 pub(crate) mod handle;
 pub(crate) mod pending;
 pub(crate) mod pipeline;
+pub(crate) mod query_set;
 pub(crate) mod queue;
+pub(crate) mod render_bundle;
+pub(crate) mod sampler;
 pub(crate) mod shader_module;
+pub(crate) mod texture;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -288,6 +293,56 @@ pub(crate) fn handle_webgpu_reply(
             } => {
                 settle_lost_device_replies(global_scope, device, reason, message, ec)?;
             }
+            WebGpuReplyBody::RenderPipeline { request, result } => {
+                let Some(WebGpuPending::RenderPipeline {
+                    pipeline,
+                    device,
+                    label,
+                    next_object,
+                    resolvers,
+                    ..
+                }) = global_scope.take_webgpu_pending(request, ec)
+                else {
+                    return Ok(());
+                };
+                match result {
+                    ipc_messages::webgpu::RenderPipelineResult::Created => {
+                        let handle = global_scope.webgpu_object_handle(pipeline);
+                        let domain = crate::webgpu::pipeline::GpuRenderPipeline::new(
+                            client,
+                            device,
+                            next_object,
+                            handle,
+                            label,
+                        );
+                        let object = crate::webidl::bindings::create_interface_instance::<
+                            Types,
+                            crate::webgpu::pipeline::GpuRenderPipeline,
+                        >(domain, ec)?;
+                        resolvers.resolve(Types::value_from_object(object), ec)?;
+                    }
+                    ipc_messages::webgpu::RenderPipelineResult::ValidationError(error) => {
+                        let reason = if error.kind == ipc_messages::webgpu::GpuErrorKind::Validation
+                        {
+                            String::from("validation")
+                        } else {
+                            String::from("internal")
+                        };
+                        let pipeline_error = crate::webidl::bindings::create_interface_instance::<
+                            Types,
+                            crate::webgpu::error::GpuPipelineError,
+                        >(
+                            crate::webgpu::error::GpuPipelineError::new(error.message, reason),
+                            ec,
+                        )?;
+                        resolvers.reject(Types::value_from_object(pipeline_error), ec)?;
+                    }
+                    ipc_messages::webgpu::RenderPipelineResult::Lost => {
+                        let reason = crate::webgpu::error::abort_error(ec);
+                        resolvers.reject(reason, ec)?;
+                    }
+                }
+            }
         }
         Ok(())
     })
@@ -338,7 +393,8 @@ pub(crate) fn settle_lost_device_replies(
             WebGpuPending::ErrorScope { resolvers, .. } => {
                 resolvers.resolve(ec.value_null(), ec)?;
             }
-            WebGpuPending::ComputePipeline { resolvers, .. } => {
+            WebGpuPending::ComputePipeline { resolvers, .. }
+            | WebGpuPending::RenderPipeline { resolvers, .. } => {
                 let abort = crate::webgpu::error::abort_error(ec);
                 resolvers.reject(abort, ec)?;
             }
@@ -390,6 +446,9 @@ pub(crate) fn drain_collected(ec: &mut dyn ExecutionContext<Types>) -> Completio
 }
 
 pub(crate) fn flush_if_needed(ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
+    if crate::webgpu::canvas::has_current_canvas_texture(ec) {
+        return Ok(());
+    }
     with_global_scope(ec, |global_scope, _ec| {
         if !global_scope.take_webgpu_needs_flush() {
             return Ok(());

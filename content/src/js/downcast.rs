@@ -20,6 +20,7 @@ use crate::indexeddb::{
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::ui_events::{MouseEvent, UIEvent};
+use crate::webgpu::canvas::GpuCanvasContext;
 use crate::webgpu::device::GpuDevice;
 use crate::webgpu::error::GpuUncapturedErrorEvent;
 use js_engine::gc::{Trace, store_traced};
@@ -244,6 +245,9 @@ fn with_platform_reflector_slot_mut<R>(
     }
     if let Some(canvas) = data.downcast_mut::<OffscreenCanvas>() {
         return Some(f(&mut canvas.reflector));
+    }
+    if let Some(context) = data.downcast_mut::<GpuCanvasContext>() {
+        return Some(f(&mut context.reflector));
     }
     if let Some(factory) = data.downcast_mut::<IdbFactory>() {
         return Some(f(&mut factory.reflector));

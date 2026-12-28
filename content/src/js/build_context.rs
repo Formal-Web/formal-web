@@ -173,8 +173,9 @@ fn setup_realm(
     };
     use crate::webgpu::bind_group::GpuBindGroup;
     use crate::webgpu::buffer::GpuBuffer;
+    use crate::webgpu::canvas::GpuCanvasContext;
     use crate::webgpu::command_encoder::{
-        GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder,
+        GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder, GpuRenderPassEncoder,
     };
     use crate::webgpu::device::GpuDevice;
     use crate::webgpu::error::{
@@ -182,11 +183,17 @@ fn setup_realm(
         GpuValidationError,
     };
     use crate::webgpu::gpu::Gpu;
-    use crate::webgpu::pipeline::{GpuBindGroupLayout, GpuComputePipeline};
+    use crate::webgpu::pipeline::{
+        GpuBindGroupLayout, GpuComputePipeline, GpuPipelineLayout, GpuRenderPipeline,
+    };
+    use crate::webgpu::query_set::GpuQuerySet;
     use crate::webgpu::queue::GpuQueue;
+    use crate::webgpu::render_bundle::{GpuRenderBundle, GpuRenderBundleEncoder};
+    use crate::webgpu::sampler::GpuSampler;
     use crate::webgpu::shader_module::{
         GpuCompilationInfo, GpuCompilationMessage, GpuShaderModule,
     };
+    use crate::webgpu::texture::{GpuTexture, GpuTextureView};
     use crate::webidl::bindings::{
         RealmExposure, get_registry_constructor, get_registry_prototype, initialize_registry,
         register_interface_spec_in_realm_with_secure_context, wire_registry_constructor_prototype,
@@ -326,16 +333,26 @@ fn setup_realm(
     reg!(GpuAdapterInfo);
     reg!(GpuDevice);
     reg!(GpuBuffer);
+    reg!(GpuTexture);
+    reg!(GpuTextureView);
+    reg!(GpuSampler);
     reg!(GpuQueue);
+    reg!(GpuQuerySet);
+    reg!(GpuRenderBundle);
+    reg!(GpuRenderBundleEncoder);
     reg!(GpuShaderModule);
     reg!(GpuCompilationInfo);
     reg!(GpuCompilationMessage);
     reg!(GpuComputePipeline);
+    reg!(GpuRenderPipeline);
+    reg!(GpuPipelineLayout);
     reg!(GpuBindGroupLayout);
     reg!(GpuBindGroup);
     reg!(GpuCommandEncoder);
     reg!(GpuCommandBuffer);
     reg!(GpuComputePassEncoder);
+    reg!(GpuRenderPassEncoder);
+    reg!(GpuCanvasContext);
     reg!(GpuError);
     reg!(GpuValidationError);
     reg!(GpuOutOfMemoryError);
@@ -761,8 +778,9 @@ fn setup_worker_realm(
     };
     use crate::webgpu::bind_group::GpuBindGroup;
     use crate::webgpu::buffer::GpuBuffer;
+    use crate::webgpu::canvas::GpuCanvasContext;
     use crate::webgpu::command_encoder::{
-        GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder,
+        GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder, GpuRenderPassEncoder,
     };
     use crate::webgpu::device::GpuDevice;
     use crate::webgpu::error::{
@@ -770,11 +788,17 @@ fn setup_worker_realm(
         GpuValidationError,
     };
     use crate::webgpu::gpu::Gpu;
-    use crate::webgpu::pipeline::{GpuBindGroupLayout, GpuComputePipeline};
+    use crate::webgpu::pipeline::{
+        GpuBindGroupLayout, GpuComputePipeline, GpuPipelineLayout, GpuRenderPipeline,
+    };
+    use crate::webgpu::query_set::GpuQuerySet;
     use crate::webgpu::queue::GpuQueue;
+    use crate::webgpu::render_bundle::{GpuRenderBundle, GpuRenderBundleEncoder};
+    use crate::webgpu::sampler::GpuSampler;
     use crate::webgpu::shader_module::{
         GpuCompilationInfo, GpuCompilationMessage, GpuShaderModule,
     };
+    use crate::webgpu::texture::{GpuTexture, GpuTextureView};
     use crate::webidl::bindings::{
         RealmExposure, get_registry_prototype, initialize_registry,
         register_interface_spec_in_realm_with_secure_context, wire_registry_constructor_prototype,
@@ -920,16 +944,26 @@ fn setup_worker_realm(
     reg!(GpuAdapterInfo);
     reg!(GpuDevice);
     reg!(GpuBuffer);
+    reg!(GpuTexture);
+    reg!(GpuTextureView);
+    reg!(GpuSampler);
     reg!(GpuQueue);
+    reg!(GpuQuerySet);
+    reg!(GpuRenderBundle);
+    reg!(GpuRenderBundleEncoder);
     reg!(GpuShaderModule);
     reg!(GpuCompilationInfo);
     reg!(GpuCompilationMessage);
     reg!(GpuComputePipeline);
+    reg!(GpuRenderPipeline);
+    reg!(GpuPipelineLayout);
     reg!(GpuBindGroupLayout);
     reg!(GpuBindGroup);
     reg!(GpuCommandEncoder);
     reg!(GpuCommandBuffer);
     reg!(GpuComputePassEncoder);
+    reg!(GpuRenderPassEncoder);
+    reg!(GpuCanvasContext);
     reg!(GpuError);
     reg!(GpuValidationError);
     reg!(GpuOutOfMemoryError);

@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use ipc::IpcSharedRegion;
-use ipc_messages::webgpu::{Call, ClientId, ObjectId, RequestId};
+use ipc_messages::webgpu::{Call, ClientId, ObjectId, RequestId, TexelCopyTextureInfoData};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes, TypedArrayElementType};
+use wgpu_types::{Extent3d, TexelCopyBufferLayout};
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
@@ -186,6 +187,39 @@ impl GpuQueue {
                 offset: buffer_offset,
                 data_shmem_key: 0,
                 data_len: contents.len(),
+            },
+            shmem,
+        )
+    }
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
+    pub(crate) fn write_texture(
+        &self,
+        destination: TexelCopyTextureInfoData,
+        data: AllowSharedBufferSource,
+        data_layout: TexelCopyBufferLayout,
+        size: Extent3d,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        // Step 1: Let dataContents be a copy of the bytes held by data.
+        let contents = data.get_a_copy_of_the_buffer_source(ec)?;
+        let offset = data_layout.offset as usize;
+        if offset > contents.len() {
+            return Err(dom_exception_named_value("OperationError", "", ec));
+        }
+        // Step 2: Issue the subsequent steps on the Device timeline of this.
+        let data_len = contents.len();
+        let mut shmem = HashMap::new();
+        shmem.insert(0usize, IpcSharedRegion::from_bytes(&contents));
+        send_call_with_shmem(
+            ec,
+            self.client,
+            Call::WriteTexture {
+                queue: self.handle.id(),
+                destination,
+                data_shmem_key: 0,
+                data_len,
+                layout: data_layout,
+                size,
             },
             shmem,
         )

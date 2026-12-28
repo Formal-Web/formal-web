@@ -3457,6 +3457,44 @@ impl ContentProcess {
                 document.settings.has_pending_animation_frame_callbacks();
         }
 
+        // Issue the WebGPU canvas presentations the render cycle will wait for
+        // and expire the current textures.
+        let mut presentations_by_document: HashMap<
+            DocumentId,
+            Vec<ipc_messages::content::PaintCanvasPresentation>,
+        > = HashMap::new();
+        {
+            let document_ids: Vec<DocumentId> = rendering_documents
+                .iter()
+                .map(|rendering_document| rendering_document.document_id)
+                .collect();
+            for document_id in document_ids {
+                let Some(document) = self.documents.get_mut(&document_id) else {
+                    continue;
+                };
+                let ec = document.settings.ec();
+                let taken = match crate::webgpu::canvas::take_presentations(ec) {
+                    Ok(taken) => taken,
+                    Err(error) => {
+                        error!(
+                            "failed to take WebGPU presentations: {}",
+                            ec.to_rust_string(error).unwrap_or_default()
+                        );
+                        continue;
+                    }
+                };
+                for (presentation_document_id, canvas_id, presentation) in taken {
+                    presentations_by_document
+                        .entry(presentation_document_id)
+                        .or_default()
+                        .push(ipc_messages::content::PaintCanvasPresentation {
+                            canvas_id,
+                            presentation,
+                        });
+                }
+            }
+        }
+
         // Step 3.16.2.1: "Recalculate styles and update layout for doc."
         // `resolve` advances style, layout, and resource-driven document updates.
         for rendering_document in &mut rendering_documents {
@@ -3672,7 +3710,11 @@ impl ContentProcess {
             // The render this note asked for has happened; a later change to the
             // document notes the user agent again.
             document.ui_state_update_noted.set(false);
-            paint_frames.push(frame);
+            let (mut paint_frame, shmem_data) = frame;
+            paint_frame.presentations = presentations_by_document
+                .remove(&document_id)
+                .unwrap_or_default();
+            paint_frames.push((paint_frame, shmem_data));
         }
 
         if self

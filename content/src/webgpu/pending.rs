@@ -88,6 +88,19 @@ pub(crate) enum WebGpuPending {
         next_object: Rc<Cell<usize>>,
         resolvers: PromiseResolvers<Types>,
     },
+    RenderPipeline {
+        #[ignore_trace]
+        request: RequestId,
+        #[ignore_trace]
+        pipeline: ObjectId,
+        #[ignore_trace]
+        device: ObjectId,
+        #[ignore_trace]
+        label: String,
+        #[ignore_trace]
+        next_object: Rc<Cell<usize>>,
+        resolvers: PromiseResolvers<Types>,
+    },
 }
 
 impl WebGpuPending {
@@ -99,7 +112,8 @@ impl WebGpuPending {
             | Self::WorkDone { request, .. }
             | Self::ErrorScope { request, .. }
             | Self::CompilationInfo { request, .. }
-            | Self::ComputePipeline { request, .. } => Some(*request),
+            | Self::ComputePipeline { request, .. }
+            | Self::RenderPipeline { request, .. } => Some(*request),
         }
     }
 
@@ -110,7 +124,8 @@ impl WebGpuPending {
             | Self::Map { device, .. }
             | Self::WorkDone { device, .. }
             | Self::ErrorScope { device, .. }
-            | Self::ComputePipeline { device, .. } => Some(*device),
+            | Self::ComputePipeline { device, .. }
+            | Self::RenderPipeline { device, .. } => Some(*device),
             Self::CompilationInfo { .. } => None,
         }
     }

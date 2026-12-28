@@ -90,14 +90,33 @@ pub fn create_shared_texture(
     height: u32,
     texture_id: u64,
 ) -> Option<IosurfaceTexture> {
+    let raw_device = renderer.raw_metal_device()?;
+    create_iosurface_texture_for_device(
+        renderer.device(),
+        raw_device,
+        width,
+        height,
+        texture_id,
+        TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+    )
+}
+
+/// Create one IOSurface-backed RGBA8 wgpu texture on an arbitrary wgpu device
+/// in this process, using the device's raw Metal device.
+pub fn create_iosurface_texture_for_device(
+    device: &wgpu::Device,
+    raw_device: Retained<ProtocolObject<dyn MTLDevice>>,
+    width: u32,
+    height: u32,
+    texture_id: u64,
+    usage: TextureUsages,
+) -> Option<IosurfaceTexture> {
     let width = width.max(1);
     let height = height.max(1);
     // Metal rejects IOSurface-backed textures whose width is not a multiple
     // of 64; the surface is created at the padded width and the render only
     // fills the logical width's region.
     let surface_width = padded_width(width);
-    let device = renderer.device();
-    let raw_device = renderer.raw_metal_device()?;
 
     let properties = surface_properties(surface_width, height);
     // SAFETY: the properties dictionary is built with the exact keys and
@@ -125,7 +144,9 @@ pub fn create_shared_texture(
         )
     };
     descriptor.setStorageMode(MTLStorageMode::Private);
-    descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+    descriptor.setUsage(
+        MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite | MTLTextureUsage::RenderTarget,
+    );
     let Some(metal_texture) =
         raw_device.newTextureWithDescriptor_iosurface_plane(&descriptor, &surface, 0)
     else {
@@ -178,9 +199,7 @@ pub fn create_shared_texture(
                 sample_count: 1,
                 dimension: TextureDimension::D2,
                 format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsages::STORAGE_BINDING
-                    | TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_SRC,
+                usage,
                 view_formats: &[],
             },
             TextureUses::UNINITIALIZED,

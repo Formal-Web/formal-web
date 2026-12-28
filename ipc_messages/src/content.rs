@@ -1262,6 +1262,13 @@ pub fn deserialize_scene_from_slice(scene_bytes: &[u8]) -> Result<RecordedScene,
         .map_err(|error| format!("failed to deserialize paint scene: {error}"))
 }
 
+/// A canvas presentation the paint frame's render cycle expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaintCanvasPresentation {
+    pub canvas_id: CanvasId,
+    pub presentation: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaintFrame {
     pub traversable_id: WebviewId,
@@ -1286,6 +1293,8 @@ pub struct PaintFrame {
     /// The user agent's render cycle this frame belongs to. Graphics drops a
     /// frame whose cycle a newer one superseded.
     pub cycle: u64,
+    /// The WebGPU canvas presentations this frame's render cycle waits for.
+    pub presentations: Vec<PaintCanvasPresentation>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1339,6 +1348,7 @@ impl PaintFrame {
                 animating,
                 scene_unchanged: false,
                 cycle,
+                presentations: Vec::new(),
             },
             shmem_map,
         ))

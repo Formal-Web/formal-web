@@ -179,8 +179,11 @@ UpdateTheRendering(f) ==
                  ui_state_update_count, rendering_opportunity, live, parent>>
 
 \* Graphics stored the top-level frame for the cycle (PaintFrame, traced as
-\* FrameStored): the deadline graphics held for it is satisfied, so a deadline
-\* composition that would have composed the committed root can no longer fire.
+\* FrameStored). The model clears the cycle marker here: the deadline still
+\* stays armed while graphics waits for the WebGPU canvas presentations the
+\* PaintFrame listed, and if it expires the pending frame composes with the
+\* previous canvas surfaces as a GraphicsComputed action (or the committed root
+\* as a Deadline action when no top-level frame arrived).
 FrameStored(top) ==
   /\ top \in live
   /\ IsTopLevel(top)
@@ -232,9 +235,12 @@ GraphicsComputed(top) ==
      /\ UNCHANGED <<rendering_updated, dropped, live, parent>>
 
 \* The render cycle's deadline expired before the top-level frame arrived (the
-\* content event loop is blocked, so the frame is late): graphics composes the
-\* committed hierarchy against the last committed root, presenting a worker's
-\* OffscreenCanvas commit or a video frame. The composition presents no new
+\* content event loop is blocked, so the frame is late), or while the stored
+\* top-level frame waits for its WebGPU canvas presentations: graphics composes
+\* the committed hierarchy against the last committed root, presenting a
+\* worker's OffscreenCanvas commit, a video frame, or the previous WebGPU canvas
+\* surfaces. A stored pending frame composes as GraphicsComputed instead; this
+\* action is the path with no top-level frame. The composition presents no new
 \* content state, so no render counter moves; the late top-level frame
 \* composes separately when it arrives (GraphicsComputed). It releases the
 \* update the user agent waited for, so the next note queues an update (and

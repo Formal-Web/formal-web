@@ -46,6 +46,7 @@ use crate::html::images_processing_model::{
 use crate::indexeddb::IdbFactory;
 use crate::js::{Engine, Types};
 use crate::storage::StorageManager;
+use crate::webgpu::canvas::GpuCanvasState;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webidl::Callback;
@@ -460,6 +461,10 @@ pub struct GlobalScope {
     #[ignore_trace]
     webgpu_needs_flush: Rc<Cell<bool>>,
 
+    /// Weak references to the WebGPU canvas contexts of this realm.
+    #[ignore_trace]
+    webgpu_canvases: Rc<RefCell<Vec<std::rc::Weak<RefCell<GpuCanvasState>>>>>,
+
     /// Monotonic-clock reading captured at the same moment as
     /// `epoch_anchor_wall_ms`; together they convert monotonic readings to
     /// epoch-relative milliseconds (HR Time "estimated monotonic time of the
@@ -587,6 +592,7 @@ impl GlobalScope {
             webgpu_reply_sender: Rc::new(RefCell::new(None)),
             webgpu_collected: Rc::new(RefCell::new(Vec::new())),
             webgpu_needs_flush: Rc::new(Cell::new(false)),
+            webgpu_canvases: Rc::new(RefCell::new(Vec::new())),
             epoch_anchor: Rc::new(std::cell::Cell::new(None)),
             epoch_anchor_wall_ms: Rc::new(std::cell::Cell::new(None)),
             paint_dirty: Rc::new(RefCell::new(None)),
@@ -2358,6 +2364,19 @@ impl GlobalScope {
 
     pub(crate) fn take_webgpu_needs_flush(&self) -> bool {
         self.webgpu_needs_flush.replace(false)
+    }
+
+    pub(crate) fn register_webgpu_canvas(&self, state: &Rc<RefCell<GpuCanvasState>>) {
+        let mut canvases = self.webgpu_canvases.borrow_mut();
+        canvases.retain(|entry| entry.strong_count() > 0);
+        canvases.push(Rc::downgrade(state));
+    }
+
+    pub(crate) fn webgpu_canvas_states(&self) -> Vec<Rc<RefCell<GpuCanvasState>>> {
+        let mut canvases = self.webgpu_canvases.borrow_mut();
+        let states: Vec<_> = canvases.iter().filter_map(std::rc::Weak::upgrade).collect();
+        canvases.retain(|entry| entry.strong_count() > 0);
+        states
     }
 
     pub(crate) fn register_webgpu_device(

@@ -1000,6 +1000,13 @@ impl DedicatedWorkerAgentState {
         // microtask queue is a no-op.
         self.settings.perform_a_microtask_checkpoint()?;
         let ec = self.settings.ec();
+        if let Err(error) = crate::webgpu::canvas::present_worker_canvases(ec) {
+            error!(
+                "worker {} WebGPU present failed: {}",
+                self.worker_id,
+                ec.to_rust_string(error).unwrap_or_default()
+            );
+        }
         if let Err(error) = crate::webgpu::flush_if_needed(ec) {
             error!(
                 "worker {} WebGPU flush failed: {}",

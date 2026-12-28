@@ -5,7 +5,12 @@ use crate::content::EventLoopId;
 use ipc::{IpcSender, SharedBytes};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use wgpu_types::{BufferUsages, Features, Limits};
+use wgpu_types::{
+    AddressMode, BindGroupLayoutEntry, BufferUsages, ColorTargetState, CompareFunction,
+    DepthStencilState, Extent3d, Features, FilterMode, IndexFormat, Limits, MipmapFilterMode,
+    MultisampleState, PrimitiveState, SamplerBorderColor, TextureAspect, TextureDimension,
+    TextureFormat, TextureUsages, TextureViewDimension, VertexAttribute, VertexStepMode,
+};
 
 /// <https://www.w3.org/TR/webgpu/#gpu-interface>
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -75,6 +80,63 @@ pub struct BufferDescriptor {
     pub mapped_at_creation: bool,
 }
 
+/// <https://www.w3.org/TR/webgpu/#dictdef-gputexturedescriptor>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextureDescriptorData {
+    pub label: String,
+    pub size: Extent3d,
+    pub mip_level_count: u32,
+    pub sample_count: u32,
+    pub dimension: TextureDimension,
+    pub format: TextureFormat,
+    pub usage: TextureUsages,
+    pub view_formats: Vec<TextureFormat>,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gputextureviewdescriptor>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextureViewDescriptorData {
+    pub label: String,
+    pub format: Option<TextureFormat>,
+    pub dimension: Option<TextureViewDimension>,
+    pub aspect: TextureAspect,
+    pub base_mip_level: u32,
+    pub mip_level_count: Option<u32>,
+    pub base_array_layer: u32,
+    pub array_layer_count: Option<u32>,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpusamplerdescriptor>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SamplerDescriptorData {
+    pub label: String,
+    pub address_mode_u: AddressMode,
+    pub address_mode_v: AddressMode,
+    pub address_mode_w: AddressMode,
+    pub mag_filter: FilterMode,
+    pub min_filter: FilterMode,
+    pub mipmap_filter: MipmapFilterMode,
+    pub lod_min_clamp: f32,
+    pub lod_max_clamp: f32,
+    pub compare: Option<CompareFunction>,
+    pub max_anisotropy: u16,
+    pub border_color: Option<SamplerBorderColor>,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpubindgrouplayoutdescriptor>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BindGroupLayoutDescriptor {
+    pub label: String,
+    pub entries: Vec<BindGroupLayoutEntry>,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpupipelinelayoutdescriptor>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineLayoutDescriptor {
+    pub label: String,
+    pub bind_group_layouts: Vec<ObjectId>,
+}
+
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpushadermoduledescriptor>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShaderModuleDescriptor {
@@ -91,13 +153,59 @@ pub struct ComputePipelineDescriptor {
     pub entry_point: Option<String>,
 }
 
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpuvertexbufferlayout>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VertexBufferLayoutData {
+    pub array_stride: u64,
+    pub step_mode: VertexStepMode,
+    pub attributes: Vec<VertexAttribute>,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpuvertexstate>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VertexStateData {
+    pub module: ObjectId,
+    pub entry_point: Option<String>,
+    pub buffers: Vec<VertexBufferLayoutData>,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpufragmentstate>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FragmentStateData {
+    pub module: ObjectId,
+    pub entry_point: Option<String>,
+    pub targets: Vec<Option<ColorTargetState>>,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpipelinedescriptor>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderPipelineDescriptor {
+    pub label: String,
+    pub layout: Option<ObjectId>,
+    pub vertex: VertexStateData,
+    pub fragment: Option<FragmentStateData>,
+    pub primitive: PrimitiveState,
+    pub depth_stencil: Option<DepthStencilState>,
+    pub multisample: MultisampleState,
+    pub multiview: Option<u32>,
+}
+
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpubindgroupentry>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum BindGroupResourceDescriptor {
+    Buffer {
+        buffer: ObjectId,
+        offset: u64,
+        size: Option<u64>,
+    },
+    Sampler(ObjectId),
+    TextureView(ObjectId),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BindGroupEntryDescriptor {
     pub binding: u32,
-    pub buffer: ObjectId,
-    pub offset: u64,
-    pub size: Option<u64>,
+    pub resource: BindGroupResourceDescriptor,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpubindgroupdescriptor>
@@ -134,9 +242,158 @@ pub enum ComputeOp {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenderLoadOp {
+    Load,
+    Clear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenderStoreOp {
+    Store,
+    Discard,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpasscolorattachment>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColorAttachmentData {
+    pub view: ObjectId,
+    pub resolve_target: Option<ObjectId>,
+    pub clear_value: [f64; 4],
+    pub load_op: RenderLoadOp,
+    pub store_op: RenderStoreOp,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpassdepthstencilattachment>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepthStencilAttachmentData {
+    pub view: ObjectId,
+    pub depth_clear_value: f32,
+    pub depth_load_op: Option<RenderLoadOp>,
+    pub depth_store_op: Option<RenderStoreOp>,
+    pub stencil_clear_value: u32,
+    pub stencil_load_op: Option<RenderLoadOp>,
+    pub stencil_store_op: Option<RenderStoreOp>,
+}
+
+/// <https://www.w3.org/TR/webgpu/#enumdef-gpuquerytype>
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueryType {
+    Occlusion,
+    Timestamp,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpuquerysetdescriptor>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuerySetDescriptorData {
+    pub label: String,
+    pub ty: QueryType,
+    pub count: u32,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdescriptor-timestampwrites>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderPassTimestampWritesData {
+    pub query_set: ObjectId,
+    pub beginning_of_pass_write_index: Option<u32>,
+    pub end_of_pass_write_index: Option<u32>,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpassdescriptor>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderPassDescriptorData {
+    pub label: String,
+    pub color_attachments: Vec<Option<ColorAttachmentData>>,
+    pub depth_stencil_attachment: Option<DepthStencilAttachmentData>,
+    pub occlusion_query_set: Option<ObjectId>,
+    pub timestamp_writes: Option<RenderPassTimestampWritesData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RenderOp {
+    SetPipeline(ObjectId),
+    SetBindGroup {
+        index: u32,
+        group: Option<ObjectId>,
+        offsets: Vec<u32>,
+    },
+    SetVertexBuffer {
+        slot: u32,
+        buffer: Option<ObjectId>,
+        offset: u64,
+        size: Option<u64>,
+    },
+    SetIndexBuffer {
+        buffer: ObjectId,
+        format: IndexFormat,
+        offset: u64,
+        size: Option<u64>,
+    },
+    Draw {
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    },
+    DrawIndexed {
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    },
+    DrawIndirect {
+        buffer: ObjectId,
+        offset: u64,
+    },
+    DrawIndexedIndirect {
+        buffer: ObjectId,
+        offset: u64,
+    },
+    SetViewport {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        min_depth: f32,
+        max_depth: f32,
+    },
+    SetScissorRect {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+    SetBlendConstant([f64; 4]),
+    SetStencilReference(u32),
+    BeginOcclusionQuery(u32),
+    EndOcclusionQuery,
+    ExecuteBundle(ObjectId),
+}
+
+/// <https://www.w3.org/TR/webgpu/#gpuimagecopybuffer>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TexelCopyBufferInfoData {
+    pub buffer: ObjectId,
+    pub layout: wgpu_types::TexelCopyBufferLayout,
+}
+
+/// <https://www.w3.org/TR/webgpu/#gpuimagecopytexture>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TexelCopyTextureInfoData {
+    pub texture: ObjectId,
+    pub mip_level: u32,
+    pub origin: wgpu_types::Origin3d,
+    pub aspect: TextureAspect,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EncoderOp {
     ComputePass(Vec<ComputeOp>),
+    RenderPass {
+        descriptor: RenderPassDescriptorData,
+        operations: Vec<RenderOp>,
+    },
     CopyBufferToBuffer {
         source: ObjectId,
         source_offset: u64,
@@ -144,6 +401,49 @@ pub enum EncoderOp {
         destination_offset: u64,
         size: u64,
     },
+    CopyBufferToTexture {
+        source: TexelCopyBufferInfoData,
+        destination: TexelCopyTextureInfoData,
+        copy_size: Extent3d,
+    },
+    CopyTextureToBuffer {
+        source: TexelCopyTextureInfoData,
+        destination: TexelCopyBufferInfoData,
+        copy_size: Extent3d,
+    },
+    CopyTextureToTexture {
+        source: TexelCopyTextureInfoData,
+        destination: TexelCopyTextureInfoData,
+        copy_size: Extent3d,
+    },
+    ClearBuffer {
+        buffer: ObjectId,
+        offset: u64,
+        size: Option<u64>,
+    },
+    ResolveQuerySet {
+        query_set: ObjectId,
+        first_query: u32,
+        query_count: u32,
+        destination: ObjectId,
+        destination_offset: u64,
+    },
+}
+
+/// <https://www.w3.org/TR/webgpu/#gpucanvasalphamode>
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CanvasAlphaMode {
+    Opaque,
+    Premultiplied,
+    Unpremultiplied,
+}
+
+/// One canvas presentation in the ``Present`` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanvasPresentationData {
+    pub canvas_id: crate::content::CanvasId,
+    pub texture: ObjectId,
+    pub presentation: u64,
 }
 
 /// <https://www.w3.org/TR/webgpu/#enumdef-gpuerrorfilter>
@@ -294,6 +594,77 @@ pub enum Call {
         device: ObjectId,
         message: String,
     },
+    CreateTexture {
+        device: ObjectId,
+        texture: ObjectId,
+        descriptor: TextureDescriptorData,
+    },
+    DestroyTexture {
+        texture: ObjectId,
+    },
+    CreateTextureView {
+        device: ObjectId,
+        texture: ObjectId,
+        view: ObjectId,
+        descriptor: TextureViewDescriptorData,
+    },
+    CreateSampler {
+        device: ObjectId,
+        sampler: ObjectId,
+        descriptor: SamplerDescriptorData,
+    },
+    CreateBindGroupLayout {
+        device: ObjectId,
+        layout: ObjectId,
+        descriptor: BindGroupLayoutDescriptor,
+    },
+    CreatePipelineLayout {
+        device: ObjectId,
+        layout: ObjectId,
+        descriptor: PipelineLayoutDescriptor,
+    },
+    CreateRenderPipeline {
+        device: ObjectId,
+        pipeline: ObjectId,
+        descriptor: Box<RenderPipelineDescriptor>,
+    },
+    CreateRenderPipelineAsync {
+        device: ObjectId,
+        pipeline: ObjectId,
+        request: RequestId,
+        descriptor: Box<RenderPipelineDescriptor>,
+    },
+    WriteTexture {
+        queue: ObjectId,
+        destination: TexelCopyTextureInfoData,
+        data_shmem_key: usize,
+        data_len: usize,
+        layout: wgpu_types::TexelCopyBufferLayout,
+        size: Extent3d,
+    },
+    CreateCanvasTexture {
+        device: ObjectId,
+        texture: ObjectId,
+        canvas_id: crate::content::CanvasId,
+        descriptor: TextureDescriptorData,
+        alpha_mode: CanvasAlphaMode,
+    },
+    Present {
+        presentations: Vec<CanvasPresentationData>,
+    },
+    CreateQuerySet {
+        device: ObjectId,
+        query_set: ObjectId,
+        descriptor: QuerySetDescriptorData,
+    },
+    DestroyQuerySet {
+        query_set: ObjectId,
+    },
+    CreateRenderBundle {
+        device: ObjectId,
+        bundle: ObjectId,
+        operations: Vec<RenderOp>,
+    },
     Flush,
     FlushQueue {
         queue: ObjectId,
@@ -312,6 +683,9 @@ pub enum WebGpuCommand {
     ReleaseObjects {
         client: ClientId,
         objects: Vec<ObjectId>,
+    },
+    ReleaseCanvas {
+        canvas_id: crate::content::CanvasId,
     },
     Call {
         client: ClientId,
@@ -343,6 +717,8 @@ pub enum ComputePipelineResult {
     ValidationError(GpuErrorData),
     Lost,
 }
+
+pub type RenderPipelineResult = ComputePipelineResult;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WebGpuReplyBody {
@@ -383,6 +759,10 @@ pub enum WebGpuReplyBody {
     ComputePipeline {
         request: RequestId,
         result: ComputePipelineResult,
+    },
+    RenderPipeline {
+        request: RequestId,
+        result: RenderPipelineResult,
     },
 }
 
@@ -633,4 +1013,49 @@ pub fn set_limit(limits: &mut Limits, name: &str, value: u64) -> bool {
         _ => return false,
     }
     true
+}
+
+/// Parse a WebGPU `GPUTextureFormat` spelling.
+pub fn texture_format_by_name(name: &str) -> Option<TextureFormat> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+}
+
+/// Parse a WebGPU `GPUVertexFormat` spelling.
+pub fn vertex_format_by_name(name: &str) -> Option<wgpu_types::VertexFormat> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+}
+
+/// Parse a WebGPU `GPUCompareFunction` spelling.
+pub fn compare_function_by_name(name: &str) -> Option<CompareFunction> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+}
+
+/// Parse a WebGPU `GPUBlendFactor` spelling.
+pub fn blend_factor_by_name(name: &str) -> Option<wgpu_types::BlendFactor> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+}
+
+/// Parse a WebGPU `GPUBlendOperation` spelling.
+pub fn blend_operation_by_name(name: &str) -> Option<wgpu_types::BlendOperation> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+}
+
+/// Parse a WebGPU `GPUAddressMode` spelling.
+pub fn address_mode_by_name(name: &str) -> Option<AddressMode> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+}
+
+/// Parse a WebGPU `GPUFilterMode` spelling.
+pub fn filter_mode_by_name(name: &str) -> Option<FilterMode> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+}
+
+/// Parse a WebGPU `GPUMipmapFilterMode` spelling.
+pub fn mipmap_filter_mode_by_name(name: &str) -> Option<MipmapFilterMode> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+}
+
+/// Parse a WebGPU `GPUSamplerBorderColor` spelling.
+pub fn sampler_border_color_by_name(name: &str) -> Option<SamplerBorderColor> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
 }

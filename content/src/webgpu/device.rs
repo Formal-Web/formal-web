@@ -2,8 +2,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::webgpu::{
-    AdapterReply, BindGroupDescriptor, BufferDescriptor, Call, ClientId, ComputePipelineDescriptor,
-    ErrorFilter, GpuErrorData, ObjectId, ShaderModuleDescriptor,
+    AdapterReply, BindGroupDescriptor, BindGroupLayoutDescriptor, BufferDescriptor, Call, ClientId,
+    ComputePipelineDescriptor, ErrorFilter, GpuErrorData, ObjectId, PipelineLayoutDescriptor,
+    QuerySetDescriptorData, RenderPipelineDescriptor, SamplerDescriptorData,
+    ShaderModuleDescriptor, TextureDescriptorData,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers, gc_struct};
@@ -20,9 +22,15 @@ use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::error::create_gpu_error_object;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::pipeline::GpuComputePipeline;
+use crate::webgpu::pipeline::{
+    GpuBindGroupLayout, GpuComputePipeline, GpuPipelineLayout, GpuRenderPipeline,
+};
+use crate::webgpu::query_set::GpuQuerySet;
 use crate::webgpu::queue::GpuQueue;
+use crate::webgpu::render_bundle::GpuRenderBundleEncoder;
+use crate::webgpu::sampler::GpuSampler;
 use crate::webgpu::shader_module::GpuShaderModule;
+use crate::webgpu::texture::GpuTexture;
 use crate::webgpu::{add_pending, next_object_id, next_request_id, send_call};
 use crate::webidl::bindings::create_interface_instance;
 
@@ -385,7 +393,7 @@ impl GpuDevice {
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(group_id))
         })?;
-        let group = GpuBindGroup::new(handle);
+        let group = GpuBindGroup::with_label(handle, descriptor.label.clone());
         let object = create_interface_instance::<Types, GpuBindGroup>(group, ec)?;
         send_call(
             ec,
@@ -397,6 +405,191 @@ impl GpuDevice {
             },
         )?;
         Ok(object)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createtexture>
+    pub(crate) fn create_texture(
+        &self,
+        descriptor: TextureDescriptorData,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsObject, Types> {
+        // Step 1: Let t be ! create a new WebGPU object(this, GPUTexture, descriptor).
+        let texture_id = next_object_id(&self.next_object);
+        let handle = with_global_scope(ec, |global_scope, _ec| {
+            Ok(global_scope.webgpu_object_handle(texture_id))
+        })?;
+        // Step 2: Set t's attributes from descriptor.
+        let texture = GpuTexture::new(
+            self.client,
+            self.device,
+            Rc::clone(&self.next_object),
+            handle,
+            &descriptor,
+        );
+        // Step 3: Issue the initialization steps on the Device timeline of this.
+        send_call(
+            ec,
+            self.client,
+            Call::CreateTexture {
+                device: self.device,
+                texture: texture_id,
+                descriptor,
+            },
+        )?;
+        // Step 4: Return t.
+        create_interface_instance::<Types, GpuTexture>(texture, ec)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createsampler>
+    pub(crate) fn create_sampler(
+        &self,
+        descriptor: SamplerDescriptorData,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsObject, Types> {
+        GpuSampler::create(self.client, self.device, &self.next_object, descriptor, ec)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbindgrouplayout>
+    pub(crate) fn create_bind_group_layout(
+        &self,
+        descriptor: BindGroupLayoutDescriptor,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsObject, Types> {
+        let layout_id = next_object_id(&self.next_object);
+        let handle = with_global_scope(ec, |global_scope, _ec| {
+            Ok(global_scope.webgpu_object_handle(layout_id))
+        })?;
+        let label = descriptor.label.clone();
+        let layout = GpuBindGroupLayout::with_label(handle, label);
+        let object = create_interface_instance::<Types, GpuBindGroupLayout>(layout, ec)?;
+        send_call(
+            ec,
+            self.client,
+            Call::CreateBindGroupLayout {
+                device: self.device,
+                layout: layout_id,
+                descriptor,
+            },
+        )?;
+        Ok(object)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createpipelinelayout>
+    pub(crate) fn create_pipeline_layout(
+        &self,
+        descriptor: PipelineLayoutDescriptor,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsObject, Types> {
+        let layout_id = next_object_id(&self.next_object);
+        let handle = with_global_scope(ec, |global_scope, _ec| {
+            Ok(global_scope.webgpu_object_handle(layout_id))
+        })?;
+        let label = descriptor.label.clone();
+        let layout = GpuPipelineLayout::new(handle, label);
+        let object = create_interface_instance::<Types, GpuPipelineLayout>(layout, ec)?;
+        send_call(
+            ec,
+            self.client,
+            Call::CreatePipelineLayout {
+                device: self.device,
+                layout: layout_id,
+                descriptor,
+            },
+        )?;
+        Ok(object)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipeline>
+    pub(crate) fn create_render_pipeline(
+        &self,
+        descriptor: RenderPipelineDescriptor,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsObject, Types> {
+        let pipeline_id = next_object_id(&self.next_object);
+        let handle = with_global_scope(ec, |global_scope, _ec| {
+            Ok(global_scope.webgpu_object_handle(pipeline_id))
+        })?;
+        let label = descriptor.label.clone();
+        let pipeline = GpuRenderPipeline::new(
+            self.client,
+            self.device,
+            Rc::clone(&self.next_object),
+            handle,
+            label,
+        );
+        let object = create_interface_instance::<Types, GpuRenderPipeline>(pipeline, ec)?;
+        send_call(
+            ec,
+            self.client,
+            Call::CreateRenderPipeline {
+                device: self.device,
+                pipeline: pipeline_id,
+                descriptor: Box::new(descriptor),
+            },
+        )?;
+        Ok(object)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderbundleencoder>
+    pub(crate) fn create_render_bundle_encoder(
+        &self,
+        label: String,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsObject, Types> {
+        let encoder = GpuRenderBundleEncoder::new(
+            self.client,
+            self.device,
+            Rc::clone(&self.next_object),
+            label,
+        );
+        create_interface_instance::<Types, GpuRenderBundleEncoder>(encoder, ec)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createqueryset>
+    pub(crate) fn create_query_set(
+        &self,
+        descriptor: QuerySetDescriptorData,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsObject, Types> {
+        GpuQuerySet::create(self.client, self.device, &self.next_object, descriptor, ec)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
+    pub(crate) fn create_render_pipeline_async(
+        &self,
+        descriptor: RenderPipelineDescriptor,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsValue, Types> {
+        // Step 1: Let contentTimeline be the current Content timeline.
+        // Step 2: Let promise be a new promise.
+        let (promise, resolvers) = ec.new_promise_pending()?;
+        // Step 3: Issue the initialization steps on the Device timeline of this.
+        let request = next_request_id(&self.next_request);
+        let pipeline = next_object_id(&self.next_object);
+        let label = descriptor.label.clone();
+        add_pending(
+            ec,
+            WebGpuPending::RenderPipeline {
+                request,
+                pipeline,
+                device: self.device,
+                label,
+                next_object: Rc::clone(&self.next_object),
+                resolvers,
+            },
+        )?;
+        send_call(
+            ec,
+            self.client,
+            Call::CreateRenderPipelineAsync {
+                device: self.device,
+                pipeline,
+                request,
+                descriptor: Box::new(descriptor),
+            },
+        )?;
+        // Step 4: Return promise.
+        Ok(promise)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcommandencoder>

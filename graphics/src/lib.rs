@@ -250,6 +250,7 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
     // traced.
     let mut tla_tracer = TLATracer::new("RenderingOpportunity", "formal-web:graphics", None);
     let mut webgpu_runtime = webgpu::WebGpuRuntime::start();
+    let webgpu_presentation_rx = webgpu_runtime.presentation_receiver().clone();
 
     // Use crossbeam's never() channel when there's no backend so the select! loop
     // has a single uniform structure regardless of whether a backend exists.
@@ -357,6 +358,20 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
             recv(render_done_rx) -> done => {
                 let Ok(done) = done else { break };
                 handle_render_done(&mut webviews, &event_sender, done, &mut tla_tracer);
+            }
+            recv(webgpu_presentation_rx) -> event => {
+                let Ok(event) = event else { break };
+                handle_webgpu_presentation(
+                    event,
+                    &mut webviews,
+                    &canvas_to_webview,
+                    &pipeline_webview_map,
+                    &finished_videos,
+                    &child_webview_to_parent,
+                    &event_sender,
+                    &mut tla_tracer,
+                    &channels,
+                );
             }
             recv(deadline_timer) -> _ => {
                 compose_expired_deadlines(
@@ -667,6 +682,7 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
             let frame_cycle = frame.cycle;
             let animating = frame.animating;
             let scene_unchanged = frame.scene_unchanged;
+            let presentations = frame.presentations.clone();
             info!(
                 "[render-pipe] Graphics store frame id={} traversable={} webview={} root_candidate={} viewport={}x{} children={}",
                 frame_id.0,
@@ -717,6 +733,7 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
             // child): the composed scene aggregates it so the UA keeps
             // noting UI state updates while any composing frame animates.
             slot.compositor.note_frame_animating(frame_id, animating);
+            slot.compositor.note_expected_presentations(&presentations);
             // Only the top-level frame drives composition: child
             // PaintFrames and video frames are buffered locally and included
             // when the top-level frame triggers composition. This ensures
@@ -737,7 +754,6 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
                 );
                 slot.compositor
                     .mark_composition_pending(CompositionKind::ContentUpdate);
-                slot.cycle_deadline = None;
             } else {
                 // A cross-origin iframe's content changed: note a UI state
                 // update for the parent traversable so its render cycle
@@ -938,6 +954,10 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
                 canvas_id, webview_id
             );
             slot.compositor.remove_canvas_frame(canvas_id);
+            webgpu_runtime.send(
+                ipc_messages::webgpu::WebGpuCommand::ReleaseCanvas { canvas_id },
+                HashMap::new(),
+            );
             // Release the layer's shared surfaces now: no composition will
             // render it again, and nothing else would trigger the sweep.
             slot.renderer
@@ -980,7 +1000,8 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
                     canvas_id,
                     width,
                     height,
-                    scene: recorded_scene,
+                    content: compositor::CanvasFrameContent::Scene(recorded_scene),
+                    presentation: None,
                     dirty: true,
                 });
             // The canvas layer changed without the top-level content process
@@ -1233,13 +1254,16 @@ fn compose_expired_deadlines<R: SurfaceRenderer>(
         // early, and a top-level frame will compose the cycle normally.
         let should_compose = webviews.get(&webview_id).is_some_and(|slot| {
             slot.compositor.top_level_frame_id().is_some()
-                && slot.compositor.has_dirty_out_of_band_layer()
+                && (slot.compositor.has_dirty_out_of_band_layer()
+                    || (slot.compositor.has_pending_composition()
+                        && slot.compositor.has_pending_presentations()))
         });
         if !should_compose {
             continue;
         }
         if let Some(slot) = webviews.get_mut(&webview_id) {
             slot.cycle_deadline = None;
+            slot.compositor.abandon_expected_presentations();
             slot.compositor
                 .mark_composition_pending(CompositionKind::Deadline);
         }
@@ -1311,6 +1335,98 @@ fn report_video_intrinsic_size(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_webgpu_presentation<R: SurfaceRenderer>(
+    event: webgpu::WebGpuPresentationEvent,
+    webviews: &mut HashMap<WebviewId, WebviewState<R>>,
+    canvas_to_webview: &HashMap<CanvasId, WebviewId>,
+    pipeline_webview_map: &HashMap<MediaPipelineId, PipelineWebview>,
+    finished_videos: &HashSet<VideoPaintId>,
+    child_webview_to_parent: &HashMap<WebviewId, (WebviewId, FrameId)>,
+    composed_scene_sender: &ipc::IpcSender<GraphicsEvent>,
+    tla_tracer: &mut TLATracer,
+    channels: &ReadbackChannels<R::RenderData>,
+) {
+    let Some(&webview_id) = canvas_to_webview.get(&event.canvas_id) else {
+        debug!(
+            "[graphics] presentation for unregistered canvas {:?}",
+            event.canvas_id
+        );
+        return;
+    };
+    let slot = webviews
+        .entry(webview_id)
+        .or_insert_with(|| WebviewState::new(channels.clone()));
+    let had_pending_composition = slot.compositor.has_pending_composition();
+    slot.compositor
+        .note_presentation_arrived(event.canvas_id, event.presentation);
+    let mut updated = false;
+    if let Some(surface) = event.surface {
+        let (width, height, content) = match surface {
+            webgpu::PresentationSurface::Pixels {
+                width,
+                height,
+                bytes,
+            } => (
+                width,
+                height,
+                compositor::CanvasFrameContent::Pixels {
+                    width,
+                    height,
+                    bytes,
+                },
+            ),
+            #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
+            webgpu::PresentationSurface::SharedTexture {
+                texture_id,
+                surface_id,
+                port,
+                width,
+                height,
+            } => (
+                width,
+                height,
+                compositor::CanvasFrameContent::DirectSurface(
+                    ipc_messages::graphics::SurfacePayload::SharedTexture {
+                        texture_id,
+                        surface_id,
+                        port,
+                    },
+                ),
+            ),
+        };
+        slot.compositor
+            .store_canvas_frame(compositor::CompositorCanvasFrame {
+                canvas_id: event.canvas_id,
+                width,
+                height,
+                content,
+                presentation: Some(event.presentation),
+                dirty: true,
+            });
+        updated = true;
+    }
+    maybe_compose(
+        webviews,
+        webview_id,
+        &expected_videos(pipeline_webview_map, finished_videos),
+        child_webview_to_parent,
+        composed_scene_sender,
+        tla_tracer,
+    );
+    let still_pending = webviews
+        .get(&webview_id)
+        .is_some_and(|slot| slot.compositor.has_pending_composition());
+    if updated
+        && !had_pending_composition
+        && !still_pending
+        && let Err(send_error) = composed_scene_sender
+            .send(ipc_messages::graphics::GraphicsEvent::CompositionChanged { webview_id })
+    {
+        error!("[graphics] failed to send CompositionChanged for WebGPU canvas: {send_error}");
+    }
+}
+
 /// Compose the webview's scene when a top-level frame arrived and every
 /// embedded frame it references has been stored (child frames, and video
 /// frames that are still expected). One composition per top-level frame,
@@ -1351,6 +1467,7 @@ fn maybe_compose<R: SurfaceRenderer>(
     let Some(mut composed) = slot.compositor.compose_scene(webview_id) else {
         return;
     };
+    slot.cycle_deadline = None;
     // Populate child data for the UA to publish and route.
     let (child_viewports, child_frame_to_webview) =
         build_child_data(&mut slot.compositor, child_webview_to_parent);

@@ -22,10 +22,10 @@ impl GpuObjectBase for GpuBindGroup {
 }
 
 impl GpuBindGroup {
-    pub(crate) fn new(handle: ObjectHandle) -> Self {
+    pub(crate) fn with_label(handle: ObjectHandle, label: String) -> Self {
         Self {
             handle,
-            label: Rc::new(RefCell::new(String::new())),
+            label: Rc::new(RefCell::new(label)),
         }
     }
 }

@@ -35,6 +35,101 @@ impl GpuBindGroupLayout {
             label: Rc::new(RefCell::new(String::new())),
         }
     }
+
+    pub(crate) fn with_label(handle: ObjectHandle, label: String) -> Self {
+        Self {
+            handle,
+            label: Rc::new(RefCell::new(label)),
+        }
+    }
+}
+
+/// <https://www.w3.org/TR/webgpu/#gpupipelinelayout>
+#[gc_struct]
+pub(crate) struct GpuPipelineLayout {
+    #[ignore_trace]
+    pub(crate) handle: ObjectHandle,
+    #[ignore_trace]
+    label: Rc<RefCell<String>>,
+}
+
+impl GpuObjectBase for GpuPipelineLayout {
+    fn label(&self) -> &Rc<RefCell<String>> {
+        &self.label
+    }
+}
+
+impl GpuPipelineLayout {
+    pub(crate) fn new(handle: ObjectHandle, label: String) -> Self {
+        Self {
+            handle,
+            label: Rc::new(RefCell::new(label)),
+        }
+    }
+}
+
+/// <https://www.w3.org/TR/webgpu/#gpurenderpipeline>
+#[gc_struct]
+pub(crate) struct GpuRenderPipeline {
+    #[ignore_trace]
+    pub(crate) client: ClientId,
+    #[ignore_trace]
+    pub(crate) device: ObjectId,
+    #[ignore_trace]
+    pub(crate) next_object: Rc<Cell<usize>>,
+    #[ignore_trace]
+    pub(crate) handle: ObjectHandle,
+    #[ignore_trace]
+    label: Rc<RefCell<String>>,
+}
+
+impl GpuObjectBase for GpuRenderPipeline {
+    fn label(&self) -> &Rc<RefCell<String>> {
+        &self.label
+    }
+}
+
+impl GpuRenderPipeline {
+    pub(crate) fn new(
+        client: ClientId,
+        device: ObjectId,
+        next_object: Rc<Cell<usize>>,
+        handle: ObjectHandle,
+        label: String,
+    ) -> Self {
+        Self {
+            client,
+            device,
+            next_object,
+            handle,
+            label: Rc::new(RefCell::new(label)),
+        }
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinebase-getbindgrouplayout>
+    pub(crate) fn get_bind_group_layout(
+        &self,
+        index: u32,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsObject, Types> {
+        let layout = ObjectId(self.next_object.get());
+        self.next_object.set(layout.0 + 1);
+        let handle = with_global_scope(ec, |global_scope, _ec| {
+            Ok(global_scope.webgpu_object_handle(layout))
+        })?;
+        send_call(
+            ec,
+            self.client,
+            Call::GetBindGroupLayout {
+                device: self.device,
+                pipeline: self.handle.id(),
+                layout,
+                index,
+            },
+        )?;
+        let layout = GpuBindGroupLayout::new(handle);
+        crate::webidl::bindings::create_interface_instance::<Types, GpuBindGroupLayout>(layout, ec)
+    }
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpucomputepipeline>
@@ -75,7 +170,7 @@ impl GpuComputePipeline {
         }
     }
 
-    /// <https://www.w3.org/TR/webgpu/#dom-gpubasedispatch-getbindgrouplayout>
+    /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinebase-getbindgrouplayout>
     pub(crate) fn get_bind_group_layout(
         &self,
         index: u32,

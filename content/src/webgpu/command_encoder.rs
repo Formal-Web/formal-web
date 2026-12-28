@@ -1,16 +1,23 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ipc_messages::webgpu::{Call, ClientId, ComputeOp, EncoderOp, ObjectId};
+use ipc_messages::webgpu::{
+    Call, ClientId, ComputeOp, EncoderOp, ObjectId, RenderLoadOp, RenderOp,
+    RenderPassDescriptorData, RenderStoreOp, TexelCopyBufferInfoData, TexelCopyTextureInfoData,
+};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
+use wgpu_types::{Extent3d, IndexFormat};
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pipeline::GpuComputePipeline;
+use crate::webgpu::pipeline::GpuRenderPipeline;
+use crate::webgpu::query_set::GpuQuerySet;
 use crate::webgpu::send_call;
+use crate::webgpu::texture::GpuTextureView;
 use crate::webgpu::{bind_group::GpuBindGroup, buffer::GpuBuffer};
 
 type JsObject = <Types as JsTypes>::JsObject;
@@ -20,20 +27,37 @@ pub(crate) struct OpenComputePass {
     pub(crate) token: Rc<()>,
 }
 
+pub(crate) struct OpenRenderPass {
+    pub(crate) descriptor: RenderPassDescriptorData,
+    pub(crate) ops: Vec<RenderOp>,
+    pub(crate) token: Rc<()>,
+}
+
 pub(crate) struct EncoderState {
     pub(crate) client: ClientId,
     pub(crate) device: ObjectId,
     pub(crate) next_object: Rc<Cell<usize>>,
     pub(crate) operations: Vec<EncoderOp>,
     pub(crate) open_compute_pass: Option<OpenComputePass>,
+    pub(crate) open_render_pass: Option<OpenRenderPass>,
     pub(crate) finished: bool,
 }
 
 impl EncoderState {
-    fn is_open(&self, token: &Rc<()>) -> bool {
+    fn is_compute_open(&self, token: &Rc<()>) -> bool {
         self.open_compute_pass
             .as_ref()
             .is_some_and(|pass| Rc::ptr_eq(&pass.token, token))
+    }
+
+    fn is_render_open(&self, token: &Rc<()>) -> bool {
+        self.open_render_pass
+            .as_ref()
+            .is_some_and(|pass| Rc::ptr_eq(&pass.token, token))
+    }
+
+    fn can_record(&self) -> bool {
+        !self.finished && self.open_compute_pass.is_none() && self.open_render_pass.is_none()
     }
 }
 
@@ -61,6 +85,7 @@ impl GpuCommandEncoder {
                 next_object,
                 operations: Vec::new(),
                 open_compute_pass: None,
+                open_render_pass: None,
                 finished: false,
             })),
             label: Rc::new(RefCell::new(String::new())),
@@ -92,7 +117,7 @@ impl GpuCommandEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsObject, Types> {
         let mut state = self.state.borrow_mut();
-        let can_open = !state.finished && state.open_compute_pass.is_none();
+        let can_open = state.can_record();
         let client = state.client;
         let device = state.device;
         let token = Rc::new(());
@@ -116,6 +141,40 @@ impl GpuCommandEncoder {
         crate::webidl::bindings::create_interface_instance::<Types, GpuComputePassEncoder>(pass, ec)
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-beginrenderpass>
+    pub(crate) fn begin_render_pass(
+        &self,
+        descriptor: RenderPassDescriptorData,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<JsObject, Types> {
+        // Step 1: Let pass be a new GPURenderPassEncoder object.
+        let mut state = self.state.borrow_mut();
+        let can_open = state.can_record();
+        let client = state.client;
+        let device = state.device;
+        let token = Rc::new(());
+        let label = descriptor.label.clone();
+        if can_open {
+            state.open_render_pass = Some(OpenRenderPass {
+                descriptor,
+                ops: Vec::new(),
+                token: Rc::clone(&token),
+            });
+        }
+        drop(state);
+        if !can_open {
+            self.report_validation_error("command encoder is locked or invalid", ec)?;
+        }
+        let pass = GpuRenderPassEncoder {
+            state: Rc::clone(&self.state),
+            token,
+            client,
+            device,
+            label: Rc::new(RefCell::new(label)),
+        };
+        crate::webidl::bindings::create_interface_instance::<Types, GpuRenderPassEncoder>(pass, ec)
+    }
+
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copybuffertobuffer>
     pub(crate) fn copy_buffer_to_buffer(
         &self,
@@ -126,24 +185,125 @@ impl GpuCommandEncoder {
         size: u64,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        let mut state = self.state.borrow_mut();
-        let can_record = !state.finished && state.open_compute_pass.is_none();
-        if can_record {
+        self.record(ec, |encode| {
             let source = source.state.borrow().buffer;
             let destination = destination.state.borrow().buffer;
-            state.operations.push(EncoderOp::CopyBufferToBuffer {
+            encode.push(EncoderOp::CopyBufferToBuffer {
                 source,
                 source_offset,
                 destination,
                 destination_offset,
                 size,
             });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copybuffertotexture>
+    pub(crate) fn copy_buffer_to_texture(
+        &self,
+        source: TexelCopyBufferInfoData,
+        destination: TexelCopyTextureInfoData,
+        copy_size: Extent3d,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.record(ec, |encode| {
+            encode.push(EncoderOp::CopyBufferToTexture {
+                source,
+                destination,
+                copy_size,
+            });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copytexturetobuffer>
+    pub(crate) fn copy_texture_to_buffer(
+        &self,
+        source: TexelCopyTextureInfoData,
+        destination: TexelCopyBufferInfoData,
+        copy_size: Extent3d,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.record(ec, |encode| {
+            encode.push(EncoderOp::CopyTextureToBuffer {
+                source,
+                destination,
+                copy_size,
+            });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copytexturetotexture>
+    pub(crate) fn copy_texture_to_texture(
+        &self,
+        source: TexelCopyTextureInfoData,
+        destination: TexelCopyTextureInfoData,
+        copy_size: Extent3d,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.record(ec, |encode| {
+            encode.push(EncoderOp::CopyTextureToTexture {
+                source,
+                destination,
+                copy_size,
+            });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-clearbuffer>
+    pub(crate) fn clear_buffer(
+        &self,
+        buffer: GpuBuffer,
+        offset: u64,
+        size: Option<u64>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.record(ec, |encode| {
+            encode.push(EncoderOp::ClearBuffer {
+                buffer: buffer.state.borrow().buffer,
+                offset,
+                size,
+            });
+        })
+    }
+
+    fn record(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+        f: impl FnOnce(&mut Vec<EncoderOp>),
+    ) -> Completion<(), Types> {
+        let mut state = self.state.borrow_mut();
+        let can_record = state.can_record();
+        if can_record {
+            f(&mut state.operations);
         }
         drop(state);
         if !can_record {
             self.report_validation_error("command encoder is locked or invalid", ec)?;
         }
         Ok(())
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-resolvequeryset>
+    pub(crate) fn resolve_query_set(
+        &self,
+        query_set: GpuQuerySet,
+        first_query: u32,
+        query_count: u32,
+        destination: GpuBuffer,
+        destination_offset: u64,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let query_set = query_set.handle.id();
+        let destination = destination.state.borrow().buffer;
+        self.record(ec, |encode| {
+            encode.push(EncoderOp::ResolveQuerySet {
+                query_set,
+                first_query,
+                query_count,
+                destination,
+                destination_offset,
+            });
+        })
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-finish>
@@ -153,7 +313,7 @@ impl GpuCommandEncoder {
     ) -> Completion<JsObject, Types> {
         let (client, device, next_object, operations, can_finish) = {
             let mut state = self.state.borrow_mut();
-            let can_finish = !state.finished && state.open_compute_pass.is_none();
+            let can_finish = state.can_record();
             let operations = std::mem::take(&mut state.operations);
             state.finished = true;
             (
@@ -236,7 +396,7 @@ impl GpuComputePassEncoder {
         f: impl FnOnce(&mut Vec<ComputeOp>),
     ) -> Completion<(), Types> {
         let mut state = self.state.borrow_mut();
-        let open = state.is_open(&self.token) && !state.finished;
+        let open = state.is_compute_open(&self.token) && !state.finished;
         if open {
             let pass = state
                 .open_compute_pass
@@ -268,7 +428,7 @@ impl GpuComputePassEncoder {
         })
     }
 
-    /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepassencoder-setbindgroup>
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubindingcommandsmixin-setbindgroup>
     pub(crate) fn set_bind_group(
         &self,
         index: u32,
@@ -315,7 +475,7 @@ impl GpuComputePassEncoder {
     /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepassencoder-end>
     pub(crate) fn end(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         let mut state = self.state.borrow_mut();
-        if state.is_open(&self.token) {
+        if state.is_compute_open(&self.token) {
             let pass = state
                 .open_compute_pass
                 .take()
@@ -335,3 +495,316 @@ impl GpuComputePassEncoder {
         }
     }
 }
+
+/// <https://www.w3.org/TR/webgpu/#gpurenderpassencoder>
+#[gc_struct]
+pub(crate) struct GpuRenderPassEncoder {
+    #[ignore_trace]
+    pub(crate) state: Rc<RefCell<EncoderState>>,
+    #[ignore_trace]
+    pub(crate) token: Rc<()>,
+    #[ignore_trace]
+    pub(crate) client: ClientId,
+    #[ignore_trace]
+    pub(crate) device: ObjectId,
+    #[ignore_trace]
+    label: Rc<RefCell<String>>,
+}
+
+impl GpuObjectBase for GpuRenderPassEncoder {
+    fn label(&self) -> &Rc<RefCell<String>> {
+        &self.label
+    }
+}
+
+impl GpuRenderPassEncoder {
+    fn with_open_pass(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+        f: impl FnOnce(&mut Vec<RenderOp>),
+    ) -> Completion<(), Types> {
+        let mut state = self.state.borrow_mut();
+        let open = state.is_render_open(&self.token) && !state.finished;
+        if open {
+            let pass = state
+                .open_render_pass
+                .as_mut()
+                .expect("open pass checked above");
+            f(&mut pass.ops);
+            Ok(())
+        } else {
+            drop(state);
+            send_call(
+                ec,
+                self.client,
+                Call::ReportValidationError {
+                    device: self.device,
+                    message: String::from("render pass encoder has ended"),
+                },
+            )
+        }
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-setpipeline>
+    pub(crate) fn set_pipeline(
+        &self,
+        pipeline: GpuRenderPipeline,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::SetPipeline(pipeline.handle.id()));
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubindingcommandsmixin-setbindgroup>
+    pub(crate) fn set_bind_group(
+        &self,
+        index: u32,
+        group: Option<GpuBindGroup>,
+        offsets: Vec<u32>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let group = group.map(|group| group.handle.id());
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::SetBindGroup {
+                index,
+                group,
+                offsets,
+            });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-setvertexbuffer>
+    pub(crate) fn set_vertex_buffer(
+        &self,
+        slot: u32,
+        buffer: Option<GpuBuffer>,
+        offset: u64,
+        size: Option<u64>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let buffer = buffer.map(|buffer| buffer.handle.id());
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::SetVertexBuffer {
+                slot,
+                buffer,
+                offset,
+                size,
+            });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-setindexbuffer>
+    pub(crate) fn set_index_buffer(
+        &self,
+        buffer: GpuBuffer,
+        format: IndexFormat,
+        offset: u64,
+        size: Option<u64>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let buffer = buffer.handle.id();
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::SetIndexBuffer {
+                buffer,
+                format,
+                offset,
+                size,
+            });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-draw>
+    pub(crate) fn draw(
+        &self,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::Draw {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-drawindexed>
+    pub(crate) fn draw_indexed(
+        &self,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::DrawIndexed {
+                index_count,
+                instance_count,
+                first_index,
+                base_vertex,
+                first_instance,
+            });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-drawindirect>
+    pub(crate) fn draw_indirect(
+        &self,
+        buffer: GpuBuffer,
+        offset: u64,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let buffer = buffer.handle.id();
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::DrawIndirect { buffer, offset });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-drawindexedindirect>
+    pub(crate) fn draw_indexed_indirect(
+        &self,
+        buffer: GpuBuffer,
+        offset: u64,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let buffer = buffer.handle.id();
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::DrawIndexedIndirect { buffer, offset });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-setviewport>
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_viewport(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        min_depth: f32,
+        max_depth: f32,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::SetViewport {
+                x,
+                y,
+                width,
+                height,
+                min_depth,
+                max_depth,
+            });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-setscissorrect>
+    pub(crate) fn set_scissor_rect(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::SetScissorRect {
+                x,
+                y,
+                width,
+                height,
+            });
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-setblendconstant>
+    pub(crate) fn set_blend_constant(
+        &self,
+        color: [f64; 4],
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::SetBlendConstant(color));
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-setstencilreference>
+    pub(crate) fn set_stencil_reference(
+        &self,
+        reference: u32,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::SetStencilReference(reference));
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-beginocclusionquery>
+    pub(crate) fn begin_occlusion_query(
+        &self,
+        query_index: u32,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::BeginOcclusionQuery(query_index));
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-endocclusionquery>
+    pub(crate) fn end_occlusion_query(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.with_open_pass(ec, |ops| {
+            ops.push(RenderOp::EndOcclusionQuery);
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-executebundles>
+    pub(crate) fn execute_bundles(
+        &self,
+        bundles: Vec<ObjectId>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        self.with_open_pass(ec, |ops| {
+            for bundle in bundles {
+                ops.push(RenderOp::ExecuteBundle(bundle));
+            }
+        })
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-end>
+    pub(crate) fn end(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
+        let mut state = self.state.borrow_mut();
+        if state.is_render_open(&self.token) {
+            let pass = state
+                .open_render_pass
+                .take()
+                .expect("open pass checked above");
+            state.operations.push(EncoderOp::RenderPass {
+                descriptor: pass.descriptor,
+                operations: pass.ops,
+            });
+            Ok(())
+        } else {
+            drop(state);
+            send_call(
+                ec,
+                self.client,
+                Call::ReportValidationError {
+                    device: self.device,
+                    message: String::from("render pass encoder has already ended"),
+                },
+            )
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_unused(_: RenderLoadOp, _: RenderStoreOp, _: GpuTextureView, _: Option<ObjectId>) {}

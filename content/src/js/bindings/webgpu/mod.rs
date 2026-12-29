@@ -2,29 +2,31 @@
 //!
 //! <https://www.w3.org/TR/webgpu/>
 
+use std::any::TypeId;
 use std::num::NonZeroU64;
 
 use ipc_messages::webgpu::{
     AdapterOptions, BindGroupDescriptor, BindGroupEntryDescriptor, BindGroupLayoutDescriptor,
     BindGroupResourceDescriptor, CanvasAlphaMode, ColorAttachmentData, ComputePipelineDescriptor,
     DepthStencilAttachmentData, ErrorFilter, FragmentStateData, ObjectId, PipelineLayoutDescriptor,
-    PowerPreference, RenderLoadOp, RenderPassDescriptorData, RenderPassTimestampWritesData,
-    RenderPipelineDescriptor, RenderStoreOp, ShaderModuleDescriptor, VertexBufferLayoutData,
-    VertexStateData, address_mode_by_name, blend_factor_by_name, blend_operation_by_name,
+    RenderPassDescriptorData, RenderPassTimestampWritesData, RenderPipelineDescriptor,
+    ShaderModuleDescriptor, VertexBufferLayoutData, VertexStateData, address_mode_by_name,
+    blend_factor_by_name, blend_operation_by_name,
     compare_function_by_name, feature_by_name, filter_mode_by_name, mipmap_filter_mode_by_name,
     texture_format_by_name, vertex_format_by_name,
 };
-use js_engine::{Completion, ExecutionContext, JsTypes};
+use js_engine::gc::{Finalize, Trace, store_host_any_traced};
+use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 use wgpu_types::{
     BindGroupLayoutEntry, BindingType, BlendComponent, BlendState, BufferBindingType,
-    BufferDescriptor, BufferUsages, ColorTargetState, ColorWrites, CompareFunction, DepthBiasState,
-    DepthStencilState, Extent3d, Face, Features, FrontFace, IndexFormat, MultisampleState,
-    Origin3d, PolygonMode, PrimitiveState, PrimitiveTopology, QuerySetDescriptor, QueryType,
-    SamplerBindingType, SamplerDescriptor, ShaderStages, StencilFaceState, StencilOperation,
-    StencilState, StorageTextureAccess, TexelCopyBufferInfo, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureSampleType,
-    TextureUsages, TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexFormat,
-    VertexStepMode,
+    BufferDescriptor, BufferUsages, Color, ColorTargetState, ColorWrites, CompareFunction,
+    DepthBiasState, DepthStencilState, Extent3d, Face, FeatureLevel, Features, FrontFace,
+    IndexFormat, LoadOp, MultisampleState, Origin3d, PolygonMode, PowerPreference, PrimitiveState,
+    PrimitiveTopology, QuerySetDescriptor, QueryType, SamplerBindingType, SamplerDescriptor,
+    ShaderStages, StencilFaceState, StencilOperation, StencilState, StorageTextureAccess, StoreOp,
+    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
+    TextureDescriptor, TextureDimension, TextureSampleType, TextureUsages, TextureViewDescriptor,
+    TextureViewDimension, VertexAttribute, VertexFormat, VertexStepMode,
 };
 
 use crate::html::event_handler::{
@@ -32,7 +34,7 @@ use crate::html::event_handler::{
 };
 use crate::js::Types;
 use crate::js::downcast::event_target_from_js_object;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{resolve_element_object, with_global_scope};
 use crate::webgpu::adapter::{
     DeviceDescriptor, GpuAdapter, GpuAdapterInfo, GpuSupportedFeatures, GpuSupportedLimits,
     WgslLanguageFeatures,
@@ -40,7 +42,7 @@ use crate::webgpu::adapter::{
 use crate::webgpu::bind_group::GpuBindGroup;
 use crate::webgpu::buffer::GpuBuffer;
 use crate::webgpu::canvas::{
-    CanvasConfiguration, GpuCanvasContext, canvas_object, is_supported_canvas_format,
+    CanvasConfiguration, CanvasOwner, GpuCanvasContext, is_supported_canvas_format,
 };
 use crate::webgpu::command_encoder::{
     ComputePassDescriptor, ComputePassTimestampWrites, GpuCommandBuffer, GpuCommandEncoder,
@@ -64,7 +66,7 @@ use crate::webgpu::shader_module::{GpuCompilationInfo, GpuCompilationMessage, Gp
 use crate::webgpu::texture::{GpuTexture, GpuTextureDescriptor, GpuTextureView};
 use crate::webidl::bindings::{
     AttributeDef, ConstantDef, InterfaceDefinition, OperationDef, WebIdlInterface, WebIdlNamespace,
-    create_interface_instance, register_namespace_spec,
+    create_interface_instance, create_interface_value, register_namespace_spec,
 };
 use crate::webidl::dictionary::{DictionaryAccess, convert_js_to_dictionary};
 use crate::webidl::{
@@ -77,6 +79,81 @@ use crate::webidl::{
 
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
+
+#[gc_struct]
+struct WebGpuObjectCache {
+    entries: Vec<(String, JsValue)>,
+}
+
+fn take_object_cache(ec: &mut dyn ExecutionContext<Types>) -> WebGpuObjectCache {
+    let type_id = TypeId::of::<WebGpuObjectCache>();
+    ec.remove_host_any(&type_id)
+        .map(|any| {
+            *any.downcast::<WebGpuObjectCache>()
+                .expect("WebGpuObjectCache type mismatch")
+        })
+        .unwrap_or(WebGpuObjectCache {
+            entries: Vec::new(),
+        })
+}
+
+fn store_object_cache(ec: &mut dyn ExecutionContext<Types>, cache: WebGpuObjectCache) {
+    store_host_any_traced(ec, TypeId::of::<WebGpuObjectCache>(), cache);
+}
+
+fn cached_value(ec: &mut dyn ExecutionContext<Types>, key: &str) -> Option<JsValue> {
+    let cache = take_object_cache(ec);
+    let value = cache
+        .entries
+        .iter()
+        .find(|(entry_key, _)| entry_key == key)
+        .map(|(_, value)| value.clone());
+    store_object_cache(ec, cache);
+    value
+}
+
+fn cache_value(ec: &mut dyn ExecutionContext<Types>, key: String, value: JsValue) {
+    let mut cache = take_object_cache(ec);
+    cache.entries.retain(|(entry_key, _)| entry_key != &key);
+    cache.entries.push((key, value));
+    store_object_cache(ec, cache);
+}
+
+fn cached_interface<T>(
+    ec: &mut dyn ExecutionContext<Types>,
+    key: String,
+    create: impl FnOnce(&mut dyn ExecutionContext<Types>) -> Completion<T, Types>,
+) -> Completion<JsValue, Types>
+where
+    T: WebIdlInterface<Types> + Trace + Finalize + 'static,
+{
+    if let Some(value) = cached_value(ec, &key) {
+        return Ok(value);
+    }
+    let data = create(ec)?;
+    let value = create_interface_value::<Types, T>(data, ec)?;
+    cache_value(ec, key, value.clone());
+    Ok(value)
+}
+
+fn wrap_interface<T>(
+    ec: &mut dyn ExecutionContext<Types>,
+    data: T,
+) -> Completion<JsValue, Types>
+where
+    T: WebIdlInterface<Types> + Trace + Finalize + 'static,
+{
+    create_interface_value::<Types, T>(data, ec)
+}
+
+pub(crate) fn canvas_context_value(
+    context: GpuCanvasContext,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let canvas_id = context.state.borrow().canvas_id;
+    let key = format!("gpu-canvas-context:{canvas_id}");
+    cached_interface(ec, key, |_ec| Ok(context.clone()))
+}
 
 macro_rules! attribute {
     ($def:ident, $id:literal, $getter:expr) => {
@@ -301,7 +378,11 @@ fn convert_adapter_options(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<AdapterOptions, Types> {
     let dict = dictionary(value, ec)?;
-    let feature_level = member_string(&dict, "featureLevel", "core", ec)?;
+    let feature_level = match member_string(&dict, "featureLevel", "core", ec)?.as_str() {
+        "core" => Some(FeatureLevel::Core),
+        "compatibility" => Some(FeatureLevel::Compatibility),
+        _ => None,
+    };
     let power_preference = match dict.get_member("powerPreference", ec)? {
         Some(value) => {
             let index = convert_js_to_enumeration(value, &["low-power", "high-performance"], ec)?;
@@ -1414,7 +1495,7 @@ fn texture_view_id_from_value(
 fn convert_gpu_color(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<[f64; 4], Types> {
+) -> Completion<Color, Types> {
     if Types::value_as_object(value).is_some() {
         let iterator_key = ec.property_key_from_well_known_symbol("iterator");
         let iterator_method = ec.get_method(value.clone(), iterator_key)?;
@@ -1426,12 +1507,12 @@ fn convert_gpu_color(
                 }
                 Ok(number)
             })?;
-            return Ok([
-                components.first().copied().unwrap_or(0.0),
-                components.get(1).copied().unwrap_or(0.0),
-                components.get(2).copied().unwrap_or(0.0),
-                components.get(3).copied().unwrap_or(1.0),
-            ]);
+            return Ok(Color {
+                r: components.first().copied().unwrap_or(0.0),
+                g: components.get(1).copied().unwrap_or(0.0),
+                b: components.get(2).copied().unwrap_or(0.0),
+                a: components.get(3).copied().unwrap_or(1.0),
+            });
         }
         let dict = convert_js_to_dictionary(value, ec)?;
         let channel =
@@ -1445,12 +1526,12 @@ fn convert_gpu_color(
                 }
                 Ok(number)
             };
-        return Ok([
-            channel("r", ec)?,
-            channel("g", ec)?,
-            channel("b", ec)?,
-            channel("a", ec)?,
-        ]);
+        return Ok(Color {
+            r: channel("r", ec)?,
+            g: channel("g", ec)?,
+            b: channel("b", ec)?,
+            a: channel("a", ec)?,
+        });
     }
     Err(ec.new_type_error("expected GPUColor"))
 }
@@ -1481,17 +1562,17 @@ fn convert_render_pass_descriptor(
         };
         let clear_value = match attachment_dict.get_member("clearValue", ec)? {
             Some(v) if !Types::value_is_undefined(&v) => convert_gpu_color(&v, ec)?,
-            _ => [0.0, 0.0, 0.0, 0.0],
+            _ => Color::TRANSPARENT,
         };
         let load_op = match member_enum_string(&attachment_dict, "loadOp", "load", ec)?.as_str() {
-            "load" => RenderLoadOp::Load,
-            "clear" => RenderLoadOp::Clear,
+            "load" => LoadOp::Load,
+            "clear" => LoadOp::Clear(()),
             _ => return Err(ec.new_type_error("invalid GPULoadOp")),
         };
         let store_op = match member_enum_string(&attachment_dict, "storeOp", "store", ec)?.as_str()
         {
-            "store" => RenderStoreOp::Store,
-            "discard" => RenderStoreOp::Discard,
+            "store" => StoreOp::Store,
+            "discard" => StoreOp::Discard,
             _ => return Err(ec.new_type_error("invalid GPUStoreOp")),
         };
         Ok(Some(ColorAttachmentData {
@@ -1520,12 +1601,12 @@ fn convert_render_pass_descriptor(
             let stencil_read_only = member_bool(&ds_dict, "stencilReadOnly", false, ec)?;
             let parse_op = |name: &str,
                             ec: &mut dyn ExecutionContext<Types>|
-             -> Completion<Option<RenderLoadOp>, Types> {
+             -> Completion<Option<LoadOp<()>>, Types> {
                 match ds_dict.get_member(name, ec)? {
                     Some(v) if !Types::value_is_undefined(&v) => {
                         Ok(Some(match ec.to_rust_string(v)?.as_str() {
-                            "load" => RenderLoadOp::Load,
-                            "clear" => RenderLoadOp::Clear,
+                            "load" => LoadOp::Load,
+                            "clear" => LoadOp::Clear(()),
                             _ => return Err(ec.new_type_error("invalid GPULoadOp")),
                         }))
                     }
@@ -1534,12 +1615,12 @@ fn convert_render_pass_descriptor(
             };
             let parse_store = |name: &str,
                                ec: &mut dyn ExecutionContext<Types>|
-             -> Completion<Option<RenderStoreOp>, Types> {
+             -> Completion<Option<StoreOp>, Types> {
                 match ds_dict.get_member(name, ec)? {
                     Some(v) if !Types::value_is_undefined(&v) => {
                         Ok(Some(match ec.to_rust_string(v)?.as_str() {
-                            "store" => RenderStoreOp::Store,
-                            "discard" => RenderStoreOp::Discard,
+                            "store" => StoreOp::Store,
+                            "discard" => StoreOp::Discard,
                             _ => return Err(ec.new_type_error("invalid GPUStoreOp")),
                         }))
                     }
@@ -1901,7 +1982,9 @@ fn get_wgsl_language_features(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let gpu = downcast::<Gpu>(this, ec, "GPU")?;
-    gpu.wgsl_language_features(ec)
+    cached_interface(ec, String::from("wgsl-language-features"), |_ec| {
+        Ok(gpu.wgsl_language_features())
+    })
 }
 
 impl WebIdlInterface<Types> for GpuAdapter {
@@ -1925,7 +2008,8 @@ fn get_adapter_features(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let adapter = downcast::<GpuAdapter>(this, ec, "GPUAdapter")?;
-    Ok(Types::value_from_object(adapter.features_object(ec)?))
+    let key = format!("adapter-features:{}", adapter.adapter.0);
+    cached_interface(ec, key, |_ec| Ok(adapter.features()))
 }
 
 fn get_adapter_limits(
@@ -1934,7 +2018,8 @@ fn get_adapter_limits(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let adapter = downcast::<GpuAdapter>(this, ec, "GPUAdapter")?;
-    Ok(Types::value_from_object(adapter.limits_object(ec)?))
+    let key = format!("adapter-limits:{}", adapter.adapter.0);
+    cached_interface(ec, key, |_ec| Ok(adapter.limits()))
 }
 
 fn get_adapter_info(
@@ -1943,7 +2028,8 @@ fn get_adapter_info(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let adapter = downcast::<GpuAdapter>(this, ec, "GPUAdapter")?;
-    Ok(Types::value_from_object(adapter.info_object(ec)?))
+    let key = format!("adapter-info:{}", adapter.adapter.0);
+    cached_interface(ec, key, |_ec| Ok(adapter.adapter_info()))
 }
 
 fn adapter_request_device(
@@ -2428,7 +2514,8 @@ fn get_device_features(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
-    Ok(Types::value_from_object(device.features_object(ec)?))
+    let key = format!("device-features:{}", device.device.0);
+    cached_interface(ec, key, |_ec| Ok(device.features()))
 }
 fn get_device_limits(
     this: &JsValue,
@@ -2436,7 +2523,8 @@ fn get_device_limits(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
-    Ok(Types::value_from_object(device.limits_object(ec)?))
+    let key = format!("device-limits:{}", device.device.0);
+    cached_interface(ec, key, |_ec| Ok(device.limits()))
 }
 fn get_device_adapter_info(
     this: &JsValue,
@@ -2444,7 +2532,8 @@ fn get_device_adapter_info(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
-    Ok(Types::value_from_object(device.adapter_info_object(ec)?))
+    let key = format!("device-info:{}", device.device.0);
+    cached_interface(ec, key, |_ec| Ok(device.adapter_info()))
 }
 fn get_device_queue(
     this: &JsValue,
@@ -2452,7 +2541,8 @@ fn get_device_queue(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
-    Ok(Types::value_from_object(device.queue_object(ec)?))
+    let key = format!("device-queue:{}", device.device.0);
+    cached_interface(ec, key, |ec| device.queue(ec))
 }
 fn get_device_lost(
     this: &JsValue,
@@ -2460,7 +2550,7 @@ fn get_device_lost(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
-    Ok(Types::value_from_object(device.lost_promise_object(ec)?))
+    device.lost_promise(ec)
 }
 fn device_destroy(
     this: &JsValue,
@@ -2478,9 +2568,8 @@ fn device_create_buffer(
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
     let descriptor = convert_buffer_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        device.create_buffer(descriptor, ec)?,
-    ))
+    let buffer = device.create_buffer(descriptor, ec)?;
+    wrap_interface(ec, buffer)
 }
 fn device_create_texture(
     this: &JsValue,
@@ -2489,9 +2578,8 @@ fn device_create_texture(
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
     let descriptor = convert_texture_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        device.create_texture(descriptor, ec)?,
-    ))
+    let texture = device.create_texture(descriptor, ec)?;
+    wrap_interface(ec, texture)
 }
 fn device_create_sampler(
     this: &JsValue,
@@ -2500,9 +2588,8 @@ fn device_create_sampler(
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
     let descriptor = convert_sampler_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        device.create_sampler(descriptor, ec)?,
-    ))
+    let sampler = device.create_sampler(descriptor, ec)?;
+    wrap_interface(ec, sampler)
 }
 fn device_create_bind_group_layout(
     this: &JsValue,
@@ -2511,9 +2598,8 @@ fn device_create_bind_group_layout(
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
     let descriptor = convert_bind_group_layout_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        device.create_bind_group_layout(descriptor, ec)?,
-    ))
+    let layout = device.create_bind_group_layout(descriptor, ec)?;
+    wrap_interface(ec, layout)
 }
 fn device_create_pipeline_layout(
     this: &JsValue,
@@ -2522,9 +2608,8 @@ fn device_create_pipeline_layout(
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
     let descriptor = convert_pipeline_layout_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        device.create_pipeline_layout(descriptor, ec)?,
-    ))
+    let layout = device.create_pipeline_layout(descriptor, ec)?;
+    wrap_interface(ec, layout)
 }
 fn device_create_query_set(
     this: &JsValue,
@@ -2547,10 +2632,8 @@ fn device_create_query_set(
     };
     let count_value = required_member(&dict, "count", ec)?;
     let count = enforce_range_unsigned_long(&count_value, ec)?;
-    Ok(Types::value_from_object(device.create_query_set(
-        QuerySetDescriptor { label, ty, count },
-        ec,
-    )?))
+    let query_set = device.create_query_set(QuerySetDescriptor { label, ty, count }, ec)?;
+    wrap_interface(ec, query_set)
 }
 fn device_create_render_bundle_encoder(
     this: &JsValue,
@@ -2560,9 +2643,8 @@ fn device_create_render_bundle_encoder(
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
     let dict = dictionary(args.first(), ec)?;
     let label = member_string(&dict, "label", "", ec)?;
-    Ok(Types::value_from_object(
-        device.create_render_bundle_encoder(label, ec)?,
-    ))
+    let encoder = device.create_render_bundle_encoder(label);
+    wrap_interface(ec, encoder)
 }
 fn device_create_render_pipeline(
     this: &JsValue,
@@ -2571,9 +2653,8 @@ fn device_create_render_pipeline(
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
     let descriptor = convert_render_pipeline_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        device.create_render_pipeline(descriptor, ec)?,
-    ))
+    let pipeline = device.create_render_pipeline(descriptor, ec)?;
+    wrap_interface(ec, pipeline)
 }
 fn device_create_render_pipeline_async(
     this: &JsValue,
@@ -2591,9 +2672,8 @@ fn device_create_shader_module(
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
     let descriptor = convert_shader_module_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        device.create_shader_module(descriptor, ec)?,
-    ))
+    let module = device.create_shader_module(descriptor, ec)?;
+    wrap_interface(ec, module)
 }
 fn device_create_bind_group(
     this: &JsValue,
@@ -2602,9 +2682,8 @@ fn device_create_bind_group(
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
     let descriptor = convert_bind_group_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        device.create_bind_group(descriptor, ec)?,
-    ))
+    let group = device.create_bind_group(descriptor, ec)?;
+    wrap_interface(ec, group)
 }
 fn device_create_compute_pipeline(
     this: &JsValue,
@@ -2613,9 +2692,8 @@ fn device_create_compute_pipeline(
 ) -> Completion<JsValue, Types> {
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
     let descriptor = convert_compute_pipeline_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        device.create_compute_pipeline(descriptor, ec)?,
-    ))
+    let pipeline = device.create_compute_pipeline(descriptor, ec)?;
+    wrap_interface(ec, pipeline)
 }
 fn device_create_compute_pipeline_async(
     this: &JsValue,
@@ -2634,9 +2712,8 @@ fn device_create_command_encoder(
     let device = downcast::<GpuDevice>(this, ec, "GPUDevice")?;
     let dict = dictionary(args.first(), ec)?;
     let label = member_string(&dict, "label", "", ec)?;
-    Ok(Types::value_from_object(
-        device.create_command_encoder(label, ec)?,
-    ))
+    let encoder = device.create_command_encoder(label);
+    wrap_interface(ec, encoder)
 }
 fn device_push_error_scope(
     this: &JsValue,
@@ -2796,9 +2873,8 @@ fn texture_create_view(
 ) -> Completion<JsValue, Types> {
     let texture = downcast::<GpuTexture>(this, ec, "GPUTexture")?;
     let descriptor = convert_texture_view_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        texture.create_view(descriptor, ec)?,
-    ))
+    let view = texture.create_view(descriptor, ec)?;
+    wrap_interface(ec, view)
 }
 fn texture_destroy(
     this: &JsValue,
@@ -2866,9 +2942,8 @@ fn render_pipeline_get_bind_group_layout(
         .cloned()
         .ok_or_else(|| ec.new_type_error("getBindGroupLayout requires an index"))?;
     let index = enforce_range_unsigned_long(&index_value, ec)?;
-    Ok(Types::value_from_object(
-        pipeline.get_bind_group_layout(index, ec)?,
-    ))
+    let layout = pipeline.get_bind_group_layout(index, ec)?;
+    wrap_interface(ec, layout)
 }
 
 impl WebIdlInterface<Types> for GpuBuffer {
@@ -3236,9 +3311,8 @@ fn pipeline_get_bind_group_layout(
         .cloned()
         .ok_or_else(|| ec.new_type_error("getBindGroupLayout requires an index"))?;
     let index = enforce_range_unsigned_long(&index_value, ec)?;
-    Ok(Types::value_from_object(
-        pipeline.get_bind_group_layout(index, ec)?,
-    ))
+    let layout = pipeline.get_bind_group_layout(index, ec)?;
+    wrap_interface(ec, layout)
 }
 
 impl WebIdlInterface<Types> for GpuBindGroupLayout {
@@ -3342,9 +3416,8 @@ fn encoder_begin_compute_pass(
 ) -> Completion<JsValue, Types> {
     let encoder = downcast::<GpuCommandEncoder>(this, ec, "GPUCommandEncoder")?;
     let descriptor = convert_compute_pass_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        encoder.begin_compute_pass(descriptor, ec)?,
-    ))
+    let pass = encoder.begin_compute_pass(descriptor, ec)?;
+    wrap_interface(ec, pass)
 }
 fn encoder_copy_buffer_to_buffer(
     this: &JsValue,
@@ -3392,9 +3465,8 @@ fn encoder_begin_render_pass(
 ) -> Completion<JsValue, Types> {
     let encoder = downcast::<GpuCommandEncoder>(this, ec, "GPUCommandEncoder")?;
     let descriptor = convert_render_pass_descriptor(args.first(), ec)?;
-    Ok(Types::value_from_object(
-        encoder.begin_render_pass(descriptor, ec)?,
-    ))
+    let pass = encoder.begin_render_pass(descriptor, ec)?;
+    wrap_interface(ec, pass)
 }
 fn encoder_copy_buffer_to_texture(
     this: &JsValue,
@@ -3559,7 +3631,8 @@ fn encoder_finish(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let encoder = downcast::<GpuCommandEncoder>(this, ec, "GPUCommandEncoder")?;
-    Ok(Types::value_from_object(encoder.finish(ec)?))
+    let command_buffer = encoder.finish(ec)?;
+    wrap_interface(ec, command_buffer)
 }
 
 impl WebIdlInterface<Types> for GpuCommandBuffer {
@@ -4170,9 +4243,15 @@ fn canvas_context_canvas(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let context = downcast::<GpuCanvasContext>(this, ec, "GPUCanvasContext")?;
-    match canvas_object(&context.owner(), ec)? {
-        Some(object) => Ok(Types::value_from_object(object)),
-        None => Ok(ec.value_null()),
+    match context.owner() {
+        CanvasOwner::Html(element) => {
+            let object = resolve_element_object(element.element.node.node_id, ec)?;
+            Ok(Types::value_from_object(object))
+        }
+        CanvasOwner::Offscreen(canvas) => match canvas.reflector.clone() {
+            Some(object) => Ok(Types::value_from_object(object)),
+            None => Ok(ec.value_null()),
+        },
     }
 }
 fn canvas_context_configure(
@@ -4252,15 +4331,16 @@ fn canvas_context_get_configuration(
     let Some(configuration) = context.configuration() else {
         return Ok(ec.value_null());
     };
-    let device_object = with_global_scope(ec, |global_scope, ec| {
-        Ok(global_scope.webgpu_device_object(configuration.device, ec))
+    let device = with_global_scope(ec, |global_scope, ec| {
+        Ok(global_scope.webgpu_device(configuration.device, ec))
     })?;
     let dict = ec.create_plain_object(None);
     let label_key = ec.property_key_from_str("label");
     let label_value = string_value(ec, &configuration.label);
     ec.create_data_property(dict.clone(), label_key, label_value)?;
     let device_key = ec.property_key_from_str("device");
-    let device_value = device_object
+    let device_value = device
+        .and_then(|device| device.event_target.reflector.clone())
         .map(Types::value_from_object)
         .unwrap_or_else(|| ec.value_null());
     ec.create_data_property(dict.clone(), device_key, device_value)?;
@@ -4301,7 +4381,9 @@ fn canvas_context_get_current_texture(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let context = downcast::<GpuCanvasContext>(this, ec, "GPUCanvasContext")?;
-    Ok(Types::value_from_object(context.get_current_texture(ec)?))
+    let texture = context.get_current_texture(ec)?;
+    let key = format!("canvas-texture:{}", texture.handle.id().0);
+    cached_interface(ec, key, |_ec| Ok(texture))
 }
 
 impl WebIdlInterface<Types> for GpuRenderBundle {
@@ -4572,7 +4654,8 @@ fn bundle_finish(
     let encoder = downcast::<GpuRenderBundleEncoder>(this, ec, "GPURenderBundleEncoder")?;
     let dict = dictionary(args.first(), ec)?;
     let label = member_string(&dict, "label", "", ec)?;
-    Ok(Types::value_from_object(encoder.finish(label, ec)?))
+    let bundle = encoder.finish(label, ec)?;
+    wrap_interface(ec, bundle)
 }
 
 // ── Errors ────────────────────────────────────────────────────────────────
@@ -4662,7 +4745,7 @@ fn get_uncaptured_error_event_error(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let event = downcast::<GpuUncapturedErrorEvent>(this, ec, "GPUUncapturedErrorEvent")?;
-    Ok(Types::value_from_object(event.error()))
+    Ok(event.error())
 }
 
 pub(crate) struct GpuTextureUsageNamespace;

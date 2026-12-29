@@ -11,27 +11,33 @@ use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::send_call;
-use crate::webidl::bindings::create_interface_instance;
 
-type JsObject = <Types as JsTypes>::JsObject;
 
 /// <https://www.w3.org/TR/webgpu/#gpuqueryset>
 #[gc_struct]
 pub(crate) struct GpuQuerySet {
+    /// The WebGPU client this query set belongs to.
     #[ignore_trace]
     pub(crate) client: ClientId,
+    /// The IPC handle for the backend query set object.
     #[ignore_trace]
     pub(crate) handle: ObjectHandle,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
     #[ignore_trace]
     device: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-type>
     #[ignore_trace]
     ty: QueryType,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-count>
     #[ignore_trace]
     count: u32,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-valid-slot>
     #[ignore_trace]
     valid: bool,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-destroyed-slot>
     #[ignore_trace]
     destroyed: Rc<Cell<bool>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -83,8 +89,10 @@ impl GpuQuerySet {
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-destroy>
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
-        // The destroy() method steps are:
-        // 1. Issue the following steps on the Device timeline of this: destroy this.
+        // Step 1 (Content timeline): Issue the subsequent steps on the device timeline.
+        // Step 1 (Device timeline): Set this.[[destroyed]] to true.
+        // Note: the local mirror is set before the call; the graphics process
+        // destroys the wgpu query set in handle_call.
         if self.destroyed.replace(true) {
             return Ok(());
         }
@@ -103,7 +111,7 @@ impl GpuQuerySet {
         next_object: &Rc<Cell<usize>>,
         descriptor: QuerySetDescriptor<String>,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuQuerySet, Types> {
         let id = ObjectId(next_object.get());
         next_object.set(id.0 + 1);
         let handle = with_global_scope(ec, |global_scope, _ec| {
@@ -118,7 +126,6 @@ impl GpuQuerySet {
                 descriptor: descriptor.clone(),
             },
         )?;
-        let query_set = GpuQuerySet::new(client, device, handle, &descriptor);
-        create_interface_instance::<Types, GpuQuerySet>(query_set, ec)
+        Ok(GpuQuerySet::new(client, device, handle, &descriptor))
     }
 }

@@ -303,46 +303,70 @@ impl ShellProvider for ContentShellProvider {
 
 #[derive(Clone)]
 enum DeferredScriptState {
+    /// An inline classic script awaiting execution.
     Inline {
+        /// The inline script source.
         source: String,
     },
+    /// A classic external script whose fetch is pending.
     ExternalPending {
+        /// The script's source URL.
         src: String,
     },
+    /// A fetched classic external script awaiting execution.
     ExternalReady {
+        /// The fetched script source.
         source: String,
     },
+    /// A classic external script whose fetch failed.
     ExternalFailed {
+        /// The script's source URL.
         src: String,
     },
+    /// A module script whose graph is being fetched.
     ModulePending {
+        /// The document module map key for the root module.
         key: String,
+        /// The base URL of the root module.
         base_url: String,
+        /// The inline root module source, when the module is inline.
         source: Option<String>,
     },
+    /// A module script whose graph compiled and is ready to execute.
     ModuleReady {
+        /// The document module map key for the root module.
         key: String,
     },
+    /// A module script whose graph failed to load or compile.
     ModuleFailed {
+        /// The document module map key for the root module.
         key: String,
     },
 }
 
 /// <https://html.spec.whatwg.org/#concept-document-module-map>
 struct ModuleRecord {
+    /// The base URL the module was fetched or compiled against.
     base_url: String,
+    /// The module's record state in the document module map.
     state: ModuleRecordState,
 }
 
+/// A dynamic `import()` waiting for its module graph to settle.
 struct PendingDynamicImport {
+    /// The id the engine assigned to the pending dynamic-import promise.
     id: u64,
+    /// The document module map key the dynamic import requested.
     key: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModuleRecordState {
+    /// The module script is being fetched.
     Fetching,
+    /// The module script compiled successfully.
     Compiled,
+    /// The module script fetch or compile failed.
     Failed,
 }
 
@@ -353,6 +377,7 @@ struct DeferredScript {
     /// Identifies the script for its fetch and its load event delay holder,
     /// which outlive its place at the head of the list.
     script_id: u64,
+    /// The script's current fetch and execution state.
     state: DeferredScriptState,
     /// Whether the parser must execute this script before it passes the
     /// element: an inline script, or an external one without `defer` and
@@ -479,8 +504,11 @@ pub(crate) struct ContentDocument {
     async_scripts: Vec<DeferredScript>,
     /// <https://html.spec.whatwg.org/#concept-document-module-map>
     module_map: HashMap<String, ModuleRecord>,
+    /// The number of outstanding module-graph fetches for this document.
     pending_module_fetches: usize,
+    /// Whether module loading failed for this document.
     module_load_failed: bool,
+    /// Dynamic imports waiting for this document's module graph to settle.
     pending_dynamic_imports: Vec<PendingDynamicImport>,
     /// <https://html.spec.whatwg.org/#has-a-style-sheet-that-is-blocking-scripts>
     /// <https://html.spec.whatwg.org/#delay-the-load-event>

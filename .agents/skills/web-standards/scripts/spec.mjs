@@ -8,7 +8,6 @@ import {
   formatLinkTable,
   mergeLinks,
   renderAlgorithmContainer,
-  renderAlgorithmSteps,
   walkSiblingContent,
   buildRefUrl,
 } from "./render.mjs";
@@ -45,15 +44,7 @@ async function lookupAnchor(url, id, options) {
 
   // For algorithm divs: render full steps directly.
   if (tagName === "div" && element.attr("data-algorithm") !== undefined) {
-    const algorithmName = element.attr("data-algorithm") || "(unnamed)";
-    const $paragraph = element.children("p").first();
-    const $orderedList = element.children("ol").first();
-    const header = $paragraph.length ? $paragraph.text().trim() : "";
-    let output = `Algorithm: ${algorithmName}\n${header}`;
-    if ($orderedList.length) {
-      const steps = renderAlgorithmSteps($, $orderedList, "", links);
-      if (steps.length) output += `\n${steps.join("\n")}`;
-    }
+    const output = renderAlgorithmContainer($, element, links);
     return { text: output + formatLinkTable(links) + DOC_REMINDER };
   }
 
@@ -65,6 +56,26 @@ async function lookupAnchor(url, id, options) {
     return {
       text: `Element: <${tagName} id="${id}">\n\n${output}` + formatLinkTable(links) + DOC_REMINDER,
     };
+  }
+
+  // A method's dfn sits in the <dt> and its algorithm container in the
+  // sibling <dd> (Bikeshed definition list layout, used by WebGPU).
+  const $definitionItem = element.closest("dt, dd");
+  if ($definitionItem.length) {
+    const $definition =
+      ($definitionItem.prop("tagName") || "").toLowerCase() === "dt"
+        ? $definitionItem.next("dd")
+        : $definitionItem;
+    const $algorithm = $definition.find("div[data-algorithm]").first();
+    if ($algorithm.length) {
+      const output = renderAlgorithmContainer($, $algorithm, links);
+      return {
+        text:
+          `Element: <${tagName} id="${id}">\n\n${text}\n\n${output}` +
+          formatLinkTable(links) +
+          DOC_REMINDER,
+      };
+    }
   }
 
   // For any other element: show the element context, then walk siblings.

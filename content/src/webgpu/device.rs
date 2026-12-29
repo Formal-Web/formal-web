@@ -3,12 +3,14 @@ use std::rc::Rc;
 
 use ipc_messages::webgpu::{
     AdapterReply, BindGroupDescriptor, BindGroupLayoutDescriptor, Call, ClientId,
-    ComputePipelineDescriptor, DeviceLostReason, ErrorFilter, ErrorScopeResult, GpuErrorData,
-    ObjectId, PipelineLayoutDescriptor, RenderPipelineDescriptor, ShaderModuleDescriptor,
+    ComputePipelineDescriptor, ErrorFilter, ErrorScopeResult, GpuErrorData, ObjectId,
+    PipelineLayoutDescriptor, RenderPipelineDescriptor, RequestId, ShaderModuleDescriptor,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers, gc_struct};
-use wgpu_types::{BufferDescriptor, Features, Limits, QuerySetDescriptor, SamplerDescriptor};
+use wgpu_types::{
+    BufferDescriptor, DeviceLostReason, Features, Limits, QuerySetDescriptor, SamplerDescriptor,
+};
 
 use crate::dom::dispatch_with_target_override;
 use crate::dom::event::{EventTarget, EventTargetAccess};
@@ -20,7 +22,7 @@ use crate::webgpu::bind_group::GpuBindGroup;
 use crate::webgpu::buffer::{BufferShared, GpuBuffer, MapState, unmap_shared};
 use crate::webgpu::command_encoder::GpuCommandEncoder;
 use crate::webgpu::common::{GpuObjectBase, set_label_value};
-use crate::webgpu::error::{GpuUncapturedErrorEvent, abort_error, create_gpu_error_object};
+use crate::webgpu::error::{GpuUncapturedErrorEvent, abort_error, create_gpu_error};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::pipeline::{
@@ -33,49 +35,61 @@ use crate::webgpu::sampler::GpuSampler;
 use crate::webgpu::shader_module::GpuShaderModule;
 use crate::webgpu::texture::{GpuTexture, GpuTextureDescriptor};
 use crate::webgpu::{add_pending, next_object_id, next_request_id, send_call};
-use crate::webidl::bindings::create_interface_instance;
+use crate::webidl::bindings::create_interface_value;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
-type JsObject = <Types as JsTypes>::JsObject;
 type JsValue = <Types as JsTypes>::JsValue;
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpubufferdescriptor>
 pub(crate) struct GpuBufferDescriptor {
+    /// The converted `GPUBufferDescriptor`.
     pub(crate) descriptor: BufferDescriptor<String>,
-    // Note: carries the device-timeline `usage` validation result to the backend.
+    /// Carries the device-timeline `usage` validation result to the backend.
     pub(crate) invalid_usage: bool,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpudevice>
 #[gc_struct]
 pub(crate) struct GpuDevice {
+    /// <https://dom.spec.whatwg.org/#interface-eventtarget>
     pub(crate) event_target: EventTarget,
+    /// The WebGPU client this device belongs to.
     #[ignore_trace]
     pub(crate) client: ClientId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
     #[ignore_trace]
     pub(crate) device: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-queue>
     #[ignore_trace]
     pub(crate) queue: ObjectId,
+    /// The allocator for object ids created through this device.
     #[ignore_trace]
     pub(crate) next_object: Rc<Cell<usize>>,
+    /// The allocator for request ids created through this device.
     #[ignore_trace]
     pub(crate) next_request: Rc<Cell<usize>>,
+    /// The adapter information, features and limits reported for the device's
+    /// `[[adapter]]`.
     #[ignore_trace]
     pub(crate) adapter_reply: AdapterReply,
+    /// <https://www.w3.org/TR/webgpu/#dom-device-limits-slot>
     #[ignore_trace]
     limits: Limits,
+    /// <https://www.w3.org/TR/webgpu/#dom-device-features-slot>
     #[ignore_trace]
     features: Features,
+    /// Shared state of the GPUBuffers created from this device, so `destroy()`
+    /// can unmap them.
     buffers: GcCell<Vec<BufferShared>>,
+    /// The IPC handle for the backend device object.
     #[ignore_trace]
     pub(crate) handle: ObjectHandle,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
-    features_object: GcCell<Option<JsObject>>,
-    limits_object: GcCell<Option<JsObject>>,
-    info_object: GcCell<Option<JsObject>>,
-    queue_object: GcCell<Option<JsObject>>,
-    lost_promise: GcCell<Option<JsObject>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-lost>
+    lost_promise: GcCell<Option<JsValue>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-lost>
     lost_resolvers: GcCell<Option<PromiseResolvers<Types>>>,
 }
 
@@ -106,9 +120,7 @@ impl GpuDevice {
         handle: ObjectHandle,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<Self, Types> {
-        let (lost_promise_value, lost_resolvers) = ec.new_promise_pending()?;
-        let lost_promise = Types::value_as_object(&lost_promise_value)
-            .ok_or_else(|| ec.new_type_error("device.lost promise is not an object"))?;
+        let (lost_promise, lost_resolvers) = ec.new_promise_pending()?;
         Ok(Self {
             event_target: EventTarget::new(ec),
             client,
@@ -122,20 +134,16 @@ impl GpuDevice {
             buffers: gc_cell_new(Vec::new(), ec),
             handle,
             label: Rc::new(RefCell::new(label)),
-            features_object: gc_cell_new(None, ec),
-            limits_object: gc_cell_new(None, ec),
-            info_object: gc_cell_new(None, ec),
-            queue_object: gc_cell_new(None, ec),
             lost_promise: gc_cell_new(Some(lost_promise), ec),
             lost_resolvers: gc_cell_new(Some(lost_resolvers), ec),
         })
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-lost>
-    pub(crate) fn lost_promise_object(
+    pub(crate) fn lost_promise(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<JsValue, Types> {
         self.lost_promise
             .get(ec)
             .ok_or_else(|| ec.new_type_error("device.lost promise is missing"))
@@ -149,77 +157,36 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-features>
-    pub(crate) fn features_object(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
-        if let Some(object) = self.features_object.get(ec) {
-            return Ok(object);
-        }
-        let object = create_interface_instance::<Types, GpuSupportedFeatures>(
-            GpuSupportedFeatures::new(self.features),
-            ec,
-        )?;
-        self.features_object.set(Some(object.clone()), ec);
-        Ok(object)
+    pub(crate) fn features(&self) -> GpuSupportedFeatures {
+        GpuSupportedFeatures::new(self.features)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-limits>
-    pub(crate) fn limits_object(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
-        if let Some(object) = self.limits_object.get(ec) {
-            return Ok(object);
-        }
-        let object = create_interface_instance::<Types, GpuSupportedLimits>(
-            GpuSupportedLimits::new(self.limits.clone()),
-            ec,
-        )?;
-        self.limits_object.set(Some(object.clone()), ec);
-        Ok(object)
+    pub(crate) fn limits(&self) -> GpuSupportedLimits {
+        GpuSupportedLimits::new(self.limits.clone())
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-adapterinfo>
-    pub(crate) fn adapter_info_object(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
-        if let Some(object) = self.info_object.get(ec) {
-            return Ok(object);
-        }
-        let object = create_interface_instance::<Types, GpuAdapterInfo>(
-            GpuAdapterInfo::new_adapter_info(
-                self.adapter_reply.info.clone(),
-                self.adapter_reply.is_fallback_adapter,
-            ),
-            ec,
-        )?;
-        self.info_object.set(Some(object.clone()), ec);
-        Ok(object)
+    pub(crate) fn adapter_info(&self) -> GpuAdapterInfo {
+        // Step 1: Return a new adapter info for this.[[device]].[[adapter]].
+        GpuAdapterInfo::new_adapter_info(
+            self.adapter_reply.info.clone(),
+            self.adapter_reply.is_fallback_adapter,
+        )
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-queue>
-    pub(crate) fn queue_object(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
-        if let Some(object) = self.queue_object.get(ec) {
-            return Ok(object);
-        }
+    pub(crate) fn queue(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<GpuQueue, Types> {
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(self.queue))
         })?;
-        let queue = GpuQueue::new(
+        Ok(GpuQueue::new(
             self.client,
             self.device,
             self.queue,
             Rc::clone(&self.next_request),
             handle,
-        );
-        let object = create_interface_instance::<Types, GpuQueue>(queue, ec)?;
-        self.queue_object.set(Some(object.clone()), ec);
-        Ok(object)
+        ))
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-destroy>
@@ -230,7 +197,7 @@ impl GpuDevice {
             unmap_shared(&buffer, ec)?;
         }
         // Step 2: Issue the subsequent steps on the Device timeline of this.
-        // Step 3: Lose the device(this.[[device]], "destroyed").
+        // Step 1 (Device timeline): Lose the device(this.[[device]], "destroyed").
         // Note: the backend performs the loss and replies DeviceLost.
         send_call(
             ec,
@@ -246,7 +213,7 @@ impl GpuDevice {
         &self,
         descriptor: GpuBufferDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuBuffer, Types> {
         // Step 1: Let b be ! create a new WebGPU object(this, GPUBuffer, descriptor).
         let buffer_id = next_object_id(&self.next_object);
         let handle = with_global_scope(ec, |global_scope, _ec| {
@@ -288,7 +255,6 @@ impl GpuDevice {
             ec,
         );
         self.buffers.borrow_mut(ec).push(buffer.shared());
-        let object = create_interface_instance::<Types, GpuBuffer>(buffer, ec)?;
         // Step 5: Issue the initialization steps on the Device timeline of this.
         send_call(
             ec,
@@ -301,7 +267,7 @@ impl GpuDevice {
             },
         )?;
         // Step 6: Return b.
-        Ok(object)
+        Ok(buffer)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createshadermodule>
@@ -309,7 +275,8 @@ impl GpuDevice {
         &self,
         descriptor: ShaderModuleDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuShaderModule, Types> {
+        // Step 1: Let sm be ! create a new WebGPU object(this, GPUShaderModule, descriptor).
         let module_id = next_object_id(&self.next_object);
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(module_id))
@@ -320,7 +287,9 @@ impl GpuDevice {
             handle,
             descriptor.label.clone(),
         );
-        let object = create_interface_instance::<Types, GpuShaderModule>(module, ec)?;
+        // Step 2: Issue the initialization steps on the Device timeline of this.
+        // Note: device-timeline steps 1-2 run in graphics
+        // handle_create_shader_module.
         send_call(
             ec,
             self.client,
@@ -330,7 +299,8 @@ impl GpuDevice {
                 descriptor,
             },
         )?;
-        Ok(object)
+        // Step 3: Return sm.
+        Ok(module)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipeline>
@@ -338,7 +308,8 @@ impl GpuDevice {
         &self,
         descriptor: ComputePipelineDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuComputePipeline, Types> {
+        // Step 1: Let pipeline be ! create a new WebGPU object(this, GPUComputePipeline, descriptor).
         let pipeline_id = next_object_id(&self.next_object);
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(pipeline_id))
@@ -350,7 +321,9 @@ impl GpuDevice {
             handle,
             descriptor.label.clone(),
         );
-        let object = create_interface_instance::<Types, GpuComputePipeline>(pipeline, ec)?;
+        // Step 2: Issue the initialization steps on the Device timeline of this.
+        // Note: device-timeline steps 1-4 run in graphics
+        // handle_create_compute_pipeline.
         send_call(
             ec,
             self.client,
@@ -360,7 +333,8 @@ impl GpuDevice {
                 descriptor,
             },
         )?;
-        Ok(object)
+        // Step 3: Return pipeline.
+        Ok(pipeline)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
@@ -406,13 +380,15 @@ impl GpuDevice {
         &self,
         descriptor: BindGroupDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuBindGroup, Types> {
+        // Step 1: Let bindGroup be ! create a new WebGPU object(this, GPUBindGroup, descriptor).
         let group_id = next_object_id(&self.next_object);
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(group_id))
         })?;
         let group = GpuBindGroup::with_label(handle, descriptor.label.clone());
-        let object = create_interface_instance::<Types, GpuBindGroup>(group, ec)?;
+        // Step 2: Issue the initialization steps on the Device timeline of this.
+        // Note: device-timeline steps 1-6 run in graphics handle_create_bind_group.
         send_call(
             ec,
             self.client,
@@ -422,7 +398,8 @@ impl GpuDevice {
                 descriptor,
             },
         )?;
-        Ok(object)
+        // Step 3: Return bindGroup.
+        Ok(group)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createtexture>
@@ -430,13 +407,26 @@ impl GpuDevice {
         &self,
         descriptor: GpuTextureDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
-        // Step 1: Let t be ! create a new WebGPU object(this, GPUTexture, descriptor).
+    ) -> Completion<GpuTexture, Types> {
+        // Step 1: ? validate GPUExtent3D shape(descriptor.size).
+        // Step 2: ? Validate texture format required features of descriptor.format with this.[[device]].
+        // Step 3: ? Validate texture format required features of each element of descriptor.viewFormats with this.[[device]].
+        // Note: steps 1-3 are not performed here.
+        // Step 4: Let t be ! create a new WebGPU object(this, GPUTexture, descriptor).
         let texture_id = next_object_id(&self.next_object);
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(texture_id))
         })?;
-        // Step 2: Set t's attributes from descriptor.
+        // Step 5: Set t.width to descriptor.size.width.
+        // Step 6: Set t.height to descriptor.size.height.
+        // Step 7: Set t.depthOrArrayLayers to descriptor.size.depthOrArrayLayers.
+        // Step 8: Set t.mipLevelCount to descriptor.mipLevelCount.
+        // Step 9: Set t.sampleCount to descriptor.sampleCount.
+        // Step 10: Set t.dimension to descriptor.dimension.
+        // Step 11: Set t.format to descriptor.format.
+        // Step 12: Set t.usage to descriptor.usage.
+        // Step 13: If t.[[device]].[[features]] does not contain "core-features-and-limits": ... Set t.textureBindingViewDimension ...
+        // Note: textureBindingViewDimension (step 13) is not modeled.
         let texture = GpuTexture::new(
             self.client,
             self.device,
@@ -444,7 +434,8 @@ impl GpuDevice {
             handle,
             &descriptor.descriptor,
         );
-        // Step 3: Issue the initialization steps on the Device timeline of this.
+        // Step 14: Issue the initialization steps on the Device timeline of this.
+        // Note: device-timeline steps 1-3 run in graphics handle_create_texture.
         send_call(
             ec,
             self.client,
@@ -455,8 +446,8 @@ impl GpuDevice {
                 invalid_usage: descriptor.invalid_usage,
             },
         )?;
-        // Step 4: Return t.
-        create_interface_instance::<Types, GpuTexture>(texture, ec)
+        // Step 15: Return t.
+        Ok(texture)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createsampler>
@@ -464,7 +455,13 @@ impl GpuDevice {
         &self,
         descriptor: SamplerDescriptor<String>,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuSampler, Types> {
+        // Step 1: Let s be ! create a new WebGPU object(this, GPUSampler, descriptor).
+        // Step 2: Issue the initialization steps on the Device timeline of this.
+        // Step 3: Return s.
+        // Note: the device-timeline validation and sampler slots (steps 1-4)
+        // run in graphics handle_create_sampler; GpuSampler::create allocates the
+        // object and sends the call.
         GpuSampler::create(self.client, self.device, &self.next_object, descriptor, ec)
     }
 
@@ -473,14 +470,20 @@ impl GpuDevice {
         &self,
         descriptor: BindGroupLayoutDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuBindGroupLayout, Types> {
+        // Step 1: For each GPUBindGroupLayoutEntry entry in descriptor.entries: ...
+        // Note: step 1's storage-texture format feature validation is not
+        // performed here.
+        // Step 2: Let layout be ! create a new WebGPU object(this, GPUBindGroupLayout, descriptor).
         let layout_id = next_object_id(&self.next_object);
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(layout_id))
         })?;
         let label = descriptor.label.clone();
         let layout = GpuBindGroupLayout::with_label(handle, label);
-        let object = create_interface_instance::<Types, GpuBindGroupLayout>(layout, ec)?;
+        // Step 3: Issue the initialization steps on the Device timeline of this.
+        // Note: device-timeline steps 1-5 run in graphics
+        // handle_create_bind_group_layout.
         send_call(
             ec,
             self.client,
@@ -490,7 +493,8 @@ impl GpuDevice {
                 descriptor,
             },
         )?;
-        Ok(object)
+        // Step 4: Return layout.
+        Ok(layout)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createpipelinelayout>
@@ -498,14 +502,17 @@ impl GpuDevice {
         &self,
         descriptor: PipelineLayoutDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuPipelineLayout, Types> {
+        // Step 1: Let pl be ! create a new WebGPU object(this, GPUPipelineLayout, descriptor).
         let layout_id = next_object_id(&self.next_object);
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(layout_id))
         })?;
         let label = descriptor.label.clone();
         let layout = GpuPipelineLayout::new(handle, label);
-        let object = create_interface_instance::<Types, GpuPipelineLayout>(layout, ec)?;
+        // Step 2: Issue the initialization steps on the Device timeline of this.
+        // Note: device-timeline steps 1-7 run in graphics
+        // handle_create_pipeline_layout.
         send_call(
             ec,
             self.client,
@@ -515,7 +522,8 @@ impl GpuDevice {
                 descriptor,
             },
         )?;
-        Ok(object)
+        // Step 3: Return pl.
+        Ok(layout)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipeline>
@@ -523,7 +531,11 @@ impl GpuDevice {
         &self,
         descriptor: RenderPipelineDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuRenderPipeline, Types> {
+        // Step 1: If descriptor.fragment is provided: For each non-null colorState of descriptor.fragment.targets: ? Validate texture format required features of colorState.format with this.[[device]].
+        // Step 2: If descriptor.depthStencil is provided: ? Validate texture format required features of descriptor.depthStencil.format with this.[[device]].
+        // Note: steps 1-2 are not performed here.
+        // Step 3: Let pipeline be ! create a new WebGPU object(this, GPURenderPipeline, descriptor).
         let pipeline_id = next_object_id(&self.next_object);
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(pipeline_id))
@@ -536,7 +548,9 @@ impl GpuDevice {
             handle,
             label,
         );
-        let object = create_interface_instance::<Types, GpuRenderPipeline>(pipeline, ec)?;
+        // Step 4: Issue the initialization steps on the Device timeline of this.
+        // Note: device-timeline steps 1-9 run in graphics
+        // handle_create_render_pipeline.
         send_call(
             ec,
             self.client,
@@ -546,22 +560,26 @@ impl GpuDevice {
                 descriptor: Box::new(descriptor),
             },
         )?;
-        Ok(object)
+        // Step 5: Return pipeline.
+        Ok(pipeline)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderbundleencoder>
-    pub(crate) fn create_render_bundle_encoder(
-        &self,
-        label: String,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
-        let encoder = GpuRenderBundleEncoder::new(
+    pub(crate) fn create_render_bundle_encoder(&self, label: String) -> GpuRenderBundleEncoder {
+        // Step 1: ? Validate texture format required features of each non-null element of descriptor.colorFormats with this.[[device]].
+        // Step 2: If descriptor.depthStencilFormat is provided: ? Validate texture format required features of descriptor.depthStencilFormat with this.[[device]].
+        // Step 3: Let e be ! create a new WebGPU object(this, GPURenderBundleEncoder, descriptor).
+        // Step 4: Issue the initialization steps on the Device timeline of this.
+        // Step 5: Return e.
+        // Note: the device-timeline validation and render-bundle layout
+        // initialization (device steps 1-6) are not performed here; the encoder
+        // records into its own operation list.
+        GpuRenderBundleEncoder::new(
             self.client,
             self.device,
             Rc::clone(&self.next_object),
             label,
-        );
-        create_interface_instance::<Types, GpuRenderBundleEncoder>(encoder, ec)
+        )
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createqueryset>
@@ -569,7 +587,15 @@ impl GpuDevice {
         &self,
         descriptor: QuerySetDescriptor<String>,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuQuerySet, Types> {
+        // Step 1: If descriptor.type is "timestamp", but "timestamp-query" is not enabled for this: Throw a TypeError.
+        // Step 2: Let q be ! create a new WebGPU object(this, GPUQuerySet, descriptor).
+        // Step 3: Set q.type to descriptor.type.
+        // Step 4: Set q.count to descriptor.count.
+        // Step 5: Issue the initialization steps on the Device timeline of this.
+        // Step 6: Return q.
+        // Note: step 1 is not checked here; GpuQuerySet::create allocates the
+        // object and sends the device-timeline call.
         GpuQuerySet::create(self.client, self.device, &self.next_object, descriptor, ec)
     }
 
@@ -612,15 +638,16 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcommandencoder>
-    pub(crate) fn create_command_encoder(
-        &self,
-        label: String,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    pub(crate) fn create_command_encoder(&self, label: String) -> GpuCommandEncoder {
+        // Step 1: Let e be ! create a new WebGPU object(this, GPUCommandEncoder, descriptor).
         let encoder =
             GpuCommandEncoder::new(self.client, self.device, Rc::clone(&self.next_object));
         set_label_value(&encoder, label);
-        create_interface_instance::<Types, GpuCommandEncoder>(encoder, ec)
+        // Step 2: Issue the initialization steps on the Device timeline of this.
+        // Note: device-timeline step 1 (device not lost) is checked by the
+        // graphics process when the encoder's commands are submitted.
+        // Step 3: Return e.
+        encoder
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
@@ -629,6 +656,9 @@ impl GpuDevice {
         filter: ErrorFilter,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1: Issue the subsequent steps on the Device timeline of this.
+        // Note: device-timeline steps 1-3 run in graphics
+        // handle_push_error_scope.
         send_call(
             ec,
             self.client,
@@ -647,7 +677,7 @@ impl GpuDevice {
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
-        // Step 3: Issue the popping steps on the Device timeline of this.
+        // Step 3: Issue the check steps on the Device timeline of this.
         let request = next_request_id(&self.next_request);
         add_pending(
             ec,
@@ -671,23 +701,29 @@ impl GpuDevice {
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
     pub(crate) fn resolve_pop_error_scope(
+        global_scope: &GlobalScope,
+        request: RequestId,
         result: ErrorScopeResult,
-        resolvers: js_engine::PromiseResolvers<Types>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Content timeline resolution steps:
-        // Resolve promise with null.
-        // Or resolve promise with error.
-        // Or reject promise with an OperationError.
+        let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
+            return Ok(());
+        };
+        let WebGpuPending::ErrorScope { resolvers, .. } = pending else {
+            return Ok(());
+        };
         match result {
             ErrorScopeResult::Error(Some(data)) => {
-                let error_object = create_gpu_error_object(&data, ec)?;
-                resolvers
-                    .resolve(Types::value_from_object(error_object), ec)
-                    .map(|_| ())
+                // Step 1 (Content timeline): Resolve promise with error.
+                let error_object = create_gpu_error(&data, ec)?;
+                resolvers.resolve(error_object, ec).map(|_| ())
             }
-            ErrorScopeResult::Error(None) => resolvers.resolve(ec.value_null(), ec).map(|_| ()),
+            ErrorScopeResult::Error(None) => {
+                // Step 1.1.1: Resolve promise with null.
+                resolvers.resolve(ec.value_null(), ec).map(|_| ())
+            }
             ErrorScopeResult::OperationError => {
+                // Step 2.1: Reject promise with an OperationError.
                 let reason = dom_exception_named_value("OperationError", "", ec);
                 resolvers.reject(reason, ec).map(|_| ())
             }
@@ -702,10 +738,31 @@ impl GpuDevice {
         message: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // The device becomes lost: reject its pending map promises with
-        // AbortError, resolve pending work-done and error-scope promises, reject
-        // pending pipeline promises with AbortError, then resolve the lost
-        // promise with a GPUDeviceLostInfo { reason, message }.
+        // Step 1: Invalidate device.
+        // Note: the graphics process invalidates the device before sending the
+        // lost-device reply.
+        // Step 2: Issue the following steps on the content timeline of device.[[content device]]:
+        // Step 2.1: Resolve device.lost with a new GPUDeviceLostInfo with
+        // reason set to reason and
+        // message set to an implementation-defined value.
+        if let Some(device_domain) = device_by_id(ec, device)
+            && let Some(resolvers) = device_domain.take_lost_resolvers(ec)
+        {
+            let intrinsics = ec.realm_intrinsics(&ec.current_realm());
+            let object = ec.create_plain_object(Some(&intrinsics.object_prototype));
+            let reason_string = match reason {
+                DeviceLostReason::Destroyed => "destroyed",
+                DeviceLostReason::Unknown => "unknown",
+            };
+            let reason_key = ec.property_key_from_str("reason");
+            let reason_value = ec.value_from_string(ec.js_string_from_str(reason_string));
+            ec.create_data_property(object.clone(), reason_key, reason_value)?;
+            let message_key = ec.property_key_from_str("message");
+            let message_value = ec.value_from_string(ec.js_string_from_str(&message));
+            ec.create_data_property(object.clone(), message_key, message_value)?;
+            resolvers.resolve(Types::value_from_object(object), ec)?;
+        }
+        // Step 3: Complete any outstanding steps that are waiting until device becomes lost.
         let pending = global_scope.take_webgpu_pending_for_device(device, ec);
         for entry in &pending {
             match entry {
@@ -747,23 +804,6 @@ impl GpuDevice {
                 | WebGpuPending::CompilationInfo { .. } => {}
             }
         }
-        if let Some(device_domain) = device_platform_object(ec, device)
-            && let Some(resolvers) = device_domain.take_lost_resolvers(ec)
-        {
-            let intrinsics = ec.realm_intrinsics(&ec.current_realm());
-            let object = ec.create_plain_object(Some(&intrinsics.object_prototype));
-            let reason_string = match reason {
-                DeviceLostReason::Destroyed => "destroyed",
-                DeviceLostReason::Unknown => "unknown",
-            };
-            let reason_key = ec.property_key_from_str("reason");
-            let reason_value = ec.value_from_string(ec.js_string_from_str(reason_string));
-            ec.create_data_property(object.clone(), reason_key, reason_value)?;
-            let message_key = ec.property_key_from_str("message");
-            let message_value = ec.value_from_string(ec.js_string_from_str(&message));
-            ec.create_data_property(object.clone(), message_key, message_value)?;
-            resolvers.resolve(Types::value_from_object(object), ec)?;
-        }
         Ok(())
     }
 
@@ -773,10 +813,13 @@ impl GpuDevice {
         error: GpuErrorData,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        let error_object = create_gpu_error_object(&error, ec)?;
-        let event_domain = GpuUncapturedErrorEvent::new(error_object, 0.0, ec);
-        let event_object =
-            create_interface_instance::<Types, GpuUncapturedErrorEvent>(event_domain, ec)?;
+        // When a GPUError is generated that is not observed by any GPU error scope, the user agent may fire an event named uncapturederror at a GPUDevice using GPUUncapturedErrorEvent.
+        let error_value = create_gpu_error(&error, ec)?;
+        let event_domain = GpuUncapturedErrorEvent::new(error_value, 0.0, ec);
+        let event_value =
+            create_interface_value::<Types, GpuUncapturedErrorEvent>(event_domain, ec)?;
+        let event_object = Types::value_as_object(&event_value)
+            .ok_or_else(|| ec.new_type_error("uncapturederror event is not an object"))?;
         let event = ec
             .with_object_any(&event_object)
             .and_then(|data| data.downcast_ref::<GpuUncapturedErrorEvent>().cloned())
@@ -784,42 +827,39 @@ impl GpuDevice {
         dispatch_with_target_override(ec, &self.event_target, &event.event, None)?;
         Ok(())
     }
+
+    pub(crate) fn resolve_uncaptured_error(
+        device_id: ObjectId,
+        error: GpuErrorData,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let Some(device) = device_by_id(ec, device_id) else {
+            return Ok(());
+        };
+        device.dispatch_uncaptured_error(error, ec)
+    }
 }
 
 /// Find the GPUDevice platform data for an object id in this realm.
-pub(crate) fn device_platform_object(
+pub(crate) fn device_by_id(
     ec: &mut dyn ExecutionContext<Types>,
     device_id: ObjectId,
 ) -> Option<GpuDevice> {
-    let object = with_global_scope(ec, |global_scope, ec| {
-        Ok(global_scope.webgpu_device_object(device_id, ec))
+    with_global_scope(ec, |global_scope, ec| {
+        Ok(global_scope.webgpu_device(device_id, ec))
     })
     .ok()
-    .flatten()?;
-    ec.with_object_any(&object)
-        .and_then(|data| data.downcast_ref::<GpuDevice>().cloned())
+    .flatten()
 }
 
-/// Register a newly created GPUDevice's platform object for reply dispatch.
-pub(crate) fn register_device_object(
-    object: JsObject,
+/// Register a newly created GPUDevice's platform data for reply dispatch.
+pub(crate) fn register_device(
+    device: GpuDevice,
     device_id: ObjectId,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
     with_global_scope(ec, |global_scope, ec| {
-        global_scope.register_webgpu_device(device_id, object.clone(), ec);
+        global_scope.register_webgpu_device(device_id, device, ec);
         Ok(())
     })
-}
-
-/// Dispatch an `uncapturederror` event at the device for an error escape.
-pub(crate) fn dispatch_uncaptured_error(
-    device_id: ObjectId,
-    error: GpuErrorData,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<(), Types> {
-    let Some(device) = device_platform_object(ec, device_id) else {
-        return Ok(());
-    };
-    device.dispatch_uncaptured_error(error, ec)
 }

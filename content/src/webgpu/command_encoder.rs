@@ -2,8 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::webgpu::{
-    Call, ClientId, ComputeOp, EncoderOp, ObjectId, RenderLoadOp, RenderOp,
-    RenderPassDescriptorData, RenderStoreOp,
+    Call, ClientId, ComputeOp, EncoderOp, ObjectId, RenderOp, RenderPassDescriptorData,
 };
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
@@ -17,48 +16,73 @@ use crate::webgpu::pipeline::GpuComputePipeline;
 use crate::webgpu::pipeline::GpuRenderPipeline;
 use crate::webgpu::query_set::GpuQuerySet;
 use crate::webgpu::send_call;
-use crate::webgpu::texture::GpuTextureView;
 use crate::webgpu::{bind_group::GpuBindGroup, buffer::GpuBuffer};
-use crate::webidl::bindings::create_interface_instance;
 
-type JsObject = <Types as JsTypes>::JsObject;
 
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpucomputepasstimestampwrites>
 pub(crate) struct ComputePassTimestampWrites {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepasstimestampwrites-queryset>
     pub(crate) query_set: GpuQuerySet,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepasstimestampwrites-beginningofpasswriteindex>
     pub(crate) beginning_of_pass_write_index: Option<u32>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepasstimestampwrites-endofpasswriteindex>
     pub(crate) end_of_pass_write_index: Option<u32>,
 }
 
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpucomputepassdescriptor>
 pub(crate) struct ComputePassDescriptor {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
     pub(crate) label: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepassdescriptor-timestampwrites>
     pub(crate) timestamp_writes: Option<ComputePassTimestampWrites>,
 }
 
+/// An open compute pass being recorded on a command encoder.
 pub(crate) struct OpenComputePass {
+    /// The compute commands recorded in the pass.
     pub(crate) ops: Vec<ComputeOp>,
+    /// Identifies the pass encoder that may end this pass.
     pub(crate) token: Rc<()>,
+    /// The current debug group nesting depth.
     pub(crate) debug_group_depth: i32,
+    /// Whether the pass encoder is still valid.
     pub(crate) valid: bool,
 }
 
+/// An open render pass being recorded on a command encoder.
 pub(crate) struct OpenRenderPass {
+    /// The render pass descriptor that created the pass.
     pub(crate) descriptor: RenderPassDescriptorData,
+    /// The render commands recorded in the pass.
     pub(crate) ops: Vec<RenderOp>,
+    /// Identifies the pass encoder that may end this pass.
     pub(crate) token: Rc<()>,
+    /// The current debug group nesting depth.
     pub(crate) debug_group_depth: i32,
+    /// Whether the pass encoder is still valid.
     pub(crate) valid: bool,
 }
 
 pub(crate) struct EncoderState {
+    /// The WebGPU client the encoder belongs to.
     pub(crate) client: ClientId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
     pub(crate) device: ObjectId,
+    /// The allocator for object ids created while encoding.
     pub(crate) next_object: Rc<Cell<usize>>,
+    /// The encoded commands queued for the command buffer.
     pub(crate) operations: Vec<EncoderOp>,
+    /// The currently open compute pass, if any.
     pub(crate) open_compute_pass: Option<OpenComputePass>,
+    /// The currently open render pass, if any.
     pub(crate) open_render_pass: Option<OpenRenderPass>,
+    /// Whether `finish()` has already run on the encoder.
     pub(crate) finished: bool,
+    /// Whether the encoder is still valid.
     pub(crate) valid: bool,
+    /// The current debug group nesting depth.
     pub(crate) debug_group_depth: i32,
+    /// A validation error to report when the encoder finishes.
     pub(crate) deferred_validation_error: Option<String>,
 }
 
@@ -83,8 +107,10 @@ impl EncoderState {
 /// <https://www.w3.org/TR/webgpu/#gpucommandencoder>
 #[gc_struct]
 pub(crate) struct GpuCommandEncoder {
+    /// The encoder's recording state.
     #[ignore_trace]
     pub(crate) state: Rc<RefCell<EncoderState>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -169,7 +195,15 @@ impl GpuCommandEncoder {
         &self,
         descriptor: ComputePassDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuComputePassEncoder, Types> {
+        // Step 1 (Content timeline): Let pass be a new GPUComputePassEncoder object.
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, invalidate pass and return.
+        // Step 2 (Device timeline): Set this.[[state]] to "locked".
+        // Step 3 (Device timeline): If any of the following requirements are unmet, invalidate pass and return.
+        // Note: an open pass occupies the encoder state; timestampWrites
+        // validation is recorded as a deferred validation error surfaced at
+        // finish(). The timestamp commands of step 4 are encoded by the graphics
+        // process from the stored pass descriptor.
         let mut state = self.state.borrow_mut();
         let can_open = state.can_record();
         let ended = state.finished;
@@ -200,14 +234,15 @@ impl GpuCommandEncoder {
         if ended {
             self.report_validation_error("command encoder state is ended", ec)?;
         }
-        let pass = GpuComputePassEncoder {
+        // Step 2 (Content timeline): Issue the initialization steps on the Device timeline of this.
+        // Step 3 (Content timeline): Return pass.
+        Ok(GpuComputePassEncoder {
             state: Rc::clone(&self.state),
             token,
             client,
             device,
             label: Rc::new(RefCell::new(label)),
-        };
-        create_interface_instance::<Types, GpuComputePassEncoder>(pass, ec)
+        })
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-beginrenderpass>
@@ -215,8 +250,14 @@ impl GpuCommandEncoder {
         &self,
         descriptor: RenderPassDescriptorData,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
-        // Step 1: Let pass be a new GPURenderPassEncoder object.
+    ) -> Completion<GpuRenderPassEncoder, Types> {
+        // Step 2 (Content timeline): Let pass be a new GPURenderPassEncoder object.
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, invalidate pass and return.
+        // Step 2 (Device timeline): Set this.[[state]] to "locked".
+        // Note: the attachment, depth/stencil, layout, timestamp and draw-count
+        // steps 3-13 are validated and encoded by the graphics process when
+        // handle_finish encodes the render pass; the descriptor and operations
+        // are stored in the open render pass.
         let mut state = self.state.borrow_mut();
         let can_open = state.can_record();
         let ended = state.finished;
@@ -239,17 +280,18 @@ impl GpuCommandEncoder {
         if ended {
             self.report_validation_error("command encoder state is ended", ec)?;
         }
-        let pass = GpuRenderPassEncoder {
+        // Step 3 (Content timeline): Issue the initialization steps on the Device timeline of this.
+        // Step 4 (Content timeline): Return pass.
+        Ok(GpuRenderPassEncoder {
             state: Rc::clone(&self.state),
             token,
             client,
             device,
             label: Rc::new(RefCell::new(label)),
-        };
-        create_interface_instance::<Types, GpuRenderPassEncoder>(pass, ec)
+        })
     }
 
-    /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copybuffertobuffer>
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copybuffertobuffer-source-sourceoffset-destination-destinationoffset-size>
     pub(crate) fn copy_buffer_to_buffer(
         &self,
         source: GpuBuffer,
@@ -259,6 +301,16 @@ impl GpuCommandEncoder {
         size: u64,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If size is undefined, set it to source.size − sourceOffset.
+        // Step 3 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 4 (Device timeline): Enqueue a command on this which issues the subsequent steps on the Queue timeline when executed.
+        // Step 1 (Queue timeline): Copy size bytes of source, beginning at sourceOffset, into destination, beginning at destinationOffset.
+        // Note: the binding requires all five arguments, so size is always
+        // provided; record() validates the encoder state and enqueues the
+        // operation, whose validation and queue-timeline copy run in the
+        // graphics process at handle_finish and submit.
         self.record(ec, |encode| {
             let source = source.state.borrow().buffer;
             let destination = destination.state.borrow().buffer;
@@ -280,6 +332,15 @@ impl GpuCommandEncoder {
         copy_size: Extent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): ? validate GPUOrigin3D shape(destination.origin).
+        // Step 2 (Content timeline): ? validate GPUExtent3D shape(copySize).
+        // Step 3 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]]:
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 4 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 5 (Device timeline): Enqueue a command on this which issues the subsequent steps on the Queue timeline when executed.
+        // Note: the shape checks are not performed here; record() validates the
+        // encoder state and enqueues the operation, whose validation and
+        // queue-timeline texel copy run in the graphics process.
         self.record(ec, |encode| {
             encode.push(EncoderOp::CopyBufferToTexture {
                 source,
@@ -297,6 +358,15 @@ impl GpuCommandEncoder {
         copy_size: Extent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): ? validate GPUOrigin3D shape(source.origin).
+        // Step 2 (Content timeline): ? validate GPUExtent3D shape(copySize).
+        // Step 3 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]]:
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 4 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 5 (Device timeline): Enqueue a command on this which issues the subsequent steps on the Queue timeline when executed.
+        // Note: the shape checks are not performed here; record() validates the
+        // encoder state and enqueues the operation, whose validation and
+        // queue-timeline texel copy run in the graphics process.
         self.record(ec, |encode| {
             encode.push(EncoderOp::CopyTextureToBuffer {
                 source,
@@ -314,6 +384,16 @@ impl GpuCommandEncoder {
         copy_size: Extent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): ? validate GPUOrigin3D shape(source.origin).
+        // Step 2 (Content timeline): ? validate GPUOrigin3D shape(destination.origin).
+        // Step 3 (Content timeline): ? validate GPUExtent3D shape(copySize).
+        // Step 4 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]]:
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Enqueue a command on this which issues the subsequent steps on the Queue timeline when executed.
+        // Note: the shape checks are not performed here; record() validates the
+        // encoder state and enqueues the operation, whose validation and
+        // queue-timeline texel copy run in the graphics process.
         self.record(ec, |encode| {
             encode.push(EncoderOp::CopyTextureToTexture {
                 source,
@@ -331,6 +411,15 @@ impl GpuCommandEncoder {
         size: Option<u64>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If size is missing, set size to max(0, buffer.size - offset).
+        // Step 3 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 4 (Device timeline): Enqueue a command on this which issues the subsequent steps on the Queue timeline when executed.
+        // Step 1 (Queue timeline): Set size bytes of buffer to 0 starting at offset.
+        // Note: record() validates the encoder state and enqueues the operation;
+        // the size default, validation and queue-timeline zero fill run in the
+        // graphics process.
         self.record(ec, |encode| {
             encode.push(EncoderOp::ClearBuffer {
                 buffer: buffer.state.borrow().buffer,
@@ -370,6 +459,13 @@ impl GpuCommandEncoder {
         destination_offset: u64,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Enqueue a command on this which issues the subsequent steps on the Queue timeline when executed.
+        // Note: record() validates the encoder state and enqueues the operation;
+        // the query-set validation and queue-timeline resolution run in the
+        // graphics process.
         let query_set = query_set.handle.id();
         let destination = destination.state.borrow().buffer;
         self.record(ec, |encode| {
@@ -389,6 +485,10 @@ impl GpuCommandEncoder {
         label: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Push groupLabel onto this.[[debug_group_stack]].
+        // Note: the stack stores only the nesting depth; labels are not retained.
         let mut state = self.state.borrow_mut();
         if state.can_record() {
             state.debug_group_depth += 1;
@@ -408,6 +508,10 @@ impl GpuCommandEncoder {
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+        // Step 3 (Device timeline): Pop an entry off of this.[[debug_group_stack]].
         let mut state = self.state.borrow_mut();
         if state.can_record() {
             if state.debug_group_depth == 0 {
@@ -432,6 +536,8 @@ impl GpuCommandEncoder {
         label: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
         let mut state = self.state.borrow_mut();
         if state.can_record() {
             return Ok(());
@@ -449,7 +555,9 @@ impl GpuCommandEncoder {
     pub(crate) fn finish(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuCommandBuffer, Types> {
+        // Step 2 (Content timeline): Issue the finish steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Let validationSucceeded be true if all of the following requirements are met, and false otherwise.
         let (client, device, next_object, operations, validation_succeeded) = {
             let mut state = self.state.borrow_mut();
             let can_finish = state.can_record();
@@ -460,6 +568,7 @@ impl GpuCommandEncoder {
                 && !debug_groups_unbalanced
                 && deferred_validation_error.is_none();
             let operations = std::mem::take(&mut state.operations);
+            // Step 2 (Device timeline): Set this.[[state]] to "ended".
             state.finished = true;
             (
                 state.client,
@@ -469,9 +578,12 @@ impl GpuCommandEncoder {
                 validation_succeeded,
             )
         };
+        // Step 3 (Device timeline): If validationSucceeded is false, then:
+        // Step 3.1 (Device timeline): Generate a validation error.
         if !validation_succeeded {
             self.report_validation_error("command encoder is invalid", ec)?;
         }
+        // Step 1 (Content timeline): Let commandBuffer be a new GPUCommandBuffer.
         let command_buffer_id = ObjectId(next_object.get());
         next_object.set(command_buffer_id.0 + 1);
         let handle = with_global_scope(ec, |global_scope, _ec| {
@@ -481,7 +593,11 @@ impl GpuCommandEncoder {
             handle,
             label: Rc::new(RefCell::new(String::new())),
         };
-        let object = create_interface_instance::<Types, GpuCommandBuffer>(command_buffer, ec)?;
+        // Step 3.2 (Device timeline): Return an invalidated GPUCommandBuffer.
+        // Step 4 (Device timeline): Set commandBuffer.[[command_list]] to this.[[commands]].
+        // Step 5 (Device timeline): Set commandBuffer.[[used_bind_groups]] to this.[[used_bind_groups]].
+        // Note: an invalid command buffer is not encoded; the graphics process
+        // builds the wgpu command list from the operations at finish.
         if validation_succeeded {
             send_call(
                 ec,
@@ -493,15 +609,18 @@ impl GpuCommandEncoder {
                 },
             )?;
         }
-        Ok(object)
+        // Step 3 (Content timeline): Return commandBuffer.
+        Ok(command_buffer)
     }
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpucommandbuffer>
 #[gc_struct]
 pub(crate) struct GpuCommandBuffer {
+    /// The IPC handle for the backend command buffer object.
     #[ignore_trace]
     pub(crate) handle: ObjectHandle,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -515,14 +634,19 @@ impl GpuObjectBase for GpuCommandBuffer {
 /// <https://www.w3.org/TR/webgpu/#gpucomputepassencoder>
 #[gc_struct]
 pub(crate) struct GpuComputePassEncoder {
+    /// The owning command encoder's recording state.
     #[ignore_trace]
     pub(crate) state: Rc<RefCell<EncoderState>>,
+    /// Identifies this pass encoder's open compute pass.
     #[ignore_trace]
     pub(crate) token: Rc<()>,
+    /// The WebGPU client the pass belongs to.
     #[ignore_trace]
     pub(crate) client: ClientId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
     #[ignore_trace]
     pub(crate) device: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -567,6 +691,12 @@ impl GpuComputePassEncoder {
         pipeline: GpuComputePipeline,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Set this.[[pipeline]] to be pipeline.
+        // Note: with_open_pass checks the pass is open; pipeline validation and
+        // the queue-timeline command run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(ComputeOp::SetPipeline(pipeline.handle.id()));
         })
@@ -581,6 +711,13 @@ impl GpuComputePassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let group = group.map(|group| group.handle.id());
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Let dynamicOffsetCount be 0 if bindGroup is null, or bindGroup.[[layout]].[[dynamicOffsetCount]] if not.
+        // Step 3 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+        // Step 4 (Device timeline): If bindGroup is null:
+        // Note: with_open_pass checks the pass is open; dynamic-offset and binding
+        // validation and the queue-timeline command run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(ComputeOp::SetBindGroup {
                 index,
@@ -598,6 +735,13 @@ impl GpuComputePassEncoder {
         z: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 4 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 5 (Device timeline): Let bindingState be a snapshot of this’s current state.
+        // Step 6 (Device timeline): Enqueue a command on this which issues the subsequent steps on the Queue timeline.
+        // Note: with_open_pass checks the pass is open; step 4 validation and
+        // the queue-timeline workgroup grid execute in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(ComputeOp::Dispatch { x, y, z });
         })
@@ -611,6 +755,16 @@ impl GpuComputePassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Let usageScope be an empty usage scope.
+        // Step 3 (Device timeline): For each bindGroup in this.[[bind_groups]], merge bindGroup.[[usedResources]] into this.[[usage scope]]
+        // Step 4 (Device timeline): Add indirectBuffer to usageScope with usage input.
+        // Step 5 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 6 (Device timeline): Let bindingState be a snapshot of this’s current state.
+        // Step 7 (Device timeline): Enqueue a command on this which issues the subsequent steps on the Queue timeline.
+        // Note: with_open_pass checks the pass is open; step 5 validation and
+        // the queue-timeline indirect dispatch execute in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(ComputeOp::DispatchIndirect { buffer, offset });
         })
@@ -622,6 +776,10 @@ impl GpuComputePassEncoder {
         label: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Push groupLabel onto this.[[debug_group_stack]].
+        // Note: the pass stack stores only the nesting depth; labels are not retained.
         let mut state = self.state.borrow_mut();
         if state.is_compute_open(&self.token) && !state.finished {
             if let Some(pass) = state.open_compute_pass.as_mut() {
@@ -645,6 +803,10 @@ impl GpuComputePassEncoder {
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+        // Step 3 (Device timeline): Pop an entry off of this.[[debug_group_stack]].
         let mut state = self.state.borrow_mut();
         if state.is_compute_open(&self.token) && !state.finished {
             if let Some(pass) = state.open_compute_pass.as_mut() {
@@ -673,6 +835,8 @@ impl GpuComputePassEncoder {
         label: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
         let state = self.state.borrow();
         if state.is_compute_open(&self.token) && !state.finished {
             return Ok(());
@@ -690,6 +854,18 @@ impl GpuComputePassEncoder {
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepassencoder-end>
     pub(crate) fn end(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Let parentEncoder be this.[[command_encoder]].
+        // Step 2 (Device timeline): If any of the following requirements are unmet, generate a validation error and return.
+        // Step 3 (Device timeline): Set this.[[state]] to "ended".
+        // Step 4 (Device timeline): Set parentEncoder.[[state]] to "open".
+        // Step 5 (Device timeline): Extend parentEncoder.[[used_bind_groups]] with this.[[used_bind_groups]].
+        // Step 6 (Device timeline): If any of the following requirements are unmet, invalidate parentEncoder and return.
+        // Step 7 (Device timeline): Extend parentEncoder.[[commands]] with this.[[commands]].
+        // Step 8 (Device timeline): If this.[[endTimestampWrite]] is not null: Extend parentEncoder.[[commands]] with this.[[endTimestampWrite]].
+        // Note: ending the pass releases the encoder lock and appends the pass
+        // command list; debug-group balance and pass validity decide whether
+        // the parent encoder stays valid. used_bind_groups is not tracked.
         let mut state = self.state.borrow_mut();
         if state.is_compute_open(&self.token) {
             let pass = state
@@ -719,14 +895,19 @@ impl GpuComputePassEncoder {
 /// <https://www.w3.org/TR/webgpu/#gpurenderpassencoder>
 #[gc_struct]
 pub(crate) struct GpuRenderPassEncoder {
+    /// The owning command encoder's recording state.
     #[ignore_trace]
     pub(crate) state: Rc<RefCell<EncoderState>>,
+    /// Identifies this pass encoder's open render pass.
     #[ignore_trace]
     pub(crate) token: Rc<()>,
+    /// The WebGPU client the pass belongs to.
     #[ignore_trace]
     pub(crate) client: ClientId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
     #[ignore_trace]
     pub(crate) device: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -771,6 +952,13 @@ impl GpuRenderPassEncoder {
         pipeline: GpuRenderPipeline,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Let pipelineTargetsLayout be derive render targets layout from pipeline(pipeline.[[descriptor]]).
+        // Step 3 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 4 (Device timeline): Set this.[[pipeline]] to be pipeline.
+        // Note: with_open_pass checks the pass is open; pipeline compatibility
+        // validation and the queue-timeline command run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::SetPipeline(pipeline.handle.id()));
         })
@@ -785,6 +973,13 @@ impl GpuRenderPassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let group = group.map(|group| group.handle.id());
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Let dynamicOffsetCount be 0 if bindGroup is null, or bindGroup.[[layout]].[[dynamicOffsetCount]] if not.
+        // Step 3 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+        // Step 4 (Device timeline): If bindGroup is null:
+        // Note: with_open_pass checks the pass is open; dynamic-offset and binding
+        // validation and the queue-timeline command run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::SetBindGroup {
                 index,
@@ -804,6 +999,14 @@ impl GpuRenderPassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.map(|buffer| buffer.handle.id());
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Let bufferSize be 0 if buffer is null, or buffer.size if not.
+        // Step 3 (Device timeline): If size is missing, set size to max(0, bufferSize - offset).
+        // Step 4 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+        // Step 5 (Device timeline): If buffer is null:
+        // Note: with_open_pass checks the pass is open; the slot/range/buffer
+        // validation and the queue-timeline command run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::SetVertexBuffer {
                 slot,
@@ -824,6 +1027,17 @@ impl GpuRenderPassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If size is missing, set size to max(0, buffer.size - offset).
+        // Step 3 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 4 (Device timeline): Add buffer to [[usage scope]] with usage input.
+        // Step 5 (Device timeline): Set this.[[index_buffer]] to be buffer.
+        // Step 6 (Device timeline): Set this.[[index_format]] to be indexFormat.
+        // Step 7 (Device timeline): Set this.[[index_buffer_offset]] to be offset.
+        // Step 8 (Device timeline): Set this.[[index_buffer_size]] to be size.
+        // Note: with_open_pass checks the pass is open; the index-buffer
+        // validation and the queue-timeline command run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::SetIndexBuffer {
                 buffer,
@@ -843,6 +1057,16 @@ impl GpuRenderPassEncoder {
         first_instance: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): All of the requirements in the following steps must be met.
+        // Step 2.1 (Device timeline): It must be valid to draw with this.
+        // Step 3 (Device timeline): Increment this.[[drawCount]] by 1.
+        // Step 4 (Device timeline): Let bindingState be a snapshot of this’s current state.
+        // Step 5 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: with_open_pass checks the pass is open; vertex-buffer range and
+        // draw validity checks and the queue-timeline draw run in the graphics
+        // process; drawCount is not tracked.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::Draw {
                 vertex_count,
@@ -863,6 +1087,15 @@ impl GpuRenderPassEncoder {
         first_instance: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Increment this.[[drawCount]] by 1.
+        // Step 4 (Device timeline): Let bindingState be a snapshot of this’s current state.
+        // Step 5 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: with_open_pass checks the pass is open; index/vertex range
+        // validation and the queue-timeline draw run in the graphics process;
+        // drawCount is not tracked.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::DrawIndexed {
                 index_count,
@@ -882,6 +1115,15 @@ impl GpuRenderPassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Add indirectBuffer to [[usage scope]] with usage input.
+        // Step 4 (Device timeline): Increment this.[[drawCount]] by 1.
+        // Step 5 (Device timeline): Let bindingState be a snapshot of this’s current state.
+        // Step 6 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: with_open_pass checks the pass is open; indirect-buffer validation
+        // and the queue-timeline draw run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::DrawIndirect { buffer, offset });
         })
@@ -895,6 +1137,15 @@ impl GpuRenderPassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Add indirectBuffer to [[usage scope]] with usage input.
+        // Step 4 (Device timeline): Increment this.[[drawCount]] by 1.
+        // Step 5 (Device timeline): Let bindingState be a snapshot of this’s current state.
+        // Step 6 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: with_open_pass checks the pass is open; indirect-buffer validation
+        // and the queue-timeline draw run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::DrawIndexedIndirect { buffer, offset });
         })
@@ -912,6 +1163,13 @@ impl GpuRenderPassEncoder {
         max_depth: f32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Let maxViewportRange be this.limits.maxTextureDimension2D × 2.
+        // Step 3 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 4 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: with_open_pass checks the pass is open; viewport-range validation
+        // and the queue-timeline viewport update run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::SetViewport {
                 x,
@@ -933,6 +1191,12 @@ impl GpuRenderPassEncoder {
         height: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: with_open_pass checks the pass is open; scissor-rect validation
+        // and the queue-timeline update run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::SetScissorRect {
                 x,
@@ -949,6 +1213,13 @@ impl GpuRenderPassEncoder {
         color: [f64; 4],
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): ? validate GPUColor shape(color).
+        // Step 2 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Step 1 (Queue timeline): Set renderState.[[blendConstant]] to color.
+        // Note: with_open_pass checks the pass is open; the queue-timeline update
+        // runs in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::SetBlendConstant(color));
         })
@@ -960,6 +1231,12 @@ impl GpuRenderPassEncoder {
         reference: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Step 1 (Queue timeline): Set renderState.[[stencilReference]] to reference.
+        // Note: with_open_pass checks the pass is open; the queue-timeline update
+        // runs in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::SetStencilReference(reference));
         })
@@ -971,6 +1248,13 @@ impl GpuRenderPassEncoder {
         query_index: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Set this.[[occlusion_query_active]] to true.
+        // Step 4 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: with_open_pass checks the pass is open; query-set validation
+        // and the queue-timeline command run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::BeginOcclusionQuery(query_index));
         })
@@ -981,6 +1265,13 @@ impl GpuRenderPassEncoder {
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Set this.[[occlusion_query_active]] to false.
+        // Step 4 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: with_open_pass checks the pass is open; occlusion-query state
+        // validation and the queue-timeline command run in the graphics process.
         self.with_open_pass(ec, |ops| {
             ops.push(RenderOp::EndOcclusionQuery);
         })
@@ -992,6 +1283,13 @@ impl GpuRenderPassEncoder {
         bundles: Vec<ObjectId>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): For each bundle in bundles: Increment this.[[drawCount]] by bundle.[[drawCount]]. Merge bundle.[[usage scope]] into this.[[usage scope]]. Extend this.[[used_bind_groups]] with bundle.[[used_bind_groups]] Enqueue a render command on this which issues the following steps on the Queue timeline with renderState when executed: Execute each command in bundle.[[command_list]] with renderState.
+        // Step 4 (Device timeline): Reset the render pass binding state of this.
+        // Note: with_open_pass checks the pass is open; bundle compatibility
+        // validation and the queue-timeline commands run in the graphics process.
         self.with_open_pass(ec, |ops| {
             for bundle in bundles {
                 ops.push(RenderOp::ExecuteBundle(bundle));
@@ -1005,6 +1303,10 @@ impl GpuRenderPassEncoder {
         label: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Push groupLabel onto this.[[debug_group_stack]].
+        // Note: the pass stack stores only the nesting depth; labels are not retained.
         let mut state = self.state.borrow_mut();
         if state.is_render_open(&self.token) && !state.finished {
             if let Some(pass) = state.open_render_pass.as_mut() {
@@ -1028,6 +1330,10 @@ impl GpuRenderPassEncoder {
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+        // Step 3 (Device timeline): Pop an entry off of this.[[debug_group_stack]].
         let mut state = self.state.borrow_mut();
         if state.is_render_open(&self.token) && !state.finished {
             if let Some(pass) = state.open_render_pass.as_mut() {
@@ -1056,6 +1362,8 @@ impl GpuRenderPassEncoder {
         label: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
         let state = self.state.borrow();
         if state.is_render_open(&self.token) && !state.finished {
             return Ok(());
@@ -1073,6 +1381,19 @@ impl GpuRenderPassEncoder {
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-end>
     pub(crate) fn end(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Let parentEncoder be this.[[command_encoder]].
+        // Step 2 (Device timeline): If any of the following requirements are unmet, generate a validation error and return.
+        // Step 3 (Device timeline): Set this.[[state]] to "ended".
+        // Step 4 (Device timeline): Set parentEncoder.[[state]] to "open".
+        // Step 5 (Device timeline): Extend parentEncoder.[[used_bind_groups]] with this.[[used_bind_groups]].
+        // Step 6 (Device timeline): If any of the following requirements are unmet, invalidate parentEncoder and return.
+        // Step 7 (Device timeline): Extend parentEncoder.[[commands]] with this.[[commands]].
+        // Step 8 (Device timeline): If this.[[endTimestampWrite]] is not null: Extend parentEncoder.[[commands]] with this.[[endTimestampWrite]].
+        // Step 9 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: ending the pass releases the encoder lock and appends the
+        // render-pass operation; usage-scope, occlusion-query, draw-count and
+        // timestamp state are validated/encoded by the graphics process.
         let mut state = self.state.borrow_mut();
         if state.is_render_open(&self.token) {
             let pass = state
@@ -1102,5 +1423,3 @@ impl GpuRenderPassEncoder {
     }
 }
 
-#[allow(dead_code)]
-fn _keep_unused(_: RenderLoadOp, _: RenderStoreOp, _: GpuTextureView, _: Option<ObjectId>) {}

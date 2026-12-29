@@ -686,13 +686,17 @@ pub struct V8Engine {
     compiled_modules: Rc<RefCell<HashMap<String, CompiledModule>>>,
     /// Pending dynamic import promises keyed by their request id.
     dynamic_imports: Rc<RefCell<HashMap<u64, PromiseResolvers<V8Types>>>>,
+    /// The next dynamic import request id to assign.
     next_dynamic_import_id: Rc<Cell<u64>>,
 }
 
 /// <https://html.spec.whatwg.org/#concept-document-module-map>
 struct CompiledModule {
+    /// The compiled V8 module.
     module: v8::Global<v8::Module>,
+    /// The base URL the module was resolved against.
     base_url: String,
+    /// The module specifiers the module imports.
     requests: Vec<String>,
 }
 

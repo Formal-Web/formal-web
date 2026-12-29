@@ -32,9 +32,9 @@ use js_engine::{Completion, ExecutionContext};
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::adapter::GpuAdapter;
-use crate::webgpu::buffer::handle_map_reply;
+use crate::webgpu::buffer::GpuBuffer;
 use crate::webgpu::canvas::has_current_canvas_texture;
-use crate::webgpu::device::{GpuDevice, dispatch_uncaptured_error};
+use crate::webgpu::device::GpuDevice;
 use crate::webgpu::gpu::Gpu;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::pipeline::{GpuComputePipeline, GpuRenderPipeline};
@@ -113,24 +113,11 @@ pub(crate) fn handle_webgpu_reply(
     with_global_scope(ec, |global_scope, ec| {
         match body {
             WebGpuReplyBody::Adapter { request, adapter } => {
-                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-                    return Ok(());
-                };
-                let WebGpuPending::Adapter {
-                    adapter: adapter_id,
-                    next_object,
-                    next_request,
-                    resolvers,
-                    ..
-                } = &pending
-                else {
-                    return Ok(());
-                };
-                let gpu = Gpu::from_shared(client, Rc::clone(next_object), Rc::clone(next_request));
-                gpu.resolve_request_adapter(
-                    *adapter_id,
+                Gpu::resolve_request_adapter(
+                    global_scope,
+                    client,
+                    request,
                     adapter.map(|reply| *reply),
-                    resolvers.clone(),
                     ec,
                 )?;
             }
@@ -140,122 +127,44 @@ pub(crate) fn handle_webgpu_reply(
                 queue,
                 result,
             } => {
-                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-                    return Ok(());
-                };
-                let WebGpuPending::Device {
-                    adapter_reply,
-                    features,
-                    label,
-                    next_object,
-                    next_request,
-                    consumed,
-                    resolvers,
-                    ..
-                } = &pending
-                else {
-                    return Ok(());
-                };
                 GpuAdapter::resolve_request_device(
+                    global_scope,
                     client,
+                    request,
                     device,
                     queue,
-                    Rc::clone(next_object),
-                    Rc::clone(next_request),
-                    adapter_reply.clone(),
-                    *features,
-                    label.clone(),
-                    Rc::clone(consumed),
                     result.map(|limits| *limits),
-                    resolvers.clone(),
                     ec,
                 )?;
             }
             WebGpuReplyBody::Map { request, result } => {
-                if let Some(pending) = global_scope.take_webgpu_pending(request, ec) {
-                    handle_map_reply(&pending, result, ec)?;
-                }
+                GpuBuffer::resolve_map_reply(global_scope, request, result, ec)?;
             }
             WebGpuReplyBody::WorkDone { request } => {
-                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-                    return Ok(());
-                };
-                let WebGpuPending::WorkDone { resolvers, .. } = &pending else {
-                    return Ok(());
-                };
-                GpuQueue::resolve_on_submitted_work_done(resolvers.clone(), ec)?;
+                GpuQueue::resolve_on_submitted_work_done(global_scope, request, ec)?;
             }
             WebGpuReplyBody::ErrorScope { request, result } => {
-                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-                    return Ok(());
-                };
-                let WebGpuPending::ErrorScope { resolvers, .. } = &pending else {
-                    return Ok(());
-                };
-                GpuDevice::resolve_pop_error_scope(result, resolvers.clone(), ec)?;
+                GpuDevice::resolve_pop_error_scope(global_scope, request, result, ec)?;
             }
             WebGpuReplyBody::UncapturedError { device, error } => {
-                dispatch_uncaptured_error(device, error, ec)?;
+                GpuDevice::resolve_uncaptured_error(device, error, ec)?;
             }
             WebGpuReplyBody::CompilationInfo { request, messages } => {
-                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-                    return Ok(());
-                };
-                let WebGpuPending::CompilationInfo { resolvers, .. } = &pending else {
-                    return Ok(());
-                };
-                GpuShaderModule::resolve_get_compilation_info(messages, resolvers.clone(), ec)?;
-            }
-            WebGpuReplyBody::ComputePipeline { request, result } => {
-                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-                    return Ok(());
-                };
-                let WebGpuPending::ComputePipeline {
-                    pipeline,
-                    device,
-                    label,
-                    next_object,
-                    resolvers,
-                    ..
-                } = &pending
-                else {
-                    return Ok(());
-                };
-                GpuComputePipeline::resolve_create_compute_pipeline(
-                    client,
-                    *device,
-                    *pipeline,
-                    Rc::clone(next_object),
-                    label.clone(),
-                    result,
-                    resolvers.clone(),
+                GpuShaderModule::resolve_get_compilation_info(
+                    global_scope,
+                    request,
+                    messages,
                     ec,
                 )?;
             }
+            WebGpuReplyBody::ComputePipeline { request, result } => {
+                GpuComputePipeline::resolve_create_compute_pipeline(
+                    global_scope, client, request, result, ec,
+                )?;
+            }
             WebGpuReplyBody::RenderPipeline { request, result } => {
-                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-                    return Ok(());
-                };
-                let WebGpuPending::RenderPipeline {
-                    pipeline,
-                    device,
-                    label,
-                    next_object,
-                    resolvers,
-                    ..
-                } = &pending
-                else {
-                    return Ok(());
-                };
                 GpuRenderPipeline::resolve_create_render_pipeline(
-                    client,
-                    *device,
-                    *pipeline,
-                    Rc::clone(next_object),
-                    label.clone(),
-                    result,
-                    resolvers.clone(),
-                    ec,
+                    global_scope, client, request, result, ec,
                 )?;
             }
             WebGpuReplyBody::DeviceLost {

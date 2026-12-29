@@ -4,33 +4,36 @@ use std::rc::Rc;
 use ipc_messages::webgpu::{
     AdapterReply, Call, ClientId, DeviceRequestError, ObjectId, RequestId, feature_names,
 };
-use js_engine::gc::{GcCell, gc_cell_new};
-use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers, gc_struct};
-use wgpu_types::{AdapterInfo, Features, Limits};
+use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
+use wgpu_types::{AdapterInfo, DeviceDescriptor as WgpuDeviceDescriptor, Features, Limits};
 
+use crate::html::GlobalScope;
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
-use crate::webgpu::device::{GpuDevice, register_device_object};
+use crate::webgpu::device::{GpuDevice, register_device};
 use crate::webgpu::error::operation_error;
 use crate::webgpu::limits;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::{add_pending, next_object_id, send_call};
-use crate::webidl::bindings::create_interface_instance;
+use crate::webidl::bindings::create_interface_value;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
-type JsObject = <Types as JsTypes>::JsObject;
 type JsValue = <Types as JsTypes>::JsValue;
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpudevicedescriptor>
 pub(crate) struct DeviceDescriptor {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
     pub(crate) label: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevicedescriptor-requiredfeatures>
     pub(crate) required_features: Features,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevicedescriptor-requiredlimits>
     pub(crate) required_limits: Vec<(String, u64)>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpusupportedfeatures>
 #[gc_struct]
 pub(crate) struct GpuSupportedFeatures {
+    /// The supported `GPUFeatureName` values, exposed as the setlike's entries.
     values: Vec<String>,
 }
 
@@ -57,6 +60,8 @@ impl GpuSupportedFeatures {
 /// <https://www.w3.org/TR/webgpu/#gpuwgsllanguagefeatures>
 #[gc_struct]
 pub(crate) struct WgslLanguageFeatures {
+    /// The supported WGSL language extension names, exposed as the setlike's
+    /// entries.
     values: Vec<String>,
 }
 
@@ -81,6 +86,7 @@ impl WgslLanguageFeatures {
 /// <https://www.w3.org/TR/webgpu/#gpusupportedlimits>
 #[gc_struct]
 pub(crate) struct GpuSupportedLimits {
+    /// The wgpu limits backing the exposed limit attributes.
     #[ignore_trace]
     limits: Limits,
 }
@@ -310,8 +316,11 @@ impl GpuSupportedLimits {
 /// <https://www.w3.org/TR/webgpu/#gpuadapterinfo>
 #[gc_struct]
 pub(crate) struct GpuAdapterInfo {
+    /// The wgpu adapter information backing the vendor, device, description
+    /// and subgroup attributes.
     #[ignore_trace]
     info: AdapterInfo,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuadapterinfo-isfallbackadapter>
     #[ignore_trace]
     is_fallback_adapter: bool,
 }
@@ -383,21 +392,25 @@ impl GpuAdapterInfo {
 /// <https://www.w3.org/TR/webgpu/#gpuadapter>
 #[gc_struct]
 pub(crate) struct GpuAdapter {
+    /// The WebGPU client this adapter belongs to.
     #[ignore_trace]
     pub(crate) client: ClientId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-adapter-slot>
     #[ignore_trace]
     pub(crate) adapter: ObjectId,
+    /// Whether `requestDevice()` has already consumed this adapter.
     #[ignore_trace]
     pub(crate) consumed: Rc<Cell<bool>>,
+    /// The allocator for object ids created through this adapter.
     #[ignore_trace]
     pub(crate) next_object: Rc<Cell<usize>>,
+    /// The allocator for request ids created through this adapter.
     #[ignore_trace]
     pub(crate) next_request: Rc<Cell<usize>>,
+    /// The adapter's capabilities and identifying information reported by the
+    /// graphics process.
     #[ignore_trace]
     pub(crate) reply: AdapterReply,
-    features_object: GcCell<Option<JsObject>>,
-    limits_object: GcCell<Option<JsObject>>,
-    info_object: GcCell<Option<JsObject>>,
 }
 
 impl GpuAdapter {
@@ -407,7 +420,6 @@ impl GpuAdapter {
         next_object: Rc<Cell<usize>>,
         next_request: Rc<Cell<usize>>,
         reply: AdapterReply,
-        ec: &mut dyn ExecutionContext<Types>,
     ) -> Self {
         Self {
             client,
@@ -416,61 +428,26 @@ impl GpuAdapter {
             next_object,
             next_request,
             reply,
-            features_object: gc_cell_new(None, ec),
-            limits_object: gc_cell_new(None, ec),
-            info_object: gc_cell_new(None, ec),
         }
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-features>
-    pub(crate) fn features_object(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
-        if let Some(object) = self.features_object.get(ec) {
-            return Ok(object);
-        }
-        let object = create_interface_instance::<Types, GpuSupportedFeatures>(
-            GpuSupportedFeatures::new(self.reply.features),
-            ec,
-        )?;
-        self.features_object.set(Some(object.clone()), ec);
-        Ok(object)
+    pub(crate) fn features(&self) -> GpuSupportedFeatures {
+        GpuSupportedFeatures::new(self.reply.features)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-limits>
-    pub(crate) fn limits_object(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
-        if let Some(object) = self.limits_object.get(ec) {
-            return Ok(object);
-        }
-        let object = create_interface_instance::<Types, GpuSupportedLimits>(
-            GpuSupportedLimits::new(self.reply.limits.clone()),
-            ec,
-        )?;
-        self.limits_object.set(Some(object.clone()), ec);
-        Ok(object)
+    pub(crate) fn limits(&self) -> GpuSupportedLimits {
+        GpuSupportedLimits::new(self.reply.limits.clone())
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-info>
-    pub(crate) fn info_object(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
-        if let Some(object) = self.info_object.get(ec) {
-            return Ok(object);
-        }
-        let object = create_interface_instance::<Types, GpuAdapterInfo>(
-            GpuAdapterInfo::new_adapter_info(
-                self.reply.info.clone(),
-                self.reply.is_fallback_adapter,
-            ),
-            ec,
-        )?;
-        self.info_object.set(Some(object.clone()), ec);
-        Ok(object)
+    pub(crate) fn adapter_info(&self) -> GpuAdapterInfo {
+        // Step 1: Return a new adapter info for this.[[adapter]].
+        GpuAdapterInfo::new_adapter_info(
+            self.reply.info.clone(),
+            self.reply.is_fallback_adapter,
+        )
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
@@ -487,20 +464,32 @@ impl GpuAdapter {
         // Note: the adapter id and capabilities live on the platform object.
         // Step 4: Issue the initialization steps to the Device timeline of this.
         // Note: the device timeline runs in the graphics process; the reply
-        // carries the created device or the exception to reject with.
+        // carries the created device or the exception to reject with. The
+        // feature and limit checks below run the device-timeline steps in
+        // content before the request is sent.
+        // Step 1 (Device timeline): If any of the following requirements are unmet: The set of values in descriptor.requiredFeatures must be a subset of those in adapter.[[features]]. Then issue the following steps on contentTimeline and return:
+        // Step 1.1 (Device timeline): Reject promise with a TypeError.
         if !self.reply.features.contains(descriptor.required_features) {
             let reason = ec.new_type_error("adapter does not support a required feature");
             resolvers.reject(reason, ec)?;
             return Ok(promise);
         }
+        // Step 2 (Device timeline): All of the requirements in the following steps must be met.
+        // Step 2.2 (Device timeline): For each [key, value] in descriptor.requiredLimits for which value is not undefined:
+        // Step 2.3 (Device timeline): Reject promise with an OperationError.
+        // Note: step 2.1 (adapter not "consumed") is checked in the graphics
+        // process's handle_request_device; any unmet requirement of step 2.2
+        // rejects with OperationError here.
         let mut required_limits = Limits::defaults();
         for (name, requested_value) in &descriptor.required_limits {
+            // Step 2.2.1 (Device timeline): key must be the name of a member of supported limits.
             let Some(adapter_value) = limits::value(&self.reply.limits, name) else {
                 let reason = operation_error(ec);
                 resolvers.reject(reason, ec)?;
                 return Ok(promise);
             };
             let alignment = limits::is_alignment_limit(name);
+            // Step 2.2.3 (Device timeline): If key’s class is alignment, value must be a power of 2 less than 2^32.
             if alignment
                 && (*requested_value == 0
                     || *requested_value >= (1u64 << 32)
@@ -510,6 +499,7 @@ impl GpuAdapter {
                 resolvers.reject(reason, ec)?;
                 return Ok(promise);
             }
+            // Step 2.2.2 (Device timeline): value must be no better than adapter.[[limits]][key].
             let better = if alignment {
                 *requested_value < adapter_value
             } else {
@@ -546,7 +536,7 @@ impl GpuAdapter {
                 resolvers,
             },
         )?;
-        let wgpu_descriptor = wgpu_types::DeviceDescriptor {
+        let wgpu_descriptor = WgpuDeviceDescriptor {
             label,
             required_features: features,
             required_limits,
@@ -572,31 +562,40 @@ impl GpuAdapter {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_request_device(
+        global_scope: &GlobalScope,
         client: ClientId,
+        request: RequestId,
         device: ObjectId,
         queue: ObjectId,
-        next_object: Rc<Cell<usize>>,
-        next_request: Rc<Cell<usize>>,
-        adapter_reply: AdapterReply,
-        features: Features,
-        label: String,
-        consumed: Rc<Cell<bool>>,
         result: Result<Limits, DeviceRequestError>,
-        resolvers: PromiseResolvers<Types>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Content timeline steps:
-        // Let gpuDevice be a new GPUDevice instance.
-        // Set gpuDevice.[[device]] to device.
-        // Set device.[[content device]] to gpuDevice.
-        // Set gpuDevice.label to descriptor.label.
-        // Resolve promise with gpuDevice.
+        let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
+            return Ok(());
+        };
+        let WebGpuPending::Device {
+            adapter_reply,
+            features,
+            label,
+            next_object,
+            next_request,
+            consumed,
+            resolvers,
+            ..
+        } = pending
+        else {
+            return Ok(());
+        };
         match result {
             Ok(limits) => {
                 consumed.set(true);
                 let handle = with_global_scope(ec, |global_scope, _ec| {
                     Ok(global_scope.webgpu_object_handle(device))
                 })?;
+                // Step 1 (Content timeline): Let gpuDevice be a new GPUDevice instance.
+                // Step 2 (Content timeline): Set gpuDevice.[[device]] to device.
+                // Step 3 (Content timeline): Set device.[[content device]] to gpuDevice.
+                // Step 4 (Content timeline): Set gpuDevice.label to descriptor.label.
                 let domain = GpuDevice::create(
                     client,
                     device,
@@ -610,19 +609,24 @@ impl GpuAdapter {
                     handle,
                     ec,
                 )?;
-                let object = create_interface_instance::<Types, GpuDevice>(domain, ec)?;
-                register_device_object(object.clone(), device, ec)?;
-                resolvers
-                    .resolve(Types::value_from_object(object), ec)
-                    .map(|_| ())
+                let object = create_interface_value::<Types, GpuDevice>(domain, ec)?;
+                let wrapper = Types::value_as_object(&object)
+                    .ok_or_else(|| ec.new_type_error("GPUDevice wrapper is not an object"))?;
+                let registered = ec
+                    .with_object_any(&wrapper)
+                    .and_then(|data| data.downcast_ref::<GpuDevice>().cloned())
+                    .ok_or_else(|| ec.new_type_error("GPUDevice wrapper has no platform data"))?;
+                register_device(registered, device, ec)?;
+                // Step 5 (Content timeline): Resolve promise with gpuDevice.
+                resolvers.resolve(object, ec).map(|_| ())
             }
             Err(DeviceRequestError::TypeError(message)) => {
-                // Reject promise with a TypeError.
+                // Step 1.1: Reject promise with a TypeError.
                 let reason = ec.new_type_error(&message);
                 resolvers.reject(reason, ec).map(|_| ())
             }
             Err(DeviceRequestError::OperationError(message)) => {
-                // Reject promise with an OperationError.
+                // Step 2.3: Reject promise with an OperationError.
                 let reason = dom_exception_named_value("OperationError", &message, ec);
                 resolvers.reject(reason, ec).map(|_| ())
             }

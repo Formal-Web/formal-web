@@ -42,7 +42,9 @@ pub fn padded_width(width: u32) -> u32 {
 /// by the imported wgpu texture; the Metal texture retains the IOSurface).
 /// The surface's global ID is shipped to the embedder on every frame.
 pub struct IosurfaceTexture {
+    /// The wgpu texture imported from the IOSurface.
     pub texture: Texture,
+    /// The texture id delivered to the embedder with the presentation.
     pub texture_id: u64,
     /// Retained for diagnostics and the delivery of the surface's global ID.
     surface: CFRetained<IOSurfaceRef>,

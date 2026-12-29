@@ -14,22 +14,23 @@ use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::send_call;
-use crate::webidl::bindings::create_interface_instance;
 
-type JsObject = <Types as JsTypes>::JsObject;
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gputexturedescriptor>
 pub(crate) struct GpuTextureDescriptor {
+    /// The converted `GPUTextureDescriptor`.
     pub(crate) descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
-    // Note: carries the device-timeline `usage` validation result to the backend.
+    /// Carries the device-timeline `usage` validation result to the backend.
     pub(crate) invalid_usage: bool,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gputextureview>
 #[gc_struct]
 pub(crate) struct GpuTextureView {
+    /// The IPC handle for the backend texture view object.
     #[ignore_trace]
     pub(crate) handle: ObjectHandle,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -52,28 +53,40 @@ impl GpuTextureView {
 /// <https://www.w3.org/TR/webgpu/#gputexture>
 #[gc_struct]
 pub(crate) struct GpuTexture {
+    /// The WebGPU client this texture belongs to.
     #[ignore_trace]
     pub(crate) client: ClientId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
     #[ignore_trace]
     pub(crate) device: ObjectId,
+    /// The allocator for object ids created through this texture.
     #[ignore_trace]
     pub(crate) next_object: Rc<Cell<usize>>,
+    /// The IPC handle for the backend texture object.
     #[ignore_trace]
     pub(crate) handle: ObjectHandle,
+    /// The texture's size (`width`, `height`, `depthOrArrayLayers`).
     #[ignore_trace]
     size: Extent3d,
+    /// <https://www.w3.org/TR/webgpu/#dom-gputexture-miplevelcount>
     #[ignore_trace]
     mip_level_count: u32,
+    /// <https://www.w3.org/TR/webgpu/#dom-gputexture-samplecount>
     #[ignore_trace]
     sample_count: u32,
+    /// <https://www.w3.org/TR/webgpu/#dom-gputexture-dimension>
     #[ignore_trace]
     dimension: TextureDimension,
+    /// <https://www.w3.org/TR/webgpu/#dom-gputexture-format>
     #[ignore_trace]
     format: TextureFormat,
+    /// <https://www.w3.org/TR/webgpu/#dom-gputexture-usage>
     #[ignore_trace]
     usage: TextureUsages,
+    /// <https://www.w3.org/TR/webgpu/#dom-gputexture-destroyed-slot>
     #[ignore_trace]
     destroyed: Rc<Cell<bool>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -161,15 +174,20 @@ impl GpuTexture {
         &self,
         descriptor: TextureViewDescriptor<String>,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
-        // Step 1: Let view be ! create a new WebGPU object(this.[[device]], GPUTextureView, descriptor).
+    ) -> Completion<GpuTextureView, Types> {
+        // Step 1: ? Validate texture format required features of descriptor.format with this.[[device]].
+        // Step 2: ? Validate swizzle string of descriptor.swizzle.
+        // Note: steps 1-2 are not performed here.
+        // Step 3: Let view be ! create a new WebGPU object(this, GPUTextureView, descriptor).
         let view_id = ObjectId(self.next_object.get());
         self.next_object.set(view_id.0 + 1);
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(view_id))
         })?;
         let label = descriptor.label.clone();
-        // Step 2: Issue the initialization steps on the Device timeline of this.[[device]].
+        // Step 4: Issue the initialization steps on the Device timeline of this.
+        // Note: device-timeline steps 1-6 run in graphics
+        // handle_create_texture_view.
         send_call(
             ec,
             self.client,
@@ -180,9 +198,12 @@ impl GpuTexture {
                 descriptor,
             },
         )?;
-        // Step 3: Return view.
-        let view = GpuTextureView::new(handle, label);
-        create_interface_instance::<Types, GpuTextureView>(view, ec)
+        // Step 5: Return view.
+        Ok(GpuTextureView::new(handle, label))
+    }
+
+    pub(crate) fn is_destroyed(&self) -> bool {
+        self.destroyed.get()
     }
 
     pub(crate) fn default_view_id(
@@ -217,8 +238,8 @@ impl GpuTexture {
 
     /// <https://www.w3.org/TR/webgpu/#dom-gputexture-destroy>
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
-        // The destroy() method steps are:
-        // 1. Issue the following steps on the Device timeline of this: destroy this.
+        // Step 1 (Content timeline): Issue the subsequent steps on the device timeline.
+        // Step 1 (Device timeline): Set this.[[destroyed]] to true.
         // Note: only the first destroy has an effect.
         if self.destroyed.replace(true) {
             return Ok(());

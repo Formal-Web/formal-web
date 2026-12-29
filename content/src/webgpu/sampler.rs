@@ -11,15 +11,15 @@ use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::send_call;
-use crate::webidl::bindings::create_interface_instance;
 
-type JsObject = <Types as JsTypes>::JsObject;
 
 /// <https://www.w3.org/TR/webgpu/#gpusampler>
 #[gc_struct]
 pub(crate) struct GpuSampler {
+    /// The IPC handle for the backend sampler object.
     #[ignore_trace]
     pub(crate) handle: ObjectHandle,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -37,7 +37,7 @@ impl GpuSampler {
         next_object: &Rc<std::cell::Cell<usize>>,
         descriptor: SamplerDescriptor<String>,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuSampler, Types> {
         let sampler_id = ObjectId(next_object.get());
         next_object.set(sampler_id.0 + 1);
         let handle = with_global_scope(ec, |global_scope, _ec| {
@@ -52,10 +52,9 @@ impl GpuSampler {
                 descriptor: descriptor.clone(),
             },
         )?;
-        let sampler = GpuSampler {
+        Ok(GpuSampler {
             handle,
             label: Rc::new(RefCell::new(descriptor.label)),
-        };
-        create_interface_instance::<Types, GpuSampler>(sampler, ec)
+        })
     }
 }

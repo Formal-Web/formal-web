@@ -13,29 +13,30 @@ use ipc::{IpcSender, IpcSharedRegion, SharedBytes};
 use ipc_messages::content::CanvasId;
 use ipc_messages::webgpu::{
     AdapterOptions, AdapterReply, BindGroupDescriptor, BindGroupLayoutDescriptor,
-    BindGroupResourceDescriptor, BufferMapMode, Call, CanvasAlphaMode, CanvasPresentationData,
-    ClientId, CompilationMessageData, CompilationMessageKind, ComputeOp, ComputePipelineDescriptor,
-    ComputePipelineResult, DeviceLostReason, DeviceRequestError, EncoderOp, ErrorFilter,
-    ErrorScopeResult, GpuErrorData, GpuErrorKind, MapResult, ObjectId, PipelineLayoutDescriptor,
-    PowerPreference, RenderLoadOp, RenderOp, RenderPassDescriptorData, RenderPipelineDescriptor,
-    RenderPipelineResult, RenderStoreOp, RequestId, ShaderModuleDescriptor, WebGpuCommand,
-    WebGpuReply, WebGpuReplyBody,
+    BindGroupResourceDescriptor, Call, CanvasAlphaMode, CanvasPresentationData, ClientId,
+    CompilationMessageData, CompilationMessageKind, ComputeOp, ComputePipelineDescriptor,
+    ComputePipelineResult, DeviceRequestError, EncoderOp, ErrorFilter, ErrorScopeResult,
+    GpuErrorData, GpuErrorKind, MapResult, ObjectId, PipelineLayoutDescriptor, RenderOp,
+    RenderPassDescriptorData, RenderPipelineDescriptor, RenderPipelineResult, RequestId,
+    ShaderModuleDescriptor, WebGpuCommand, WebGpuReply, WebGpuReplyBody,
 };
 use log::{error, info};
 use wgpu::{
-    Backends, BindingType, DeviceLostReason as WgpuDeviceLostReason, ExternalTexture,
-    ExternalTextureDescriptor, ExternalTextureFormat, ExternalTextureTransferFunction, Features,
-    Instance, InstanceDescriptor, InstanceFlags, MapMode, PipelineCompilationOptions, PollType,
-    PowerPreference as WgpuPowerPreference, RequestAdapterOptions, TextureAspect, TextureDimension,
-    TextureFormat, TextureUsages, TextureViewDimension,
+    Backends, BindingType, ExternalTexture, ExternalTextureDescriptor, ExternalTextureFormat,
+    ExternalTextureTransferFunction, Features, Instance, InstanceDescriptor, InstanceFlags,
+    MapMode, PipelineCompilationOptions, PollType, RequestAdapterOptions, TextureAspect,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDimension,
 };
 use wgpu_types::{
-    BufferDescriptor, DeviceDescriptor as WgpuDeviceDescriptor, Limits, QuerySetDescriptor,
-    SamplerDescriptor, TexelCopyTextureInfo, TextureDescriptor, TextureViewDescriptor,
+    BufferDescriptor, Color, DeviceDescriptor as WgpuDeviceDescriptor, DeviceLostReason, Limits,
+    LoadOp, QuerySetDescriptor, SamplerDescriptor, StoreOp, TexelCopyTextureInfo, TextureDescriptor,
+    TextureViewDescriptor,
 };
 
 pub struct WebGpuIncoming {
+    /// The WebGPU command payload.
     pub command: WebGpuCommand,
+    /// The shared-memory regions referenced by keys in the command.
     pub shmem_regions: HashMap<usize, IpcSharedRegion>,
 }
 
@@ -43,15 +44,23 @@ pub struct WebGpuIncoming {
 pub enum PresentationSurface {
     #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
     SharedTexture {
+        /// The backend texture id.
         texture_id: u64,
+        /// The compositor surface id.
         surface_id: u32,
+        /// The Mach port carrying the shared surface.
         port: ipc_channel::platform::OsMachPort,
+        /// The width in pixels.
         width: u32,
+        /// The height in pixels.
         height: u32,
     },
     Pixels {
+        /// The width in pixels.
         width: u32,
+        /// The height in pixels.
         height: u32,
+        /// The pixel bytes.
         bytes: std::sync::Arc<[u8]>,
     },
 }
@@ -59,12 +68,16 @@ pub enum PresentationSurface {
 /// A WebGPU canvas presentation completion event delivered to the graphics
 /// event loop.
 pub struct WebGpuPresentationEvent {
+    /// The canvas the message refers to.
     pub canvas_id: CanvasId,
+    /// The presentation sequence number.
     pub presentation: u64,
+    /// The presented surface, if any.
     pub surface: Option<PresentationSurface>,
 }
 
 struct DevicePollDone {
+    /// The completed canvas presentations.
     presentations: Vec<(CanvasId, u64, Option<PresentationSurface>)>,
 }
 
@@ -74,63 +87,98 @@ enum DevicePollRequest {
 
 enum BackendEvent {
     Map {
+        /// The WebGPU client this entry belongs to.
         client: ClientId,
+        /// The backend buffer.
         buffer: ObjectId,
+        /// The request id.
         request: RequestId,
+        /// Whether the operation succeeded.
         success: bool,
     },
     WorkDone {
+        /// The WebGPU client this entry belongs to.
         client: ClientId,
+        /// The request id.
         request: RequestId,
     },
     DeviceLost {
+        /// The WebGPU client this entry belongs to.
         client: ClientId,
+        /// The backend device object id.
         device: ObjectId,
+        /// The device-lost reason.
         reason: DeviceLostReason,
+        /// The error message.
         message: String,
     },
     Errors {
+        /// The WebGPU client this entry belongs to.
         client: ClientId,
     },
     AdapterReady {
+        /// The WebGPU client this entry belongs to.
         client: ClientId,
+        /// The request id.
         request: RequestId,
+        /// The backend adapter object id.
         adapter_id: ObjectId,
+        /// Whether only a fallback adapter was requested.
         force_fallback_adapter: bool,
+        /// The operation result.
         result: Option<wgpu::Adapter>,
     },
     DeviceReady {
+        /// The WebGPU client this entry belongs to.
         client: ClientId,
+        /// The request id.
         request: RequestId,
+        /// The backend adapter object id.
         adapter_id: ObjectId,
+        /// The backend device object id.
         device_id: ObjectId,
+        /// The backend queue object id.
         queue_id: ObjectId,
+        /// The device limits.
         limits: Box<Limits>,
+        /// The operation result.
         result: Result<Box<(wgpu::Device, wgpu::Queue)>, String>,
     },
     CompilationInfoReady {
+        /// The WebGPU client this entry belongs to.
         client: ClientId,
+        /// The request id.
         request: RequestId,
+        /// The compilation messages.
         messages: Vec<CompilationMessageData>,
     },
     PresentationDone(DevicePollDone),
     #[cfg(any(not(target_os = "macos"), feature = "cpu_readback"))]
     PresentationPixels {
+        /// The canvas the message refers to.
         canvas_id: CanvasId,
+        /// The presentation sequence number.
         presentation: u64,
+        /// The width in pixels.
         width: u32,
+        /// The height in pixels.
         height: u32,
+        /// The pixel bytes.
         bytes: std::sync::Arc<[u8]>,
     },
     #[cfg(any(not(target_os = "macos"), feature = "cpu_readback"))]
     PresentationFailed {
+        /// The canvas the message refers to.
         canvas_id: CanvasId,
+        /// The presentation sequence number.
         presentation: u64,
     },
 }
 
 struct FuturePool {
+    /// The sender side of the channel.
     sender: Option<Sender<Box<dyn FnOnce() + Send>>>,
+    /// The worker thread handles.
     joins: Vec<JoinHandle<()>>,
 }
 
@@ -186,8 +234,11 @@ impl Drop for FuturePool {
 }
 
 pub struct WebGpuRuntime {
+    /// The sender side of the channel.
     sender: Sender<WebGpuIncoming>,
+    /// The receiver for canvas presentation events.
     presentation_rx: Receiver<WebGpuPresentationEvent>,
+    /// The thread handle for joining on shutdown.
     join: Option<JoinHandle<()>>,
 }
 
@@ -244,12 +295,17 @@ impl Drop for WebGpuRuntime {
 }
 
 struct ClientState {
+    /// The WebGPU client this entry belongs to.
     client: ClientId,
+    /// The channel replies are sent on.
     reply: IpcSender<WebGpuReply>,
+    /// The per-client backend object table.
     objects: HashMap<ObjectId, Resource>,
     #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
+    /// The per-canvas presentation surfaces.
     canvas_surfaces: HashMap<CanvasId, CanvasSurfaces>,
     #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
+    /// The next texture id assigned to a presentation surface.
     next_presentation_texture_id: u64,
 }
 
@@ -269,6 +325,7 @@ enum Resource {
     Adapter(AdapterResource),
     Device(Rc<RefCell<DeviceState>>),
     Queue {
+        /// The backend device object id.
         device: ObjectId,
     },
     Buffer(BufferResource),
@@ -284,97 +341,154 @@ enum Resource {
     QuerySet(wgpu::QuerySet),
     RenderBundle(Vec<RenderOp>),
     CommandBuffer {
+        /// The backend device object id.
         device: ObjectId,
+        /// The backend buffer.
         buffer: Option<wgpu::CommandBuffer>,
     },
 }
 
 struct TextureResource {
+    /// The backend device object id.
     device: ObjectId,
+    /// The backend texture.
     texture: wgpu::Texture,
+    /// The descriptor the resource was created with.
     descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
+    /// Whether the resource was destroyed.
     destroyed: bool,
+    /// The canvas this texture backs, when it is a canvas texture.
     canvas: Option<(CanvasId, CanvasAlphaMode)>,
 }
 
 #[derive(Clone)]
 struct TextureViewResource {
+    /// The backend texture view.
     view: wgpu::TextureView,
+    /// The texture view format.
     format: TextureFormat,
+    /// The texture aspect the view exposes.
     aspect: TextureAspect,
+    /// The texture view dimension.
     dimension: TextureViewDimension,
+    /// The number of mip levels in the view.
     mip_level_count: u32,
+    /// The sample count of the view.
     sample_count: u32,
+    /// The allowed usages.
     usage: TextureUsages,
+    /// The width in pixels.
     width: u32,
+    /// The height in pixels.
     height: u32,
 }
 
 #[derive(Clone)]
 struct BindGroupLayoutResource {
+    /// The backend bind group layout.
     layout: wgpu::BindGroupLayout,
+    /// The binding indices that are external textures.
     external_texture_bindings: Vec<u32>,
 }
 
 #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 struct CanvasSurfaces {
+    /// The backend device object id.
     device: ObjectId,
+    /// The width in pixels.
     width: u32,
+    /// The height in pixels.
     height: u32,
+    /// The next surface index to assign.
     next_index: usize,
+    /// The per-pipeline presentation surfaces.
     surfaces: Vec<PipelineCanvasSurface>,
 }
 
 #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 struct PipelineCanvasSurface {
+    /// The backend texture.
     texture: wgpu::Texture,
+    /// The backend texture id.
     texture_id: u64,
+    /// The compositor surface id.
     surface_id: u32,
+    /// The Mach port carrying the shared surface.
     port: ipc_channel::platform::OsMachPort,
 }
 
 struct BlitPipelines {
+    /// The bind group layout used by the blit pipelines.
     bind_group_layout: wgpu::BindGroupLayout,
+    /// The blit pipeline for opaque alpha.
     opaque: wgpu::RenderPipeline,
+    /// The blit pipeline for premultiplied alpha.
     premultiplied: wgpu::RenderPipeline,
+    /// The blit pipeline for unpremultiplied alpha.
     unpremultiplied: wgpu::RenderPipeline,
 }
 
 struct AdapterResource {
+    /// The backend adapter.
     adapter: wgpu::Adapter,
+    /// Whether the adapter has been consumed.
     consumed: bool,
+    /// The adapter features.
     features: Features,
 }
 
 struct BufferResource {
+    /// The backend device object id.
     device: ObjectId,
+    /// The backend buffer.
     buffer: wgpu::Buffer,
+    /// The `size` field.
     size: u64,
+    /// The allowed usages.
     usage: wgpu::BufferUsages,
+    /// Whether the resource was destroyed.
     destroyed: bool,
+    /// Whether the buffer is currently mapped.
     mapped: bool,
-    map_mode: Option<BufferMapMode>,
+    /// The active map mode.
+    map_mode: Option<MapMode>,
+    /// The active map byte offset.
     map_offset: u64,
+    /// The active map byte length.
     map_size: u64,
+    /// The pending map request id.
     current_map: Option<RequestId>,
 }
 
 struct BackendErrorScope {
+    /// The error filter this scope observes.
     filter: ErrorFilter,
+    /// The errors observed by this scope.
     errors: Vec<GpuErrorData>,
 }
 
 struct DeviceState {
+    /// The backend device object id.
     device: wgpu::Device,
+    /// The backend queue.
     queue: wgpu::Queue,
+    /// The device limits.
     limits: Limits,
+    /// The command buffers held until flush.
     held: Vec<wgpu::CommandBuffer>,
+    /// The pending onSubmittedWorkDone request ids.
     outstanding_work_done: Vec<RequestId>,
+    /// The error scope stack.
     error_scopes: Vec<BackendErrorScope>,
+    /// The uncaptured errors raised by the device.
     raised: Arc<Mutex<Vec<wgpu::Error>>>,
+    /// Whether the device is lost.
     lost: bool,
+    /// The sender that stops the poll thread.
     poll_tx: Option<Sender<DevicePollRequest>>,
+    /// The device poll thread handle.
     poll_join: Option<JoinHandle<()>>,
+    /// The canvas blit pipelines.
     blit: Option<BlitPipelines>,
 }
 
@@ -988,23 +1102,22 @@ fn handle_request_adapter(
     adapter_id: ObjectId,
     options: AdapterOptions,
 ) {
-    // Device timeline initialization steps:
-    // options.featureLevel must be a feature level string; otherwise adapter
-    // is null and the resolution steps run with null.
-    if options.feature_level != "core" && options.feature_level != "compatibility" {
+    // Step 1.1 (Device timeline): options.featureLevel must be a feature level string.
+    // Step 1.2 (Device timeline): Let adapter be null, issue the resolution steps on contentTimeline, and return.
+    // Note: the resolution steps run in content when it receives this empty
+    // Adapter reply.
+    if options.feature_level.is_none() {
         client.reply(WebGpuReplyBody::Adapter {
             request,
             adapter: None,
         });
         return;
     }
-    let power_preference = match options.power_preference {
-        Some(PowerPreference::LowPower) => WgpuPowerPreference::LowPower,
-        Some(PowerPreference::HighPerformance) => WgpuPowerPreference::HighPerformance,
-        None => WgpuPowerPreference::None,
-    };
+    // Note: step 2 (optionally downgrading options.featureLevel to "core") is
+    // not implemented; the converted feature level is not applied to adapter
+    // selection.
     let adapter_options = RequestAdapterOptions {
-        power_preference,
+        power_preference: options.power_preference.unwrap_or_default(),
         force_fallback_adapter: options.force_fallback_adapter,
         compatible_surface: None,
         apply_limit_buckets: true,
@@ -1014,9 +1127,13 @@ fn handle_request_adapter(
     let instance = instance.clone();
     let event_tx = event_tx.clone();
     future_pool.spawn(move || {
-        // Device timeline initialization step: set adapter to a new adapter
-        // object chosen according to the adapter selection rules (or null).
+        // Step 3 (Device timeline): Set adapter to either: A new adapter object chosen according to the rules in § 4.2.2 Adapter Selection and the criteria in options, adhering to § 4.2.1 Adapter Capability Guarantees, with the capabilities determined in an implementation-defined way by the user agent. null, if the user agent is unable to return an adapter, or makes an implementation-defined choice not to return an adapter.
         let adapter = pollster::block_on(instance.request_adapter(&adapter_options)).ok();
+        // Step 4 (Device timeline): Issue the resolution steps on contentTimeline.
+        // Note: steps 3.1-3.4 (adapter properties) and the content-timeline
+        // resolution run in content from this BackendEvent::AdapterReady reply;
+        // handle_backend_event computes features, limits, info and
+        // is_fallback_adapter.
         if let Err(send_error) = event_tx.send(BackendEvent::AdapterReady {
             client: client_id,
             request,
@@ -1056,9 +1173,8 @@ fn handle_request_device(
     let adapter_features = adapter_resource.features;
     let consumed = adapter_resource.consumed;
 
-    // Device timeline initialization steps: requiredFeatures must be a subset
-    // of adapter.[[features]]; requiredLimits validation runs in content
-    // against adapter.[[limits]] before the request reaches the backend.
+    // Step 1 (Device timeline): If any of the following requirements are unmet: The set of values in descriptor.requiredFeatures must be a subset of those in adapter.[[features]]. Then issue the following steps on contentTimeline and return:
+    // Step 1.1 (Device timeline): Reject promise with a TypeError.
     if !adapter_features.contains(descriptor.required_features) {
         client.reply(WebGpuReplyBody::Device {
             request,
@@ -1070,6 +1186,10 @@ fn handle_request_device(
         });
         return;
     }
+    // Step 2.1 (Device timeline): adapter.[[state]] must not be "consumed".
+    // Step 2.3 (Device timeline): Reject promise with an OperationError.
+    // Note: step 2.2 (requiredLimits validation) runs in content before the
+    // request reaches the backend.
     if consumed {
         client.reply(WebGpuReplyBody::Device {
             request,
@@ -1093,8 +1213,7 @@ fn handle_request_device(
     let client_id = client.client;
     let event_tx = event_tx.clone();
     future_pool.spawn(move || {
-        // Device timeline initialization step: creating a new device from
-        // adapter with descriptor.
+        // Step 3.4 (Device timeline): Let device be the result of creating a new device from adapter with descriptor.
         let device_descriptor = wgpu::DeviceDescriptor {
             label: Some(label.as_str()),
             required_features,
@@ -1104,6 +1223,9 @@ fn handle_request_device(
         let result = pollster::block_on(adapter.request_device(&device_descriptor))
             .map(Box::new)
             .map_err(|device_error| format!("requestDevice failed: {device_error}"));
+        // Step 3.5 (Device timeline): Set adapter.[[adapter]].[[state]] to "consumed".
+        // Note: the state update and the content-timeline device creation steps
+        // run in handle_backend_event::DeviceReady from this reply.
         if let Err(send_error) = event_tx.send(BackendEvent::DeviceReady {
             client: client_id,
             request,
@@ -1140,10 +1262,6 @@ fn create_device_state(
 
     let lost_tx = event_tx.clone();
     device.set_device_lost_callback(move |reason, message| {
-        let reason = match reason {
-            WgpuDeviceLostReason::Destroyed => DeviceLostReason::Destroyed,
-            WgpuDeviceLostReason::Unknown => DeviceLostReason::Unknown,
-        };
         if let Err(send_error) = lost_tx.send(BackendEvent::DeviceLost {
             client,
             device: device_id,
@@ -1220,6 +1338,9 @@ fn handle_create_buffer(
     descriptor: BufferDescriptor<String>,
     invalid_usage: bool,
 ) {
+    // Step 1 (Device timeline): If any of the following requirements are unmet, generate a validation error, invalidate b and return.
+    // Note: content checks the usage requirements and passes the result as
+    // invalid_usage; the maxBufferSize limit is not checked in this handler.
     let Some(state) = device_state(client, device_id) else {
         client.objects.insert(buffer_id, Resource::Invalid);
         return;
@@ -1253,9 +1374,7 @@ fn handle_create_buffer(
             usage: descriptor.usage,
             destroyed: false,
             mapped: descriptor.mapped_at_creation,
-            map_mode: descriptor
-                .mapped_at_creation
-                .then_some(BufferMapMode::Write),
+            map_mode: descriptor.mapped_at_creation.then_some(MapMode::Write),
             map_offset: 0,
             map_size: descriptor.size,
             current_map: None,
@@ -1270,11 +1389,14 @@ fn handle_destroy_buffer(client: &mut ClientState, buffer_id: ObjectId) {
     };
     let device = buffer_resource.device;
     if let Some(state) = device_state(client, device) {
+        // Note: flush_device submits held command buffers before the state
+        // change so queued work still observes the buffer.
         flush_device(&state);
     }
     if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id)
         && !buffer_resource.destroyed
     {
+        // Step 1 (Device timeline): Set this.[[internal state]] to "destroyed".
         buffer_resource.destroyed = true;
         buffer_resource.mapped = false;
         buffer_resource.current_map = None;
@@ -1295,6 +1417,9 @@ fn handle_map_async(
     offset: u64,
     size: u64,
 ) {
+    // Note: this handler runs the device-timeline validation steps of
+    // GPUBuffer.mapAsync (device-timeline steps 1-4); the content timeline
+    // steps run in content/src/webgpu/buffer.rs.
     let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
         client.reply(WebGpuReplyBody::Map {
             request,
@@ -1333,6 +1458,17 @@ fn handle_map_async(
             return;
         }
     };
+    // Step 1 (Device timeline): If size is undefined:
+    // Step 2 (Device timeline): If any of the following conditions are unsatisfied: this.[[device]] must be valid.
+    // Step 2.1 (Device timeline): Set deviceLost to true.
+    // Step 2.2 (Device timeline): Issue the map failure steps on contentTimeline.
+    // Step 2.3 (Device timeline): Return.
+    // Note: the lost-device branch already returned above with MapResult::Failed
+    // { aborted: true }; the map failure content steps run in content.
+    // Step 3 (Device timeline): If any of the following conditions are unsatisfied: this must be valid, this.[[internal state]] is "available", offset is a multiple of 8, rangeSize is a multiple of 4, offset + rangeSize ≤ this.size, mode contains only bits defined in GPUMapMode, mode contains exactly one of READ or WRITE, If mode contains READ then this.usage must contain MAP_READ, If mode contains WRITE then this.usage must contain MAP_WRITE. Then: Set deviceLost to false. Issue the map failure steps on contentTimeline. Generate a validation error. Return.
+    // Note: the rangeSize defaulting (step 1) ran in content before the call;
+    // the checks below cover the remaining step 3 conditions. The content
+    // timeline map failure steps run when this reply returns Failed.
     let valid_mode = matches!(mode_flags, 0x1 | 0x2);
     let mut validation_message = None;
     if destroyed {
@@ -1368,10 +1504,11 @@ fn handle_map_async(
         });
         return;
     }
+    // Step 4 (Device timeline): Set this.[[internal state]] to "unavailable".
     let map_mode = if mode_flags == 0x1 {
-        BufferMapMode::Read
+        MapMode::Read
     } else {
-        BufferMapMode::Write
+        MapMode::Write
     };
     if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id) {
         buffer_resource.current_map = Some(request);
@@ -1380,12 +1517,13 @@ fn handle_map_async(
         buffer_resource.map_size = size;
         buffer_resource.mapped = false;
     }
+    // Step 5 (Device timeline): When either of the following events occur (whichever comes first), or if either has already occurred: The device timeline becomes informed of the completion of an unspecified queue timeline point after the completion of currently-enqueued operations that use this and no later than the completion of all currently-enqueued operations (regardless of whether they use this); this.[[device]] becomes lost. Then issue the subsequent steps on the device timeline of this.[[device]].
+    // Note: the wgpu map callback reports the completion through
+    // BackendEvent::Map to handle_map_callback.
     let callback_tx = event_tx.clone();
     let callback_client = client.client;
     let callback_buffer = buffer_id;
-    buffer_handle.slice(offset..offset + size).map_async(
-        map_mode_to_wgpu(map_mode),
-        move |result| {
+    buffer_handle.slice(offset..offset + size).map_async(map_mode, move |result| {
             if let Err(send_error) = callback_tx.send(BackendEvent::Map {
                 client: callback_client,
                 buffer: callback_buffer,
@@ -1399,12 +1537,6 @@ fn handle_map_async(
     send_poll_request(&state);
 }
 
-fn map_mode_to_wgpu(mode: BufferMapMode) -> MapMode {
-    match mode {
-        BufferMapMode::Read => MapMode::Read,
-        BufferMapMode::Write => MapMode::Write,
-    }
-}
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
 fn handle_map_callback(
@@ -1413,6 +1545,9 @@ fn handle_map_callback(
     request: RequestId,
     success: bool,
 ) {
+    // Note: this is the device-timeline completion continuation of step 5 of
+    // GPUBuffer.mapAsync: the map success and map failure content-timeline
+    // steps run in content when it receives the Map reply.
     let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
         client.reply(WebGpuReplyBody::Map {
             request,
@@ -1437,6 +1572,14 @@ fn handle_map_callback(
     let map_offset = buffer_resource.map_offset;
     let map_size = buffer_resource.map_size;
     let buffer_handle = buffer_resource.buffer.clone();
+    // Step 1 (Device timeline): Set deviceLost to true if this.[[device]] is lost, and false otherwise.
+    // Step 2 (Device timeline): If deviceLost:
+    // Step 2.2 (Device timeline): Let internalStateAtCompletion be this.[[internal state]].
+    // Step 2.3 (Device timeline): Let dataForMappedRegion be the contents of this starting at offset offset, for rangeSize bytes.
+    // Step 2.4 (Device timeline): Issue the map success steps on the contentTimeline.
+    // Note: the device-lost check already returned; a map cancelled by unmap()
+    // or a destroyed buffer reports an aborted failure to content instead of
+    // running the success steps.
     if current != Some(request) || destroyed {
         client.reply(WebGpuReplyBody::Map {
             request,
@@ -1455,7 +1598,7 @@ fn handle_map_callback(
         });
         return;
     }
-    let bytes = if map_mode == Some(BufferMapMode::Read) {
+    let bytes = if map_mode == Some(MapMode::Read) {
         match buffer_handle
             .slice(map_offset..map_offset + map_size)
             .get_mapped_range()
@@ -1523,9 +1666,17 @@ fn handle_unmap(
             ),
             _ => return,
         };
+    // Step 1 (Device timeline): If any of the following conditions are unsatisfied, return. this is valid to use with this.[[device]].
+    // Step 2 (Device timeline): Assert this.[[internal state]] is "unavailable".
+    // Step 3 (Device timeline): If bufferUpdate is not null: Issue the following steps on the Queue timeline of this.[[device]].queue: Update the contents of this at offset bufferUpdate.offset with the data bufferUpdate.data.
+    // Step 4 (Device timeline): Set this.[[internal state]] to "available".
+    // Note: the content timeline steps (unmap()) run in
+    // content/src/webgpu/buffer.rs; bufferUpdate arrives as the shared-memory
+    // bytes written below, and wgpu applies them on the queue timeline via
+    // unmap().
     if !destroyed && mapped {
         if let Some(key) = data_shmem_key
-            && map_mode == Some(BufferMapMode::Write)
+            && map_mode == Some(MapMode::Write)
         {
             let bytes = shmem_regions
                 .get(&key)
@@ -1612,6 +1763,7 @@ fn handle_write_buffer(
         );
         return;
     };
+    // Step 1 (Device timeline): If any of the following conditions are unsatisfied, generate a validation error and return. buffer is valid to use with this. buffer.[[internal state]] is "available". buffer.usage includes COPY_DST. bufferOffset, converted to bytes, is a multiple of 4 bytes. bufferOffset + contentsSize, converted to bytes, ≤ buffer.size bytes.
     let bytes = region.as_slice();
     let mut validation_message = None;
     if destroyed {
@@ -1644,6 +1796,9 @@ fn handle_write_buffer(
         );
         return;
     }
+    // Step 2 (Device timeline): Issue the subsequent steps on the Queue timeline of this.
+    // Step 1 (Queue timeline): Write contents into buffer starting at bufferOffset.
+    // Note: wgpu::Queue::write_buffer enqueues the write on the queue timeline.
     state
         .borrow()
         .queue
@@ -1661,6 +1816,11 @@ fn handle_create_shader_module(
         client.objects.insert(module_id, Resource::Invalid);
         return;
     };
+    // Step 1 (Device timeline): Let error be any error that results from shader module creation with the WGSL source descriptor.code, or null if no errors occurred.
+    // Step 2 (Device timeline): If any of the following requirements are unmet, generate a validation error, invalidate sm, and return.
+    // Note: wgpu compiles the WGSL source and surfaces creation errors as
+    // device errors / getCompilationInfo messages; this handler does not
+    // invalidate the module on a shader-creation error here.
     let device = state.borrow().device.clone();
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(descriptor.label.as_str()),
@@ -1690,8 +1850,7 @@ fn handle_get_compilation_info(
     let client_id = client.client;
     let event_tx = event_tx.clone();
     future_pool.spawn(move || {
-        // Device timeline initialization steps: resolve the compilation info
-        // from the shader module.
+        // Step 1 (Device timeline): Let event occur upon the (successful or unsuccessful) completion of shader module creation for this.
         let info = pollster::block_on(module.get_compilation_info());
         let messages = info
             .messages
@@ -1720,6 +1879,9 @@ fn handle_get_compilation_info(
                 }
             })
             .collect();
+        // Step 2 (Device timeline): Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
+        // Note: the content-timeline steps that build GPUCompilationInfo and
+        // resolve the promise run in content from this reply.
         if let Err(send_error) = event_tx.send(BackendEvent::CompilationInfoReady {
             client: client_id,
             request,
@@ -1741,6 +1903,12 @@ fn handle_create_compute_pipeline(
         client.objects.insert(pipeline_id, Resource::Invalid);
         return;
     };
+    // Step 1 (Device timeline): Let layout be a new default pipeline layout for pipeline if descriptor.layout is "auto", and descriptor.layout otherwise.
+    // Step 2 (Device timeline): All of the requirements in the following steps must be met. If any are unmet, generate a validation error, invalidate pipeline and return.
+    // Note: the module and layout validity checks below cover part of step 2;
+    // the workgroup storage limit of step 2.4 is not checked when overridden
+    // constants raise it (see graphics/README.md), and wgpu validates the
+    // pipeline descriptor and reports errors through the device error handler.
     let device = state.borrow().device.clone();
     let Some(Resource::ShaderModule(module)) = client.objects.get(&descriptor.module) else {
         dispatch_one_error(
@@ -1791,6 +1959,10 @@ fn handle_create_compute_pipeline(
         },
         cache: None,
     });
+    // Step 3 (Device timeline): If any pipeline-creation uncategorized errors result from the implementation of pipeline creation, generate an internal error, invalidate pipeline and return.
+    // Step 4 (Device timeline): Set pipeline.[[layout]] to layout.
+    // Note: uncaptured errors from pipeline creation are delivered to the
+    // device's error handler and dispatched by dispatch_all_errors.
     client
         .objects
         .insert(pipeline_id, Resource::ComputePipeline(pipeline));
@@ -1854,6 +2026,8 @@ fn handle_create_compute_pipeline_async(
         },
         None => None,
     };
+    // Step 1 (Device timeline): Let pipeline be a new GPUComputePipeline created as if this.createComputePipeline() was called with descriptor, except capturing any errors as error, rather than dispatching them to the device.
+    // Step 2 (Device timeline): Let event occur upon the (successful or unsuccessful) completion of pipeline creation for pipeline.
     let constants: Vec<(&str, f64)> = descriptor
         .constants
         .iter()
@@ -1872,6 +2046,11 @@ fn handle_create_compute_pipeline_async(
     });
     let errors = drain_wgpu_errors(&state);
     if let Some(first) = errors.into_iter().next() {
+        // Step 3.1 (Device timeline): Reject promise with a GPUPipelineError with reason "validation".
+        // Note: the content timeline rejection runs when it receives the
+        // ValidationError result; pipeline creation ran synchronously here
+        // instead of on a separate event. An internal error (step 2.1) is
+        // also reported as ValidationError.
         let error = describe_wgpu_error(first);
         client.objects.insert(pipeline_id, Resource::Invalid);
         client.reply(WebGpuReplyBody::ComputePipeline {
@@ -1880,6 +2059,12 @@ fn handle_create_compute_pipeline_async(
         });
         return;
     }
+    // Step 3 (Device timeline): Listen for timeline event event on this.[[device]], handled by the subsequent steps on the device timeline of this.
+    // Step 1 (Device timeline): If pipeline is valid or this is lost: Issue the following steps on contentTimeline: Resolve promise with pipeline. Return.
+    // Step 1.1.1 (Device timeline): Resolve promise with pipeline.
+    // Step 1.2 (Device timeline): Return.
+    // Note: the content timeline resolution runs when it receives the Created
+    // result.
     client
         .objects
         .insert(pipeline_id, Resource::ComputePipeline(pipeline));
@@ -1901,6 +2086,10 @@ fn handle_get_bind_group_layout(
         client.objects.insert(layout_id, Resource::Invalid);
         return;
     };
+    // Step 1 (Device timeline): Let limits be this.[[device]].[[limits]].
+    // Step 2 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate layout and return. this must be valid. index < limits.maxBindGroups.
+    // Note: the index < limits.maxBindGroups check is not performed here; an
+    // unknown pipeline id is reported as a validation error.
     let layout = match client.objects.get(&pipeline_id) {
         Some(Resource::ComputePipeline(pipeline)) => Some(pipeline.get_bind_group_layout(index)),
         Some(Resource::RenderPipeline(pipeline)) => Some(pipeline.get_bind_group_layout(index)),
@@ -1919,6 +2108,7 @@ fn handle_get_bind_group_layout(
         client.objects.insert(layout_id, Resource::Invalid);
         return;
     };
+    // Step 3 (Device timeline): Initialize layout so it is a copy of this.[[layout]].[[bindGroupLayouts]][index].
     client.objects.insert(
         layout_id,
         Resource::BindGroupLayout(BindGroupLayoutResource {
@@ -1985,6 +2175,11 @@ fn handle_create_bind_group(
         client.objects.insert(group_id, Resource::Invalid);
         return;
     };
+    // Step 1 (Device timeline): Let limits be this.[[device]].[[limits]].
+    // Step 2 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate bindGroup and return.
+    // Note: this handler checks the layout and resource existence, buffer range
+    // and external-texture view shape; the remaining binding requirements of
+    // step 2 are left to wgpu::Device::create_bind_group validation.
     let device = state.borrow().device.clone();
     let (layout, external_texture_bindings) = match client.objects.get(&descriptor.layout) {
         Some(Resource::BindGroupLayout(layout)) => (
@@ -2159,6 +2354,12 @@ fn handle_create_bind_group(
             },
         })
         .collect();
+    // Step 3 (Device timeline): Let bindGroup.[[layout]] = descriptor.layout.
+    // Step 4 (Device timeline): Let bindGroup.[[entries]] = descriptor.entries.
+    // Step 5 (Device timeline): Let bindGroup.[[usedResources]] = {}.
+    // Step 6 (Device timeline): For each GPUBindGroupEntry bindingDescriptor in descriptor.entries: ...
+    // Note: the layout, entries and external textures are held by the wgpu
+    // bind group; [[usedResources]] and [[prevalidatedSize]] are not modeled.
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(descriptor.label.as_str()),
         layout: &layout,
@@ -2195,6 +2396,13 @@ fn handle_create_texture(
         client.objects.insert(texture_id, Resource::Invalid);
         return;
     }
+    // Step 1 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate t and return.
+    // Step 2 (Device timeline): Set t.[[viewFormats]] to descriptor.viewFormats.
+    // Step 3 (Device timeline): Create a device allocation for t where each block has an equivalent texel representation to a block with a bit representation of zero. If the allocation fails without side-effects, generate an out-of-memory error, invalidate t, and return.
+    // Note: content checks the usage rules and passes invalid_usage; the
+    // remaining GPUTextureDescriptor validation is delegated to wgpu, whose
+    // validation and out-of-memory errors surface through the device error
+    // handler.
     let device = state.borrow().device.clone();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(descriptor.label.as_str()),
@@ -2224,6 +2432,7 @@ fn handle_destroy_texture(client: &mut ClientState, texture_id: ObjectId) {
         return;
     };
     if !texture.destroyed {
+        // Step 1 (Device timeline): Set this.[[destroyed]] to true.
         texture.destroyed = true;
         // Note: wgpu rejects views of a destroyed texture, while WebGPU keeps
         // a destroyed texture valid to use with its device. The wgpu texture
@@ -2269,6 +2478,12 @@ fn handle_create_texture_view(
             }
             TextureDimension::D3 => TextureViewDimension::D3,
         };
+        // Step 1 (Device timeline): Set descriptor to the result of resolving GPUTextureViewDescriptor defaults for this with descriptor.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate view and return.
+        // Note: this handler resolves format, dimension, usage and mipLevelCount
+        // and checks the usage subset; the remaining step 2 checks (aspect,
+        // format/viewFormats, dimension/array-layer rules) are left to wgpu's
+        // texture-view validation.
         let format = descriptor.format.unwrap_or(texture.descriptor.format);
         let dimension = descriptor.dimension.unwrap_or(default_dimension);
         let usage = match descriptor.usage {
@@ -2302,6 +2517,9 @@ fn handle_create_texture_view(
                 .mip_level_count
                 .saturating_sub(descriptor.base_mip_level)
         });
+        // Step 3 (Device timeline): Let view be a new GPUTextureView object.
+        // Step 4 (Device timeline): Set view.[[texture]] to this.
+        // Step 5 (Device timeline): Set view.[[descriptor]] to descriptor.
         let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some(descriptor.label.as_str()),
             format: descriptor.format,
@@ -2313,6 +2531,9 @@ fn handle_create_texture_view(
             base_array_layer: descriptor.base_array_layer,
             array_layer_count: descriptor.array_layer_count,
         });
+        // Step 6 (Device timeline): If descriptor.usage contains RENDER_ATTACHMENT: Let renderExtent be compute render extent([this.width, this.height, this.depthOrArrayLayers], descriptor.baseMipLevel). Set view.[[renderExtent]] to renderExtent.
+        // Note: renderExtent is not stored; the view record keeps the texture
+        // width and height.
         TextureViewResource {
             view,
             format,
@@ -2341,6 +2562,13 @@ fn handle_create_sampler(
         client.objects.insert(sampler_id, Resource::Invalid);
         return;
     };
+    // Step 1 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate s and return.
+    // Step 2 (Device timeline): Set s.[[descriptor]] to descriptor.
+    // Step 3 (Device timeline): Set s.[[isComparison]] to false if the compare attribute of s.[[descriptor]] is null or undefined. Otherwise, set it to true.
+    // Step 4 (Device timeline): Set s.[[isFiltering]] to false if none of minFilter, magFilter, or mipmapFilter has the value of "linear". Otherwise, set it to true.
+    // Note: the step 1 checks are left to wgpu's sampler validation (errors
+    // surface through the device error handler); the sampler descriptor is
+    // held by the wgpu sampler and isComparison/isFiltering are not modeled.
     let device = state.borrow().device.clone();
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some(descriptor.label.as_str()),
@@ -2372,6 +2600,12 @@ fn handle_create_bind_group_layout(
         client.objects.insert(layout_id, Resource::Invalid);
         return;
     };
+    // Step 1 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate layout and return.
+    // Note: content computes the "exactly one of buffer, sampler, texture,
+    // storageTexture, and externalTexture is provided" check and passes it as
+    // validation_error; the remaining step 1 checks are validated by
+    // wgpu::Device::create_bind_group_layout and surface through the device
+    // error handler.
     if let Some(message) = descriptor.validation_error {
         dispatch_one_error(
             client,
@@ -2392,6 +2626,12 @@ fn handle_create_bind_group_layout(
         .map(|entry| entry.binding)
         .collect();
     let device = state.borrow().device.clone();
+    // Step 2 (Device timeline): Set layout.[[descriptor]] to descriptor.
+    // Step 3 (Device timeline): Set layout.[[dynamicOffsetCount]] to the number of entries in descriptor where buffer is provided and buffer.hasDynamicOffset is true.
+    // Step 4 (Device timeline): Set layout.[[exclusivePipeline]] to null.
+    // Step 5 (Device timeline): For each GPUBindGroupLayoutEntry entry in descriptor.entries: Insert entry into layout.[[entryMap]] with the key of entry.binding.
+    // Note: the wgpu layout holds the descriptor and entries; external texture
+    // binding ids are tracked separately.
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(descriptor.label.as_str()),
         entries: &descriptor.entries,
@@ -2416,6 +2656,13 @@ fn handle_create_pipeline_layout(
         client.objects.insert(layout_id, Resource::Invalid);
         return;
     };
+    // Step 1 (Device timeline): Let limits be this.[[device]].[[limits]].
+    // Step 2 (Device timeline): Let bindGroupLayouts be a list of null GPUBindGroupLayouts with size equal to limits.maxBindGroups.
+    // Step 5 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate pl and return.
+    // Note: this handler checks the bindGroupLayouts size and layout
+    // validity; the binding-slot and exclusivePipeline requirements of step 5
+    // are left to wgpu's pipeline-layout validation. immediateSize is always 0
+    // in this backend.
     let max_bind_groups = state.borrow().limits.max_bind_groups as usize;
     if descriptor.bind_group_layouts.len() > max_bind_groups {
         dispatch_one_error(
@@ -2456,6 +2703,10 @@ fn handle_create_pipeline_layout(
     let device = state.borrow().device.clone();
     let layout_refs: Vec<Option<&wgpu::BindGroupLayout>> =
         layouts.iter().map(|layout| layout.as_ref()).collect();
+    // Step 3 (Device timeline): For each bindGroupLayout at index i in descriptor.bindGroupLayouts: If bindGroupLayout is not null and bindGroupLayout.[[descriptor]].entries is not empty: Set bindGroupLayouts[i] to bindGroupLayout.
+    // Step 4 (Device timeline): Let allEntries be the result of concatenating bgl.[[descriptor]].entries for all non-null bgl in bindGroupLayouts.
+    // Step 6 (Device timeline): Set the pl.[[bindGroupLayouts]] to bindGroupLayouts.
+    // Step 7 (Device timeline): Set the pl.[[immediateSize]] to descriptor.immediateSize.
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(descriptor.label.as_str()),
         bind_group_layouts: &layout_refs,
@@ -2489,6 +2740,13 @@ fn handle_create_render_pipeline(
         client.objects.insert(pipeline_id, Resource::Invalid);
         return;
     }
+    // Step 1 (Device timeline): Let layout be a new default pipeline layout for pipeline if descriptor.layout is "auto", and descriptor.layout otherwise.
+    // Step 2 (Device timeline): All of the requirements in the following steps must be met. If any are unmet, generate a validation error, invalidate pipeline, and return.
+    // Note: the module and layout validity checks above cover part of step 2;
+    // step 2.4 (bind groups + vertex buffers ≤ maxBindGroupsPlusVertexBuffers)
+    // is not checked here, and wgpu validates the pipeline descriptor and
+    // reports errors through the device error handler (or is drained below for
+    // async creation).
     let device = state.borrow().device.clone();
     let module = match client.objects.get(&descriptor.vertex.module) {
         Some(Resource::ShaderModule(module)) => module.clone(),
@@ -2604,6 +2862,16 @@ fn handle_create_render_pipeline(
         multiview_mask: None,
         cache: None,
     });
+    // Step 3 (Device timeline): If any pipeline-creation uncategorized errors result from the implementation of pipeline creation, generate an internal error, invalidate pipeline and return.
+    // Step 4 (Device timeline): Set pipeline.[[descriptor]] to descriptor.
+    // Step 5 (Device timeline): Set pipeline.[[writesDepth]] to false.
+    // Step 6 (Device timeline): Set pipeline.[[writesStencil]] to false.
+    // Step 7 (Device timeline): Let depthStencil be descriptor.depthStencil.
+    // Step 8 (Device timeline): If depthStencil is not null: ... Set pipeline.[[writesDepth]] ... Set pipeline.[[writesStencil]] ...
+    // Step 9 (Device timeline): Set pipeline.[[layout]] to layout.
+    // Note: writesDepth, writesStencil and [[descriptor]] are held by the wgpu
+    // pipeline; the async error drain reports any captured error as a
+    // validation error even when its kind is internal.
     if request.is_some() {
         let errors = drain_wgpu_errors(&state);
         if let Some(first) = errors.into_iter().next() {
@@ -2632,6 +2900,11 @@ fn handle_create_query_set(
         client.objects.insert(query_set_id, Resource::Invalid);
         return;
     };
+    // Step 1 (Device timeline): If any of the following requirements are unmet, generate a validation error, invalidate q and return.
+    // Step 2 (Device timeline): Create a device allocation for q where each entry in the query set is zero. If the allocation fails without side-effects, generate an out-of-memory error, invalidate q, and return.
+    // Note: content records whether descriptor.count ≤ 4096; this handler clamps
+    // the wgpu query count to at least 1 and leaves allocation errors to wgpu's
+    // device error handler.
     let device = state.borrow().device.clone();
     let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
         label: Some(descriptor.label.as_str()),
@@ -2666,6 +2939,12 @@ fn handle_write_texture(
     if state.borrow().lost {
         return;
     }
+    // Step 1 (Device timeline): Let aligned be false.
+    // Step 2 (Device timeline): Let dataLength be dataBytes.length.
+    // Step 3 (Device timeline): If any of the following conditions are unsatisfied, generate a validation error and return. destination.texture.[[destroyed]] is false. validating texture buffer copy(destination, dataLayout, dataLength, size, COPY_DST, aligned) returns true.
+    // Note: this handler checks the destination object, its destroyed state and
+    // device, and the data length; the texture-buffer-copy validation of step 3
+    // is left to wgpu::Queue::write_texture.
     let Some(Resource::Texture(texture)) = client.objects.get(&destination.texture) else {
         dispatch_one_error(
             client,
@@ -2715,6 +2994,18 @@ fn handle_write_texture(
         );
         return;
     }
+    // Step 4 (Device timeline): Issue the subsequent steps on the Queue timeline of this.
+    // Step 1 (Queue timeline): Let blockWidth be the texel block width of destination.texture.
+    // Step 2 (Queue timeline): Let blockHeight be the texel block height of destination.texture.
+    // Step 3 (Queue timeline): Let dstOrigin be destination.origin;
+    // Step 4 (Queue timeline): Let dstBlockOriginX be (dstOrigin.x ÷ blockWidth).
+    // Step 5 (Queue timeline): Let dstBlockOriginY be (dstOrigin.y ÷ blockHeight).
+    // Step 6 (Queue timeline): Let blockColumns be (copySize.width ÷ blockWidth).
+    // Step 7 (Queue timeline): Let blockRows be (copySize.height ÷ blockHeight).
+    // Step 8 (Queue timeline): Assert that dstBlockOriginX, dstBlockOriginY, blockColumns, and blockRows are integers.
+    // Step 9 (Queue timeline): For each z in the range [0, copySize.depthOrArrayLayers − 1]: ... Set texel block ... to be an equivalent texel representation to the texel block described by dataBytes at offset blockOffset.
+    // Note: wgpu::Queue::write_texture performs these queue-timeline texel
+    // copies; flush_device ensures earlier submissions precede the write.
     state.borrow().queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &texture.texture,
@@ -2883,11 +3174,17 @@ fn record_canvas_blit(
 }
 
 struct CanvasPresentItem {
+    /// The canvas the message refers to.
     canvas_id: CanvasId,
+    /// The presentation sequence number.
     presentation: u64,
+    /// The backend texture.
     texture: wgpu::Texture,
+    /// The width in pixels.
     width: u32,
+    /// The height in pixels.
     height: u32,
+    /// The `alpha_mode` field.
     alpha_mode: CanvasAlphaMode,
 }
 
@@ -2905,6 +3202,8 @@ fn send_presentation_failure(
     }
 }
 
+/// Blits each presented canvas texture into a presentation surface and submits
+/// the blit; not a WebGPU spec algorithm.
 fn handle_present(
     event_tx: &Sender<BackendEvent>,
     presentation_tx: &Sender<WebGpuPresentationEvent>,
@@ -3221,6 +3520,12 @@ fn handle_finish(
         client.objects.insert(command_buffer_id, Resource::Invalid);
         return;
     }
+    // Step 4 (Device timeline): Set commandBuffer.[[command_list]] to this.[[commands]].
+    // Note: content runs the content-timeline steps and device-timeline steps
+    // 1-3 (validationSucceeded, state ended, validation error) and sends
+    // Call::Finish only when validation succeeded. This handler encodes the
+    // recorded operations into a wgpu command buffer; command validation that
+    // would happen at recording time is performed here (graphics/README.md).
     let mut encoder = device.create_command_encoder(&Default::default());
     for operation in operations {
         match operation {
@@ -3609,6 +3914,9 @@ fn handle_finish(
         }
     }
     let command_buffer = encoder.finish();
+    // Step 5 (Device timeline): Set commandBuffer.[[used_bind_groups]] to this.[[used_bind_groups]].
+    // Note: used_bind_groups is not tracked; the resource-availability checks
+    // of submit step 1 are not performed (graphics/README.md).
     client.objects.insert(
         command_buffer_id,
         Resource::CommandBuffer {
@@ -3618,6 +3926,8 @@ fn handle_finish(
     );
 }
 
+/// Encodes the recorded render pass operations into the wgpu command encoder
+/// for step 4 of <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-finish>.
 fn handle_render_pass(
     client: &mut ClientState,
     device_id: ObjectId,
@@ -3630,9 +3940,9 @@ fn handle_render_pass(
         view: wgpu::TextureView,
         resolve_target: Option<wgpu::TextureView>,
         depth_slice: Option<u32>,
-        clear_value: [f64; 4],
-        load_op: RenderLoadOp,
-        store_op: RenderStoreOp,
+        clear_value: Color,
+        load_op: LoadOp<()>,
+        store_op: StoreOp,
     }
     let mut colors: Vec<Option<ResolvedColor>> =
         Vec::with_capacity(descriptor.color_attachments.len());
@@ -3690,10 +4000,10 @@ fn handle_render_pass(
         view: wgpu::TextureView,
         depth_clear: f32,
         stencil_clear: u32,
-        depth_load: Option<RenderLoadOp>,
-        depth_store: Option<RenderStoreOp>,
-        stencil_load: Option<RenderLoadOp>,
-        stencil_store: Option<RenderStoreOp>,
+        depth_load: Option<LoadOp<()>>,
+        depth_store: Option<StoreOp>,
+        stencil_load: Option<LoadOp<()>>,
+        stencil_store: Option<StoreOp>,
     }
     let mut depth_stencil: Option<ResolvedDepthStencil> = None;
     if let Some(attachment) = &descriptor.depth_stencil_attachment {
@@ -3722,11 +4032,11 @@ fn handle_render_pass(
                 };
                 let transient_ok = !view.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT)
                     || ((!has_depth
-                        || (attachment.depth_load_op == Some(RenderLoadOp::Clear)
-                            && attachment.depth_store_op == Some(RenderStoreOp::Discard)))
+                        || (attachment.depth_load_op == Some(LoadOp::Clear(()))
+                            && attachment.depth_store_op == Some(StoreOp::Discard)))
                         && (!has_stencil
-                            || (attachment.stencil_load_op == Some(RenderLoadOp::Clear)
-                                && attachment.stencil_store_op == Some(RenderStoreOp::Discard))));
+                            || (attachment.stencil_load_op == Some(LoadOp::Clear(()))
+                                && attachment.stencil_store_op == Some(StoreOp::Discard))));
                 if !depth_ops_ok || !stencil_ops_ok || !transient_ok {
                     dispatch_one_error(
                         client,
@@ -3770,15 +4080,11 @@ fn handle_render_pass(
                     resolve_target: attachment.resolve_target.as_ref(),
                     ops: wgpu::Operations {
                         load: match attachment.load_op {
-                            RenderLoadOp::Load => wgpu::LoadOp::Load,
-                            RenderLoadOp::Clear => wgpu::LoadOp::Clear(wgpu::Color {
-                                r: attachment.clear_value[0],
-                                g: attachment.clear_value[1],
-                                b: attachment.clear_value[2],
-                                a: attachment.clear_value[3],
-                            }),
+                            LoadOp::Load => wgpu::LoadOp::Load,
+                            LoadOp::Clear(()) => wgpu::LoadOp::Clear(attachment.clear_value),
+                            LoadOp::DontCare(token) => wgpu::LoadOp::DontCare(token),
                         },
-                        store: store_op(attachment.store_op),
+                        store: attachment.store_op,
                     },
                 })
         })
@@ -3985,27 +4291,21 @@ fn handle_render_pass(
     }
 }
 
-fn store_op(store: RenderStoreOp) -> wgpu::StoreOp {
-    match store {
-        RenderStoreOp::Store => wgpu::StoreOp::Store,
-        RenderStoreOp::Discard => wgpu::StoreOp::Discard,
-    }
-}
-
 fn depth_load_store<T: Copy>(
-    load: Option<RenderLoadOp>,
-    store: Option<RenderStoreOp>,
+    load: Option<LoadOp<()>>,
+    store: Option<StoreOp>,
     clear: T,
 ) -> Option<wgpu::Operations<T>> {
     if load.is_none() && store.is_none() {
         return None;
     }
     Some(wgpu::Operations {
-        load: match load.unwrap_or(RenderLoadOp::Load) {
-            RenderLoadOp::Load => wgpu::LoadOp::Load,
-            RenderLoadOp::Clear => wgpu::LoadOp::Clear(clear),
+        load: match load.unwrap_or(LoadOp::Load) {
+            LoadOp::Load => wgpu::LoadOp::Load,
+            LoadOp::Clear(()) => wgpu::LoadOp::Clear(clear),
+            LoadOp::DontCare(token) => wgpu::LoadOp::DontCare(token),
         },
-        store: store_op(store.unwrap_or(RenderStoreOp::Store)),
+        store: store.unwrap_or(StoreOp::Store),
     })
 }
 
@@ -4121,6 +4421,17 @@ fn handle_submit(client: &mut ClientState, queue_id: ObjectId, command_buffers: 
     if state.borrow().lost {
         return;
     }
+    // Step 1 (Device timeline): If any of the following requirements are unmet, generate a validation error, invalidate each GPUCommandBuffer in commandBuffers and return.
+    // Step 2 (Device timeline): For each commandBuffer in commandBuffers:
+    // Step 2.1 (Device timeline): Invalidate commandBuffer.
+    // Note: the requirements are checked per command buffer as it is taken:
+    // uniqueness and "valid to use with this" are checked by the resource
+    // lookup and take(), and a violation generates a validation error and
+    // skips that buffer while still holding the valid ones, instead of
+    // invalidating every buffer and returning. The [[used_bind_groups]]
+    // resource-availability requirements of step 1 are not checked here; the
+    // command buffer's resources are validated at finish() instead
+    // (graphics/README.md).
     let mut taken = Vec::with_capacity(command_buffers.len());
     for command_buffer_id in command_buffers {
         match client.objects.get_mut(&command_buffer_id) {
@@ -4149,9 +4460,14 @@ fn handle_submit(client: &mut ClientState, queue_id: ObjectId, command_buffers: 
             ),
         }
     }
+    // Step 3 (Device timeline): Issue the subsequent steps on the Queue timeline of this:
+    // Note: the queue-timeline steps run in flush_device, which passes the held
+    // wgpu command buffers to wgpu::Queue::submit.
     state.borrow_mut().held.extend(taken);
 }
 
+/// Passes the held wgpu command buffers to `wgpu::Queue::submit`, running the
+/// queue-timeline steps of <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>.
 fn flush_device(state: &Rc<RefCell<DeviceState>>) {
     let mut state = state.borrow_mut();
     if state.lost {
@@ -4195,10 +4511,14 @@ fn handle_on_submitted_work_done(
         client.reply(WebGpuReplyBody::WorkDone { request });
         return;
     }
+    // Step 1 (Device timeline): Let event occur upon the completion of all currently-enqueued operations.
     let queue = state.borrow().queue.clone();
     let callback_tx = event_tx.clone();
     let callback_client = client.client;
     queue.on_submitted_work_done(move || {
+        // Step 2 (Device timeline): Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
+        // Note: content resolves the promise (content-timeline step 1) when it
+        // receives WorkDone.
         if let Err(send_error) = callback_tx.send(BackendEvent::WorkDone {
             client: callback_client,
             request,
@@ -4216,6 +4536,9 @@ fn handle_push_error_scope(client: &mut ClientState, device_id: ObjectId, filter
         return;
     };
     flush_device(&state);
+    // Step 1 (Device timeline): Let scope be a new GPU error scope.
+    // Step 2 (Device timeline): Set scope.[[filter]] to filter.
+    // Step 3 (Device timeline): Push scope onto this.[[errorScopeStack]].
     state.borrow_mut().error_scopes.push(BackendErrorScope {
         filter,
         errors: Vec::new(),
@@ -4232,6 +4555,9 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
         return;
     };
     flush_device(&state);
+    // Step 1 (Device timeline): If this is lost:
+    // Step 1.1.1 (Device timeline): Resolve promise with null.
+    // Note: content resolves the promise with null when it receives Error(None).
     if state.borrow().lost {
         client.reply(WebGpuReplyBody::ErrorScope {
             request,
@@ -4239,6 +4565,9 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
         });
         return;
     }
+    // Step 2 (Device timeline): If any of the following requirements are unmet: this.[[errorScopeStack]].size must be > 0. Then issue the following steps on contentTimeline and return:
+    // Step 2.1 (Device timeline): Reject promise with an OperationError.
+    // Step 3 (Device timeline): Let scope be the result of popping an item off of this.[[errorScopeStack]].
     let popped = state.borrow_mut().error_scopes.pop();
     let Some(scope) = popped else {
         client.reply(WebGpuReplyBody::ErrorScope {
@@ -4247,6 +4576,11 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
         });
         return;
     };
+    // Step 4 (Device timeline): Let error be any one of the items in scope.[[errors]], or null if there are none.
+    // Step 5 (Device timeline): At an unspecified point now or in the future, issue the subsequent steps on contentTimeline.
+    // Step 1 (Content timeline): Resolve promise with error.
+    // Note: the first recorded error is selected; content creates the
+    // GPUError object and resolves the promise from this reply.
     let error = scope.errors.into_iter().next();
     client.reply(WebGpuReplyBody::ErrorScope {
         request,
@@ -4261,6 +4595,9 @@ fn handle_destroy_device(client: &mut ClientState, device_id: ObjectId) {
     };
     flush_device(&state);
     let device = state.borrow().device.clone();
+    // Step 1 (Device timeline): Lose the device(this.[[device]], "destroyed").
+    // Note: content unmaps the device's buffers (content-timeline step 1)
+    // before sending this call.
     lose_device(
         client,
         device_id,
@@ -4280,6 +4617,7 @@ fn lose_device(
     let Some(state) = device_state(client, device_id) else {
         return;
     };
+    // Step 1 (Device timeline): Invalidate device.
     let outstanding = {
         let mut state = state.borrow_mut();
         if state.lost {
@@ -4289,11 +4627,17 @@ fn lose_device(
         state.held.clear();
         std::mem::take(&mut state.outstanding_work_done)
     };
+    // Step 2 (Device timeline): Issue the following steps on the content timeline of device.[[content device]]:
+    // Step 2.1 (Device timeline): Resolve device.lost with a new GPUDeviceLostInfo with reason set to reason and message set to an implementation-defined value.
+    // Note: content resolves device.lost from this DeviceLost reply.
     client.reply(WebGpuReplyBody::DeviceLost {
         device: device_id,
         reason,
         message,
     });
+    // Step 3 (Device timeline): Complete any outstanding steps that are waiting until device becomes lost.
+    // Note: outstanding onSubmittedWorkDone promises are completed with a
+    // WorkDone reply.
     for request in outstanding {
         client.reply(WebGpuReplyBody::WorkDone { request });
     }

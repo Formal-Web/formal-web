@@ -5,9 +5,10 @@ use std::rc::Rc;
 use ipc::IpcSharedRegion;
 use ipc_messages::webgpu::{Call, ClientId, ObjectId, RequestId};
 use js_engine::gc_struct;
-use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers, TypedArrayElementType};
+use js_engine::{Completion, ExecutionContext, JsTypes, TypedArrayElementType};
 use wgpu_types::{Extent3d, TexelCopyBufferLayout, TexelCopyTextureInfo};
 
+use crate::html::GlobalScope;
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::buffer::GpuBuffer;
@@ -24,14 +25,19 @@ type JsValue = <Types as JsTypes>::JsValue;
 /// <https://www.w3.org/TR/webgpu/#gpuqueue>
 #[gc_struct]
 pub(crate) struct GpuQueue {
+    /// The WebGPU client this queue belongs to.
     #[ignore_trace]
     pub(crate) client: ClientId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
     #[ignore_trace]
     pub(crate) device: ObjectId,
+    /// The allocator for request ids created for this queue.
     #[ignore_trace]
     pub(crate) next_request: Rc<Cell<usize>>,
+    /// The IPC handle for the backend queue object.
     #[ignore_trace]
     pub(crate) handle: ObjectHandle,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -66,9 +72,10 @@ impl GpuQueue {
         command_buffers: Vec<GpuCommandBuffer>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Note: the content timeline step of submit is to issue the command
-        // buffers on the device timeline; the command buffer ids travel to the
-        // backend, which holds them until the next flush.
+        // Step 1: Issue the subsequent steps on the Device timeline of this:
+        // Note: the device-timeline steps run in the graphics process's
+        // handle_submit; the command buffer ids travel to the backend, which
+        // holds them until the next flush.
         let ids: Vec<ObjectId> = command_buffers
             .iter()
             .map(|command_buffer| command_buffer.handle.id())
@@ -95,7 +102,7 @@ impl GpuQueue {
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
-        // Step 3: Issue the initialization steps on the Device timeline of this.
+        // Step 3: Issue the synchronization steps on the Device timeline of this.
         let request = RequestId(self.next_request.get());
         self.next_request.set(request.0 + 1);
         add_pending(
@@ -120,11 +127,17 @@ impl GpuQueue {
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
     pub(crate) fn resolve_on_submitted_work_done(
-        resolvers: PromiseResolvers<Types>,
+        global_scope: &GlobalScope,
+        request: RequestId,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Content timeline resolution steps:
-        // Resolve promise with undefined.
+        let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
+            return Ok(());
+        };
+        let WebGpuPending::WorkDone { resolvers, .. } = pending else {
+            return Ok(());
+        };
+        // Step 1 (Content timeline): Resolve promise.
         resolvers.resolve(ec.value_undefined(), ec).map(|_| ())
     }
 
@@ -159,8 +172,8 @@ impl GpuQueue {
         let Some(contents_size) = size.or_else(|| data_size.checked_sub(data_offset)) else {
             return Err(dom_exception_named_value("OperationError", "", ec));
         };
-        // Step 4: Check contentsSize ≥ 0, dataOffset + contentsSize ≤ dataSize,
-        // and contentsSize converted to bytes is a multiple of 4 bytes.
+        // Step 4: If any of the following conditions are unsatisfied,
+        // throw an OperationError and return.
         let contents_bytes = contents_size
             .checked_mul(element_size)
             .ok_or_else(|| dom_exception_named_value("OperationError", "", ec))?;
@@ -210,13 +223,15 @@ impl GpuQueue {
         size: Extent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1: Let dataContents be a copy of the bytes held by data.
+        // Note: steps 1-2 (GPUOrigin3D and GPUExtent3D shape validation) are not
+        // performed here.
+        // Step 3: Let dataBytes be a copy of the bytes held by the buffer source data.
         let contents = data.get_a_copy_of_the_buffer_source(ec)?;
         let offset = data_layout.offset as usize;
         if offset > contents.len() {
             return Err(dom_exception_named_value("OperationError", "", ec));
         }
-        // Step 2: Issue the subsequent steps on the Device timeline of this.
+        // Step 4: Issue the subsequent steps on the Device timeline of this.
         let data_len = contents.len();
         let mut shmem = HashMap::new();
         shmem.insert(0usize, IpcSharedRegion::from_bytes(&contents));

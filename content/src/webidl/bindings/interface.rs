@@ -195,6 +195,18 @@ fn set_error_stack<Ty: JsTypes + JsTypesWithRealm>(
 }
 
 /// <https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface>
+pub(crate) fn create_interface_value<Ty, T>(
+    data: T,
+    ec: &mut dyn ExecutionContext<Ty>,
+) -> Completion<Ty::JsValue, Ty>
+where
+    Ty: JsTypes + JsTypesWithRealm + PostCreateReflector<Ty>,
+    T: WebIdlInterface<Ty> + js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
+{
+    create_interface_instance::<Ty, T>(data, ec).map(Ty::value_from_object)
+}
+
+/// <https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface>
 pub(crate) fn create_interface_instance_with_prototype<Ty, T>(
     prototype: Ty::JsObject,
     data: T,

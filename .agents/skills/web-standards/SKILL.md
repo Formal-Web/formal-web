@@ -67,6 +67,15 @@ algorithm nested inside another step carry the full dotted number
 against exactly that. A comment numbered `// Step 14:` for a step the spec
 numbers `3.14` fails verification.
 
+**Timeline-split algorithms name the timeline.** WebGPU puts each timeline's
+steps in its own `div[data-timeline]` block, and each block's `<ol>` numbers
+from 1. A step comment names the timeline as `// Step N (Device timeline): …`
+(the labels are Content timeline, Device timeline, Queue timeline); `verify`
+matches it against that block's list, while an unqualified `// Step N:` checks
+any block. `lookup` renders every timeline block under its label, and reads
+algorithms from WebGPU's Bikeshed `dt`/`dd` definition layout (the method's
+`<dfn>` in the `<dt>`, the algorithm container in the following `<dd>`).
+
 ## Annotation conventions
 
 Annotation conventions live in `AGENTS.md` under "Algorithm Implementation"

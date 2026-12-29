@@ -3,17 +3,17 @@ use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::dom::{Event, HasEvent};
 use crate::js::Types;
-use crate::webidl::bindings::create_interface_instance;
+use crate::webidl::bindings::create_interface_value;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
 use ipc_messages::webgpu::{GpuErrorData, GpuErrorKind};
 
-type JsObject = <Types as JsTypes>::JsObject;
 type JsValue = <Types as JsTypes>::JsValue;
 
 /// <https://www.w3.org/TR/webgpu/#gpuerror>
 #[gc_struct]
 pub(crate) struct GpuError {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuerror-message>
     #[ignore_trace]
     message: String,
 }
@@ -21,6 +21,7 @@ pub(crate) struct GpuError {
 /// <https://www.w3.org/TR/webgpu/#gpuvalidationerror>
 #[gc_struct]
 pub(crate) struct GpuValidationError {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuerror-message>
     #[ignore_trace]
     message: String,
 }
@@ -28,6 +29,7 @@ pub(crate) struct GpuValidationError {
 /// <https://www.w3.org/TR/webgpu/#gpuoutofmemoryerror>
 #[gc_struct]
 pub(crate) struct GpuOutOfMemoryError {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuerror-message>
     #[ignore_trace]
     message: String,
 }
@@ -35,6 +37,7 @@ pub(crate) struct GpuOutOfMemoryError {
 /// <https://www.w3.org/TR/webgpu/#gpuinternalerror>
 #[gc_struct]
 pub(crate) struct GpuInternalError {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuerror-message>
     #[ignore_trace]
     message: String,
 }
@@ -82,8 +85,10 @@ impl GpuInternalError {
 /// <https://www.w3.org/TR/webgpu/#gpuuncapturederrorevent>
 #[gc_struct]
 pub(crate) struct GpuUncapturedErrorEvent {
+    /// <https://dom.spec.whatwg.org/#event>
     pub(crate) event: Event,
-    pub(crate) error: JsObject,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuuncapturederrorevent-error>
+    pub(crate) error: JsValue,
 }
 
 impl HasEvent for GpuUncapturedErrorEvent {
@@ -99,7 +104,7 @@ impl HasEvent for GpuUncapturedErrorEvent {
 impl GpuUncapturedErrorEvent {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuuncapturederrorevent-gpuuncapturederrorevent>
     pub(crate) fn new(
-        error: JsObject,
+        error: JsValue,
         time_millis: f64,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Self {
@@ -118,25 +123,25 @@ impl GpuUncapturedErrorEvent {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuuncapturederrorevent-error>
-    pub(crate) fn error(&self) -> JsObject {
+    pub(crate) fn error(&self) -> JsValue {
         self.error.clone()
     }
 }
 
-pub(crate) fn create_gpu_error_object(
+pub(crate) fn create_gpu_error(
     data: &GpuErrorData,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<JsObject, Types> {
+) -> Completion<JsValue, Types> {
     match data.kind {
-        GpuErrorKind::Validation => create_interface_instance::<Types, GpuValidationError>(
+        GpuErrorKind::Validation => create_interface_value::<Types, GpuValidationError>(
             GpuValidationError::new(data.message.clone()),
             ec,
         ),
-        GpuErrorKind::OutOfMemory => create_interface_instance::<Types, GpuOutOfMemoryError>(
+        GpuErrorKind::OutOfMemory => create_interface_value::<Types, GpuOutOfMemoryError>(
             GpuOutOfMemoryError::new(data.message.clone()),
             ec,
         ),
-        GpuErrorKind::Internal => create_interface_instance::<Types, GpuInternalError>(
+        GpuErrorKind::Internal => create_interface_value::<Types, GpuInternalError>(
             GpuInternalError::new(data.message.clone()),
             ec,
         ),
@@ -156,10 +161,13 @@ pub(crate) fn abort_error(ec: &mut dyn ExecutionContext<Types>) -> JsValue {
 /// <https://www.w3.org/TR/webgpu/#gpupipelineerror>
 #[gc_struct]
 pub(crate) struct GpuPipelineError {
+    /// <https://webidl.spec.whatwg.org/#dom-domexception-message>
     #[ignore_trace]
     message: String,
+    /// <https://webidl.spec.whatwg.org/#dom-domexception-name>
     #[ignore_trace]
     name: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpupipelineerror-reason>
     #[ignore_trace]
     reason: String,
 }

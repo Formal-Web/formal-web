@@ -2,6 +2,7 @@ type JsValue = <crate::js::Types as JsTypes>::JsValue;
 type Types = crate::js::Types;
 
 use crate::html::{OffscreenCanvas, OffscreenCanvasContext};
+use crate::js::bindings::webgpu::canvas_context_value;
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
 use crate::webidl::enforce_range_unsigned_long_long;
 
@@ -157,13 +158,7 @@ fn get_context(
             })?;
             Ok(Types::value_from_object(reflector))
         }
-        Some(OffscreenCanvasContext::WebGpu(context)) => {
-            let reflector = context
-                .reflector
-                .clone()
-                .ok_or_else(|| ec.new_type_error("GPUCanvasContext has no reflector"))?;
-            Ok(Types::value_from_object(reflector))
-        }
+        Some(OffscreenCanvasContext::WebGpu(context)) => canvas_context_value(context, ec),
         None => Ok(ec.value_null()),
     }
 }

@@ -14,20 +14,22 @@ use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pipeline::GpuRenderPipeline;
 use crate::webgpu::send_call;
-use crate::webidl::bindings::create_interface_instance;
 
-type JsObject = <Types as JsTypes>::JsObject;
 
 pub(crate) struct BundleEncoderState {
+    /// The render commands recorded so far.
     pub(crate) operations: Vec<RenderOp>,
+    /// Whether `finish()` has already run on the encoder.
     pub(crate) finished: bool,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpurenderbundle>
 #[gc_struct]
 pub(crate) struct GpuRenderBundle {
+    /// The IPC handle for the backend render bundle object.
     #[ignore_trace]
     pub(crate) handle: ObjectHandle,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -50,14 +52,19 @@ impl GpuRenderBundle {
 /// <https://www.w3.org/TR/webgpu/#gpurenderbundleencoder>
 #[gc_struct]
 pub(crate) struct GpuRenderBundleEncoder {
+    /// The WebGPU client this encoder belongs to.
     #[ignore_trace]
     client: ClientId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
     #[ignore_trace]
     device: ObjectId,
+    /// The allocator for object ids created through this encoder.
     #[ignore_trace]
     next_object: Rc<Cell<usize>>,
+    /// The recorded render commands and finished flag.
     #[ignore_trace]
     state: Rc<RefCell<BundleEncoderState>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -115,6 +122,13 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let id = pipeline.handle.id();
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Let pipelineTargetsLayout be derive render targets layout from pipeline(pipeline.[[descriptor]]).
+        // Step 3 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 4 (Device timeline): Set this.[[pipeline]] to be pipeline.
+        // Note: record() checks the encoder has not finished; pipeline
+        // compatibility validation runs in the graphics process.
         self.record(ec, |ops| ops.push(RenderOp::SetPipeline(id)))
     }
 
@@ -127,6 +141,13 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let group = group.map(|group| group.handle.id());
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Let dynamicOffsetCount be 0 if bindGroup is null, or bindGroup.[[layout]].[[dynamicOffsetCount]] if not.
+        // Step 3 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+        // Step 4 (Device timeline): If bindGroup is null:
+        // Note: record() checks the encoder has not finished; dynamic-offset and
+        // binding validation run in the graphics process.
         self.record(ec, |ops| {
             ops.push(RenderOp::SetBindGroup {
                 index,
@@ -146,6 +167,14 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.map(|buffer| buffer.handle.id());
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Let bufferSize be 0 if buffer is null, or buffer.size if not.
+        // Step 3 (Device timeline): If size is missing, set size to max(0, bufferSize - offset).
+        // Step 4 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+        // Step 5 (Device timeline): If buffer is null:
+        // Note: record() checks the encoder has not finished; slot/range/buffer
+        // validation runs in the graphics process.
         self.record(ec, |ops| {
             ops.push(RenderOp::SetVertexBuffer {
                 slot,
@@ -166,6 +195,17 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If size is missing, set size to max(0, buffer.size - offset).
+        // Step 3 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 4 (Device timeline): Add buffer to [[usage scope]] with usage input.
+        // Step 5 (Device timeline): Set this.[[index_buffer]] to be buffer.
+        // Step 6 (Device timeline): Set this.[[index_format]] to be indexFormat.
+        // Step 7 (Device timeline): Set this.[[index_buffer_offset]] to be offset.
+        // Step 8 (Device timeline): Set this.[[index_buffer_size]] to be size.
+        // Note: record() checks the encoder has not finished; index-buffer
+        // validation runs in the graphics process.
         self.record(ec, |ops| {
             ops.push(RenderOp::SetIndexBuffer {
                 buffer,
@@ -185,6 +225,15 @@ impl GpuRenderBundleEncoder {
         first_instance: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): All of the requirements in the following steps must be met.
+        // Step 2.1 (Device timeline): It must be valid to draw with this.
+        // Step 3 (Device timeline): Increment this.[[drawCount]] by 1.
+        // Step 4 (Device timeline): Let bindingState be a snapshot of this’s current state.
+        // Step 5 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: record() checks the encoder has not finished; draw validation and
+        // drawCount tracking run in the graphics process.
         self.record(ec, |ops| {
             ops.push(RenderOp::Draw {
                 vertex_count,
@@ -205,6 +254,14 @@ impl GpuRenderBundleEncoder {
         first_instance: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Increment this.[[drawCount]] by 1.
+        // Step 4 (Device timeline): Let bindingState be a snapshot of this’s current state.
+        // Step 5 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: record() checks the encoder has not finished; draw validation and
+        // drawCount tracking run in the graphics process.
         self.record(ec, |ops| {
             ops.push(RenderOp::DrawIndexed {
                 index_count,
@@ -224,6 +281,15 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Add indirectBuffer to [[usage scope]] with usage input.
+        // Step 4 (Device timeline): Increment this.[[drawCount]] by 1.
+        // Step 5 (Device timeline): Let bindingState be a snapshot of this’s current state.
+        // Step 6 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: record() checks the encoder has not finished; indirect-buffer
+        // validation and drawCount tracking run in the graphics process.
         self.record(ec, |ops| {
             ops.push(RenderOp::DrawIndirect { buffer, offset })
         })
@@ -237,6 +303,15 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
+        // Step 3 (Device timeline): Add indirectBuffer to [[usage scope]] with usage input.
+        // Step 4 (Device timeline): Increment this.[[drawCount]] by 1.
+        // Step 5 (Device timeline): Let bindingState be a snapshot of this’s current state.
+        // Step 6 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
+        // Note: record() checks the encoder has not finished; indirect-buffer
+        // validation and drawCount tracking run in the graphics process.
         self.record(ec, |ops| {
             ops.push(RenderOp::DrawIndexedIndirect { buffer, offset })
         })
@@ -248,6 +323,10 @@ impl GpuRenderBundleEncoder {
         label: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): Push groupLabel onto this.[[debug_group_stack]].
+        // Note: only the finished-state check is tracked; the label stack is not.
         let state = self.state.borrow();
         if state.finished {
             drop(state);
@@ -269,6 +348,11 @@ impl GpuRenderBundleEncoder {
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        // Step 2 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+        // Step 3 (Device timeline): Pop an entry off of this.[[debug_group_stack]].
+        // Note: only the finished-state check is tracked; the label stack is not.
         let state = self.state.borrow();
         if state.finished {
             drop(state);
@@ -291,6 +375,8 @@ impl GpuRenderBundleEncoder {
         label: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
         let state = self.state.borrow();
         if state.finished {
             drop(state);
@@ -312,7 +398,10 @@ impl GpuRenderBundleEncoder {
         &self,
         descriptor_label: String,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuRenderBundle, Types> {
+        // Step 1 (Content timeline): Let renderBundle be a new GPURenderBundle.
+        // Step 2 (Content timeline): Issue the finish steps on the Device timeline of this.[[device]].
+        // Step 1 (Device timeline): Let validationSucceeded be true if all of the following requirements are met, and false otherwise.
         let operations = {
             let mut state = self.state.borrow_mut();
             if state.finished {
@@ -327,6 +416,7 @@ impl GpuRenderBundleEncoder {
                 )?;
                 Vec::new()
             } else {
+                // Step 2 (Device timeline): Set this.[[state]] to "ended".
                 state.finished = true;
                 std::mem::take(&mut state.operations)
             }
@@ -341,6 +431,13 @@ impl GpuRenderBundleEncoder {
         } else {
             descriptor_label
         };
+        // Step 3 (Device timeline): If validationSucceeded is false, then: Generate a validation error. Return an invalidated GPURenderBundle.
+        // Step 4 (Device timeline): Set renderBundle.[[command_list]] to this.[[commands]].
+        // Step 5 (Device timeline): Set renderBundle.[[used_bind_groups]] to this.[[used_bind_groups]].
+        // Step 6 (Device timeline): Set renderBundle.[[usage scope]] to this.[[usage scope]].
+        // Step 7 (Device timeline): Set renderBundle.[[drawCount]] to this.[[drawCount]].
+        // Note: an already-finished encoder reports a validation error; the
+        // graphics process stores the recorded command list.
         send_call(
             ec,
             self.client,
@@ -350,7 +447,7 @@ impl GpuRenderBundleEncoder {
                 operations,
             },
         )?;
-        let bundle = GpuRenderBundle::new(handle, label);
-        create_interface_instance::<Types, GpuRenderBundle>(bundle, ec)
+        // Step 3 (Content timeline): Return renderBundle.
+        Ok(GpuRenderBundle::new(handle, label))
     }
 }

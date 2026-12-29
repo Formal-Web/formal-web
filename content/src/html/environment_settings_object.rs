@@ -188,6 +188,8 @@ pub struct EnvironmentSettingsObject {
     /// <https://html.spec.whatwg.org/#concept-settings-object-time-origin>
     pub time_origin: Instant,
 
+    /// Dynamic `import()` requests the engine's host hook captured for the
+    /// content task loop.
     dynamic_import_requests: Rc<RefCell<Vec<DynamicImportRequest>>>,
 }
 

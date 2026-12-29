@@ -90,6 +90,14 @@ export function renderAlgorithmSteps($, $orderedList, parentNumber, links) {
   return lines;
 }
 
+/** The display label for a WebGPU `data-timeline` attribute value. */
+export function timelineLabel(value) {
+  const timeline = (value || "").trim().toLowerCase();
+  if (timeline === "const") return "Timeline-agnostic";
+  if (timeline.endsWith(" timeline")) return `${timeline[0].toUpperCase()}${timeline.slice(1)}`;
+  return `${timeline[0].toUpperCase()}${timeline.slice(1)} timeline`;
+}
+
 /** Render a `div[data-algorithm]` or `ol.algorithm` container. */
 export function renderAlgorithmContainer($, $algorithm, links) {
   const algorithmTag = ($algorithm.prop("tagName") || "").toLowerCase();
@@ -105,10 +113,23 @@ export function renderAlgorithmContainer($, $algorithm, links) {
     const $orderedList = $algorithm.children("ol").first();
     const header = $paragraph.length ? $paragraph.text().trim() : "";
     if (header) output += `\n${header}`;
+    const ownTimeline = $algorithm.attr("data-timeline");
     if ($orderedList.length) {
+      if (ownTimeline) output += `\n${timelineLabel(ownTimeline)} steps:`;
       const steps = renderAlgorithmSteps($, $orderedList, "", links);
       if (steps.length) output += `\n${steps.join("\n")}`;
     }
+    // WebGPU splits an algorithm's steps across timeline blocks, each with
+    // its own <ol> whose numbering restarts at 1.
+    $algorithm.children("div[data-timeline]").each((_index, block) => {
+      const $block = $(block);
+      const timeline = $block.attr("data-timeline");
+      const $blockList = $block.children("ol").first();
+      if (!$blockList.length) return;
+      output += `\n${timelineLabel(timeline)} steps:`;
+      const steps = renderAlgorithmSteps($, $blockList, "", links);
+      if (steps.length) output += `\n${steps.join("\n")}`;
+    });
   } else {
     // ol.algorithm — the list itself contains the steps
     const steps = renderAlgorithmSteps($, $algorithm, "", links);
@@ -141,17 +162,7 @@ export function walkSiblingContent($, startElement, links, stopAtLevel) {
     mergeLinks(links, collectLinks($, element));
 
     if (tag === "div" && element.attr("data-algorithm") !== undefined) {
-      // Render algorithm box with full recursive step numbering.
-      const algorithmName = element.attr("data-algorithm") || "(unnamed)";
-      const $paragraph = element.children("p").first();
-      const $orderedList = element.children("ol").first();
-      const header = $paragraph.length ? $paragraph.text().trim() : "";
-      let algorithmBlock = `\n── Algorithm: ${algorithmName} ──\n${header}`;
-      if ($orderedList.length) {
-        const steps = renderAlgorithmSteps($, $orderedList, "", links);
-        algorithmBlock += `\n${steps.join("\n")}`;
-      }
-      parts.push(algorithmBlock);
+      parts.push(`\n${renderAlgorithmContainer($, element, links)}`);
     } else {
       const text = element.text().trim();
       if (text) parts.push(text);

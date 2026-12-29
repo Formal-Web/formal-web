@@ -256,12 +256,18 @@ pub struct CompositorVideoFrame {
 /// presentation, or a macOS shared presentation surface.
 #[derive(Clone)]
 pub enum CanvasFrameContent {
+    /// A recorded 2D canvas scene.
     Scene(RecordedScene),
+    /// A captured CPU presentation of the canvas.
     Pixels {
+        /// The presented width in pixels.
         width: u32,
+        /// The presented height in pixels.
         height: u32,
+        /// The presented pixel bytes.
         bytes: std::sync::Arc<[u8]>,
     },
+    /// A macOS shared presentation surface.
     #[cfg(target_os = "macos")]
     DirectSurface(SurfacePayload),
 }

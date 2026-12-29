@@ -5,6 +5,7 @@ use js_engine::gc_struct;
 /// <https://w3c.github.io/hr-time/#dom-performance>
 #[gc_struct]
 pub(crate) struct Performance {
+    /// The time origin `now()` measures elapsed time from.
     #[ignore_trace]
     time_origin: Instant,
 }

@@ -132,7 +132,5 @@ pub(crate) fn get_gpu(
     _: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    with_navigator(this, ec, |navigator, ec| {
-        Ok(Types::value_from_object(navigator.gpu(ec)?))
-    })
+    with_navigator(this, ec, |navigator, ec| navigator.gpu(ec))
 }

@@ -31,7 +31,9 @@ pub(crate) enum CanvasContextMode {
 /// The context returned by HTMLCanvasElement.getContext.
 #[derive(Clone)]
 pub(crate) enum CanvasContext {
+    /// A `CanvasRenderingContext2D`.
     Context2D(CanvasRenderingContext2D),
+    /// A `GPUCanvasContext`.
     WebGpu(GpuCanvasContext),
 }
 
@@ -212,13 +214,8 @@ impl HTMLCanvasElement {
                 .document_id()
                 .ok_or_else(|| ec.new_type_error("canvas element has no associated document"))
         })?;
-        let domain =
+        let context =
             GpuCanvasContext::new_html(canvas_id, self.html_element.clone(), document_id, ec);
-        let object = create_interface_instance::<Types, GpuCanvasContext>(domain, ec)?;
-        let context = ec
-            .with_object_any(&object)
-            .and_then(|data| data.downcast_ref::<GpuCanvasContext>().cloned())
-            .ok_or_else(|| ec.new_type_error("GPUCanvasContext object has no platform data"))?;
         // Step 2: Set context.canvas to canvas.
         // Step 3: Replace the drawing buffer of context.
         self.register_canvas_with_graphics(canvas_id, ec)?;

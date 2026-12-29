@@ -6,34 +6,36 @@ use ipc_messages::graphics::GraphicsCommand;
 use ipc_messages::webgpu::{
     Call, CanvasAlphaMode, CanvasPresentationData, ClientId, ObjectId, WebGpuCommand,
 };
-use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 use wgpu_types::{Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages};
 
 use crate::html::{GlobalScopeKind, HTMLElement, OffscreenCanvas, canvas_dimensions_from_element};
 use crate::js::Types;
-use crate::js::platform_objects::{resolve_element_object, with_global_scope};
+use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::send_call;
 use crate::webgpu::texture::GpuTexture;
-use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::dom_exception::invalid_state_error_value;
 
-type JsObject = <Types as JsTypes>::JsObject;
 
 /// The canvas a ``GPUCanvasContext`` is bound to.
 #[derive(Clone)]
 pub(crate) enum CanvasOwner {
+    /// An `HTMLCanvasElement` canvas.
     Html(HTMLElement),
+    /// An `OffscreenCanvas` canvas.
     Offscreen(OffscreenCanvas),
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpucanvasconfiguration>
 #[derive(Clone)]
 pub(crate) struct CanvasConfiguration {
+    /// The label for the canvas texture created from this configuration.
     pub label: String,
+    /// The WebGPU client that owns the configured device.
     pub client: ClientId,
     /// <https://www.w3.org/TR/webgpu/#dom-gpucanvasconfiguration-device>
     pub device: ObjectId,
+    /// The allocator for object ids created for the canvas texture.
     pub next_object: Rc<Cell<usize>>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpucanvasconfiguration-format>
     pub format: TextureFormat,
@@ -47,31 +49,36 @@ pub(crate) struct CanvasConfiguration {
 
 #[derive(Clone)]
 pub(crate) struct CurrentCanvasTexture {
-    pub texture: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-currenttexture-slot>
+    pub texture: GpuTexture,
+    /// The presentation sequence number this texture belongs to.
     pub presentation: u64,
 }
 
 pub(crate) struct GpuCanvasState {
+    /// The canvas this context presents into.
     pub canvas_id: CanvasId,
+    /// The document the presented texture belongs to.
     pub document_id: DocumentId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-configuration-slot>
     pub configuration: Option<CanvasConfiguration>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-currenttexture-slot>
     pub current_texture: Option<CurrentCanvasTexture>,
+    /// The next presentation sequence number to assign.
     pub next_presentation: u64,
+    /// The current texture generation; incremented when it is expired.
     pub next_generation: u64,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpucanvascontext>
 #[gc_struct]
 pub(crate) struct GpuCanvasContext {
-    /// The JS object implementing this interface, set by the Web IDL layer.
-    pub(crate) reflector: Option<JsObject>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-canvas>
     #[ignore_trace]
     owner: CanvasOwner,
+    /// The canvas configuration and current texture state.
     #[ignore_trace]
     pub(crate) state: Rc<RefCell<GpuCanvasState>>,
-    current_texture_object: GcCell<Option<JsObject>>,
-    #[ignore_trace]
-    current_texture_id: Rc<RefCell<Option<ObjectId>>>,
 }
 
 impl GpuCanvasContext {
@@ -91,11 +98,8 @@ impl GpuCanvasContext {
         }));
         register_canvas_state(&state, ec);
         Self {
-            reflector: None,
             owner: CanvasOwner::Html(html_element),
             state,
-            current_texture_object: gc_cell_new(None, ec),
-            current_texture_id: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -115,11 +119,8 @@ impl GpuCanvasContext {
         }));
         register_canvas_state(&state, ec);
         Self {
-            reflector: None,
             owner: CanvasOwner::Offscreen(offscreen),
             state,
-            current_texture_object: gc_cell_new(None, ec),
-            current_texture_id: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -141,14 +142,20 @@ impl GpuCanvasContext {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1: Let device be configuration.device.
-        // Step 2: If configuration.format is not a supported context format,
-        // throw a TypeError.
-        // Note: format validation happens in the binding before the descriptor
-        // is built.
-        // Step 3: [SameObject] is not required for configure.
-        // Note: the configuration is stored on the context; the drawing buffer
-        // is created when getCurrentTexture first runs.
-        // Step 7: If this.[[configuration]] is not null, expire the current texture.
+        // Step 2: ? Validate texture format required features of configuration.format with device.[[device]].
+        // Step 3: ? Validate texture format required features of each element of configuration.viewFormats with device.[[device]].
+        // Step 4: If Supported context formats does not contain configuration.format, throw a TypeError.
+        // Step 5: If configuration.usage includes the TRANSIENT_ATTACHMENT bit, throw a TypeError.
+        // Step 6: Let descriptor be the GPUTextureDescriptor for the canvas and configuration(this.canvas, configuration).
+        // Note: steps 1-5 run while the binding converts the descriptor and
+        // before this function is called; step 6's descriptor is built on each
+        // get_current_texture() call instead of being stored.
+        // Step 7: Set this.[[configuration]] to configuration.
+        // Step 8: Set this.[[textureDescriptor]] to descriptor.
+        // Step 9: Replace the drawing buffer of this.
+        // Step 10: Issue the subsequent steps on the Device timeline of device.
+        // Note: the device-timeline descriptor validation runs when the canvas
+        // texture is created in get_current_texture.
         let mut state = self.state.borrow_mut();
         state.current_texture = None;
         state.next_generation += 1;
@@ -160,10 +167,11 @@ impl GpuCanvasContext {
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-unconfigure>
     pub(crate) fn unconfigure(&self) {
-        // The unconfigure() method steps are:
-        // 1. If this.[[configuration]] is null, return.
-        // 2. Expire the current texture.
-        // 3. Set this.[[configuration]] to null.
+        // Step 1: Set this.[[configuration]] to null.
+        // Step 2: Set this.[[textureDescriptor]] to null.
+        // Step 3: Replace the drawing buffer of this.
+        // Note: textureDescriptor is not stored; clearing the current texture
+        // replaces the drawing buffer.
         let mut state = self.state.borrow_mut();
         if state.configuration.is_none() {
             return;
@@ -175,7 +183,8 @@ impl GpuCanvasContext {
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-getconfiguration>
     pub(crate) fn configuration(&self) -> Option<CanvasConfiguration> {
-        // The getConfiguration() method steps are to return a copy of this.[[configuration]].
+        // Step 1: Let configuration be a copy of this.[[configuration]].
+        // Step 2: Return configuration.
         self.state.borrow().configuration.clone()
     }
 
@@ -183,28 +192,34 @@ impl GpuCanvasContext {
     pub(crate) fn get_current_texture(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<JsObject, Types> {
+    ) -> Completion<GpuTexture, Types> {
         let (configuration, existing, dimensions) = {
             let state = self.state.borrow();
             let Some(configuration) = state.configuration.clone() else {
                 return Err(invalid_state_error_value(ec));
             };
+            let existing = state
+                .current_texture
+                .as_ref()
+                .map(|current| current.texture.clone())
+                .filter(|texture| !texture.is_destroyed());
             (
                 configuration,
-                state.current_texture.clone(),
+                existing,
                 self.dimensions(),
             )
         };
-        // Step 1: If this.[[configuration]] is null, throw an InvalidStateError.
-        // Step 2: Let texture be this.[[currentTexture]].
-        if let Some(existing) = existing
-            && *self.current_texture_id.borrow() == Some(existing.texture)
-            && let Some(object) = self.current_texture_object.get(ec)
-        {
-            return Ok(object);
+        // Step 1: If this.[[configuration]] is null, throw an InvalidStateError and return.
+        // Step 2: Assert this.[[textureDescriptor]] is not null.
+        // Step 3: Let device be this.[[configuration]].device.
+        // Note: the texture descriptor is built on demand below; the device id
+        // lives in the configuration.
+        if let Some(existing) = existing {
+            return Ok(existing);
         }
-        // Step 3: If texture is null or texture.[[texture]] is destroyed or
-        // expired, create a new texture.
+        // Step 4: If this.[[currentTexture]] is null:
+        // Step 4.1: Replace the drawing buffer of this.
+        // Step 4.2: Set this.[[currentTexture]] to the result of calling device.createTexture() with this.[[textureDescriptor]], except with the GPUTexture’s underlying storage pointing to this.[[drawingBuffer]].
         let texture_id = ObjectId(configuration.next_object.get());
         configuration.next_object.set(texture_id.0 + 1);
         let (width, height) = (dimensions.0.max(1), dimensions.1.max(1));
@@ -222,18 +237,6 @@ impl GpuCanvasContext {
             usage: configuration.usage,
             view_formats: configuration.view_formats.clone(),
         };
-        let (presentation, generation) = {
-            let mut state = self.state.borrow_mut();
-            let presentation = state.next_presentation;
-            state.next_presentation += 1;
-            let generation = state.next_generation;
-            state.current_texture = Some(CurrentCanvasTexture {
-                texture: texture_id,
-                presentation,
-            });
-            (presentation, generation)
-        };
-        let _ = generation;
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(texture_id))
         })?;
@@ -263,13 +266,21 @@ impl GpuCanvasContext {
             handle,
             &descriptor,
         );
-        let object = create_interface_instance::<Types, GpuTexture>(texture, ec)?;
-        self.current_texture_object.set(Some(object.clone()), ec);
-        *self.current_texture_id.borrow_mut() = Some(texture_id);
-        let _ = presentation;
-        // Step 4: Return texture.
+        {
+            let mut state = self.state.borrow_mut();
+            let presentation = state.next_presentation;
+            state.next_presentation += 1;
+            state.current_texture = Some(CurrentCanvasTexture {
+                texture: texture.clone(),
+                presentation,
+            });
+        }
+        // Step 5: Optionally, queue an automatic expiry task with device device and the following steps: Expire the current texture of this.
+        // Note: canvas updates expire the texture through
+        // expire_current_texture.
+        // Step 6: Return this.[[currentTexture]].
         request_rendering_update(ec)?;
-        Ok(object)
+        Ok(texture)
     }
 
     pub(crate) fn expire_current_texture(&self) {
@@ -322,7 +333,7 @@ pub(crate) fn take_presentations(
                     state.document_id,
                     state.canvas_id,
                     current.presentation,
-                    current.texture,
+                    current.texture.handle.id(),
                 ));
             }
         }
@@ -383,18 +394,4 @@ pub(crate) fn present_worker_canvases(
 ) -> Completion<(), Types> {
     let _ = take_presentations(ec)?;
     Ok(())
-}
-
-/// A helper used by the bindings to expose the context's canvas object.
-pub(crate) fn canvas_object(
-    owner: &CanvasOwner,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<Option<JsObject>, Types> {
-    match owner {
-        CanvasOwner::Html(element) => {
-            let object = resolve_element_object(element.element.node.node_id, ec)?;
-            Ok(Some(object))
-        }
-        CanvasOwner::Offscreen(canvas) => Ok(canvas.reflector.clone()),
-    }
 }

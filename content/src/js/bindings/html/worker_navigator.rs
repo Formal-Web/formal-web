@@ -149,7 +149,5 @@ fn get_worker_gpu(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    with_worker_navigator_ref(this, ec, |navigator, ec| {
-        Ok(Types::value_from_object(navigator.gpu(ec)?))
-    })
+    with_worker_navigator_ref(this, ec, |navigator, ec| navigator.gpu(ec))
 }

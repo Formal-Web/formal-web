@@ -1265,7 +1265,9 @@ pub fn deserialize_scene_from_slice(scene_bytes: &[u8]) -> Result<RecordedScene,
 /// A canvas presentation the paint frame's render cycle expects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaintCanvasPresentation {
+    /// The canvas whose presentation the frame expects.
     pub canvas_id: CanvasId,
+    /// The presentation sequence number the frame expects.
     pub presentation: u64,
 }
 

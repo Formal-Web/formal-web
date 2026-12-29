@@ -46,8 +46,8 @@ impl Navigator {
     pub(crate) fn gpu(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<<Types as JsTypes>::JsObject, Types> {
-        crate::webgpu::gpu::gpu_object(ec)
+    ) -> Completion<<Types as JsTypes>::JsValue, Types> {
+        crate::webgpu::gpu::gpu(ec)
     }
 
     /// <https://html.spec.whatwg.org/#dom-navigator-hardwareconcurrency>

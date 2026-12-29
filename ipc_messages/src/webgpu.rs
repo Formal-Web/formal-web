@@ -6,38 +6,37 @@ use ipc::{IpcSender, SharedBytes};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wgpu_types::{
-    AdapterInfo, AddressMode, BindGroupLayoutEntry, BufferDescriptor, ColorTargetState,
-    CompareFunction, DepthStencilState, DeviceDescriptor as WgpuDeviceDescriptor, Extent3d,
-    Features, FilterMode, IndexFormat, Limits, MipmapFilterMode, MultisampleState, PrimitiveState,
-    QuerySetDescriptor, SamplerDescriptor, TexelCopyBufferInfo, TexelCopyTextureInfo,
-    TextureDescriptor, TextureFormat, TextureViewDescriptor, VertexAttribute, VertexStepMode,
+    AdapterInfo, AddressMode, BindGroupLayoutEntry, BufferDescriptor, Color, ColorTargetState,
+    CompareFunction, DepthStencilState, DeviceDescriptor as WgpuDeviceDescriptor, DeviceLostReason,
+    Extent3d, FeatureLevel, Features, FilterMode, IndexFormat, Limits, LoadOp, MipmapFilterMode,
+    MultisampleState, PowerPreference, PrimitiveState, QuerySetDescriptor, SamplerDescriptor,
+    StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDescriptor,
+    TextureFormat, TextureViewDescriptor, VertexAttribute, VertexFormat, VertexStepMode,
+    BlendFactor, BlendOperation,
 };
 
 /// <https://www.w3.org/TR/webgpu/#gpu-interface>
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClientId {
+    /// Identifies the event loop that owns the WebGPU client.
     pub event_loop: EventLoopId,
+    /// Distinguishes multiple clients created on the same event loop.
     pub uuid: Uuid,
 }
 
+/// Identifies a WebGPU object in the graphics process's object table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ObjectId(pub usize);
 
+/// Identifies an asynchronous WebGPU request awaiting a reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RequestId(pub usize);
-
-/// <https://www.w3.org/TR/webgpu/#enumdef-gpupowerpreference>
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PowerPreference {
-    LowPower,
-    HighPerformance,
-}
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpurequestadapteroptions>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterOptions {
     /// <https://www.w3.org/TR/webgpu/#dom-gpurequestadapteroptions-featurelevel>
-    pub feature_level: String,
+    pub feature_level: Option<FeatureLevel>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurequestadapteroptions-powerpreference>
     pub power_preference: Option<PowerPreference>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurequestadapteroptions-forcefallbackadapter>
@@ -49,9 +48,14 @@ pub struct AdapterOptions {
 /// <https://www.w3.org/TR/webgpu/#gpuadapterinfo>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterReply {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-features>
     pub features: Features,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-limits>
     pub limits: Limits,
+    /// Information about the adapter backing `GPUAdapter.info` and
+    /// `GPUDevice.adapterInfo`.
     pub info: AdapterInfo,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuadapterinfo-isfallbackadapter>
     pub is_fallback_adapter: bool,
 }
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpubindgrouplayoutdescriptor>
@@ -61,6 +65,7 @@ pub struct BindGroupLayoutDescriptor {
     pub label: String,
     /// <https://www.w3.org/TR/webgpu/#dom-gpubindgrouplayoutdescriptor-entries>
     pub entries: Vec<BindGroupLayoutEntry>,
+    /// The validation error the backend reported for the descriptor, if any.
     pub validation_error: Option<String>,
 }
 
@@ -156,13 +161,20 @@ pub struct RenderPipelineDescriptor {
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpubindgroupentry>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BindGroupResourceDescriptor {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubindgroupentry-resource>
     Buffer {
+        /// <https://www.w3.org/TR/webgpu/#dom-gpubufferbinding-buffer>
         buffer: ObjectId,
+        /// <https://www.w3.org/TR/webgpu/#dom-gpubufferbinding-offset>
         offset: u64,
+        /// <https://www.w3.org/TR/webgpu/#dom-gpubufferbinding-size>
         size: Option<u64>,
     },
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubindgroupentry-resource>
     Sampler(ObjectId),
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubindgroupentry-resource>
     Texture(ObjectId),
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubindgroupentry-resource>
     TextureView(ObjectId),
 }
 
@@ -185,42 +197,32 @@ pub struct BindGroupDescriptor {
     pub entries: Vec<BindGroupEntryDescriptor>,
 }
 
-/// Wire encoding of the GPUMapMode flags for a mapped buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BufferMapMode {
-    Read,
-    Write,
-}
-
+/// A compute pass command in the wire command batch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeOp {
     SetPipeline(ObjectId),
     SetBindGroup {
+        /// The bind group index.
         index: u32,
+        /// The backend bind group object id.
         group: Option<ObjectId>,
+        /// The dynamic byte offsets for the bind group buffer bindings.
         offsets: Vec<u32>,
     },
     Dispatch {
+        /// The X component.
         x: u32,
+        /// The Y component.
         y: u32,
+        /// The Z component.
         z: u32,
     },
     DispatchIndirect {
+        /// The backend buffer object id.
         buffer: ObjectId,
+        /// The byte offset within the buffer.
         offset: u64,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RenderLoadOp {
-    Load,
-    Clear,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RenderStoreOp {
-    Store,
-    Discard,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpasscolorattachment>
@@ -233,11 +235,11 @@ pub struct ColorAttachmentData {
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasscolorattachment-depthslice>
     pub depth_slice: Option<u32>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasscolorattachment-clearvalue>
-    pub clear_value: [f64; 4],
+    pub clear_value: Color,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasscolorattachment-loadop>
-    pub load_op: RenderLoadOp,
+    pub load_op: LoadOp<()>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasscolorattachment-storeop>
-    pub store_op: RenderStoreOp,
+    pub store_op: StoreOp,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpassdepthstencilattachment>
@@ -248,15 +250,15 @@ pub struct DepthStencilAttachmentData {
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-depthclearvalue>
     pub depth_clear_value: f32,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-depthloadop>
-    pub depth_load_op: Option<RenderLoadOp>,
+    pub depth_load_op: Option<LoadOp<()>>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-depthstoreop>
-    pub depth_store_op: Option<RenderStoreOp>,
+    pub depth_store_op: Option<StoreOp>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-stencilclearvalue>
     pub stencil_clear_value: u32,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-stencilloadop>
-    pub stencil_load_op: Option<RenderLoadOp>,
+    pub stencil_load_op: Option<LoadOp<()>>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-stencilstoreop>
-    pub stencil_store_op: Option<RenderStoreOp>,
+    pub stencil_store_op: Option<StoreOp>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-depthreadonly>
     pub depth_read_only: bool,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-stencilreadonly>
@@ -288,59 +290,94 @@ pub struct RenderPassDescriptorData {
     pub timestamp_writes: Option<RenderPassTimestampWritesData>,
 }
 
+/// A render pass command in the wire command batch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RenderOp {
     SetPipeline(ObjectId),
     SetBindGroup {
+        /// The bind group index.
         index: u32,
+        /// The backend bind group object id.
         group: Option<ObjectId>,
+        /// The dynamic byte offsets for the bind group buffer bindings.
         offsets: Vec<u32>,
     },
     SetVertexBuffer {
+        /// The vertex buffer slot.
         slot: u32,
+        /// The backend buffer object id.
         buffer: Option<ObjectId>,
+        /// The byte offset within the buffer.
         offset: u64,
+        /// The byte length of the range.
         size: Option<u64>,
     },
     SetIndexBuffer {
+        /// The backend buffer object id.
         buffer: ObjectId,
+        /// The index format.
         format: IndexFormat,
+        /// The byte offset within the buffer.
         offset: u64,
+        /// The byte length of the range.
         size: Option<u64>,
     },
     Draw {
+        /// The vertex count.
         vertex_count: u32,
+        /// The instance count.
         instance_count: u32,
+        /// The first vertex index.
         first_vertex: u32,
+        /// The first instance index.
         first_instance: u32,
     },
     DrawIndexed {
+        /// The index count.
         index_count: u32,
+        /// The instance count.
         instance_count: u32,
+        /// The first index.
         first_index: u32,
+        /// The base vertex added to each index.
         base_vertex: i32,
+        /// The first instance index.
         first_instance: u32,
     },
     DrawIndirect {
+        /// The backend buffer object id.
         buffer: ObjectId,
+        /// The byte offset within the buffer.
         offset: u64,
     },
     DrawIndexedIndirect {
+        /// The backend buffer object id.
         buffer: ObjectId,
+        /// The byte offset within the buffer.
         offset: u64,
     },
     SetViewport {
+        /// The X component.
         x: f32,
+        /// The Y component.
         y: f32,
+        /// The width in pixels.
         width: f32,
+        /// The height in pixels.
         height: f32,
+        /// The minimum depth value.
         min_depth: f32,
+        /// The maximum depth value.
         max_depth: f32,
     },
     SetScissorRect {
+        /// The X component.
         x: u32,
+        /// The Y component.
         y: u32,
+        /// The width in pixels.
         width: u32,
+        /// The height in pixels.
         height: u32,
     },
     SetBlendConstant([f64; 4]),
@@ -349,45 +386,70 @@ pub enum RenderOp {
     EndOcclusionQuery,
     ExecuteBundle(ObjectId),
 }
+/// A command-encoder operation in the wire command batch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EncoderOp {
     ComputePass(Vec<ComputeOp>),
     RenderPass {
+        /// The descriptor carried by the operation.
         descriptor: RenderPassDescriptorData,
+        /// The operations recorded in the pass.
         operations: Vec<RenderOp>,
     },
     CopyBufferToBuffer {
+        /// The source object id.
         source: ObjectId,
+        /// The source byte offset.
         source_offset: u64,
+        /// The destination object id.
         destination: ObjectId,
+        /// The destination byte offset.
         destination_offset: u64,
+        /// The byte length of the range.
         size: u64,
     },
     CopyBufferToTexture {
+        /// The source object id.
         source: TexelCopyBufferInfo<ObjectId>,
+        /// The destination object id.
         destination: TexelCopyTextureInfo<ObjectId>,
+        /// The copy extent.
         copy_size: Extent3d,
     },
     CopyTextureToBuffer {
+        /// The source object id.
         source: TexelCopyTextureInfo<ObjectId>,
+        /// The destination object id.
         destination: TexelCopyBufferInfo<ObjectId>,
+        /// The copy extent.
         copy_size: Extent3d,
     },
     CopyTextureToTexture {
+        /// The source object id.
         source: TexelCopyTextureInfo<ObjectId>,
+        /// The destination object id.
         destination: TexelCopyTextureInfo<ObjectId>,
+        /// The copy extent.
         copy_size: Extent3d,
     },
     ClearBuffer {
+        /// The backend buffer object id.
         buffer: ObjectId,
+        /// The byte offset within the buffer.
         offset: u64,
+        /// The byte length of the range.
         size: Option<u64>,
     },
     ResolveQuerySet {
+        /// The backend query set object id.
         query_set: ObjectId,
+        /// The first query index to resolve.
         first_query: u32,
+        /// The number of queries to resolve.
         query_count: u32,
+        /// The destination object id.
         destination: ObjectId,
+        /// The destination byte offset.
         destination_offset: u64,
     },
 }
@@ -395,16 +457,22 @@ pub enum EncoderOp {
 /// <https://www.w3.org/TR/webgpu/#gpucanvasalphamode>
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CanvasAlphaMode {
+    /// The canvas alpha mode `opaque`.
     Opaque,
+    /// The canvas alpha mode `premultiplied`.
     Premultiplied,
+    /// The canvas alpha mode `unpremultiplied`.
     Unpremultiplied,
 }
 
-/// One canvas presentation in the ``Present`` command.
+/// One canvas presentation in the `Present` command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanvasPresentationData {
+    /// The canvas whose texture is presented.
     pub canvas_id: crate::content::CanvasId,
+    /// The backend canvas texture object id.
     pub texture: ObjectId,
+    /// The presentation sequence number identifying this texture.
     pub presentation: u64,
 }
 
@@ -427,15 +495,10 @@ pub enum GpuErrorKind {
 /// <https://www.w3.org/TR/webgpu/#gpuerror>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuErrorData {
+    /// The `GPUError` subtype this error becomes.
     pub kind: GpuErrorKind,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuerror-message>
     pub message: String,
-}
-
-/// <https://www.w3.org/TR/webgpu/#enumdef-gpudevicelostreason>
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DeviceLostReason {
-    Unknown,
-    Destroyed,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpucompilationinfo>
@@ -457,230 +520,351 @@ pub struct CompilationMessageData {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompilationMessageKind {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessagetype-error>
     Error,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessagetype-warning>
     Warning,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessagetype-info>
     Info,
 }
 
+/// A WebGPU call sent from content to the graphics process.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Call {
     RequestAdapter {
+        /// The request id this message answers.
         request: RequestId,
+        /// The backend adapter object id.
         adapter: ObjectId,
+        /// The `options` field.
         options: AdapterOptions,
     },
     RequestDevice {
+        /// The request id this message answers.
         request: RequestId,
+        /// The backend adapter object id.
         adapter: ObjectId,
+        /// The `device` field.
         device: ObjectId,
+        /// The `queue` field.
         queue: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: Box<WgpuDeviceDescriptor<String>>,
     },
     CreateBuffer {
+        /// The `device` field.
         device: ObjectId,
+        /// The backend buffer object id.
         buffer: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: BufferDescriptor<String>,
+        /// The `invalid_usage` field.
         invalid_usage: bool,
     },
     DestroyBuffer {
+        /// The backend buffer object id.
         buffer: ObjectId,
     },
     MapAsync {
+        /// The backend buffer object id.
         buffer: ObjectId,
+        /// The request id this message answers.
         request: RequestId,
+        /// The `mode_flags` field.
         mode_flags: u32,
+        /// The byte offset within the buffer.
         offset: u64,
+        /// The byte length of the range.
         size: u64,
     },
     Unmap {
+        /// The backend buffer object id.
         buffer: ObjectId,
+        /// The `data_shmem_key` field.
         data_shmem_key: Option<usize>,
+        /// The `data_len` field.
         data_len: usize,
     },
     WriteBuffer {
+        /// The `queue` field.
         queue: ObjectId,
+        /// The backend buffer object id.
         buffer: ObjectId,
+        /// The byte offset within the buffer.
         offset: u64,
+        /// The `data_shmem_key` field.
         data_shmem_key: usize,
+        /// The `data_len` field.
         data_len: usize,
     },
     CreateShaderModule {
+        /// The `device` field.
         device: ObjectId,
+        /// The `module` field.
         module: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: ShaderModuleDescriptor,
     },
     GetCompilationInfo {
+        /// The `module` field.
         module: ObjectId,
+        /// The request id this message answers.
         request: RequestId,
     },
     CreateComputePipeline {
+        /// The `device` field.
         device: ObjectId,
+        /// The `pipeline` field.
         pipeline: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: ComputePipelineDescriptor,
     },
     CreateComputePipelineAsync {
+        /// The `device` field.
         device: ObjectId,
+        /// The `pipeline` field.
         pipeline: ObjectId,
+        /// The request id this message answers.
         request: RequestId,
+        /// The descriptor carried by the operation.
         descriptor: ComputePipelineDescriptor,
     },
     GetBindGroupLayout {
+        /// The `device` field.
         device: ObjectId,
+        /// The `pipeline` field.
         pipeline: ObjectId,
+        /// The `layout` field.
         layout: ObjectId,
+        /// The bind group index.
         index: u32,
     },
     CreateBindGroup {
+        /// The `device` field.
         device: ObjectId,
+        /// The backend bind group object id.
         group: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: BindGroupDescriptor,
     },
     Finish {
+        /// The `device` field.
         device: ObjectId,
+        /// The `command_buffer` field.
         command_buffer: ObjectId,
+        /// The operations recorded in the pass.
         operations: Vec<EncoderOp>,
     },
     Submit {
+        /// The `queue` field.
         queue: ObjectId,
+        /// The `command_buffers` field.
         command_buffers: Vec<ObjectId>,
     },
     OnSubmittedWorkDone {
+        /// The `queue` field.
         queue: ObjectId,
+        /// The request id this message answers.
         request: RequestId,
     },
     PushErrorScope {
+        /// The `device` field.
         device: ObjectId,
+        /// The `filter` field.
         filter: ErrorFilter,
     },
     PopErrorScope {
+        /// The `device` field.
         device: ObjectId,
+        /// The request id this message answers.
         request: RequestId,
     },
     DestroyDevice {
+        /// The `device` field.
         device: ObjectId,
     },
     ReportValidationError {
+        /// The `device` field.
         device: ObjectId,
+        /// The `message` field.
         message: String,
     },
     CreateTexture {
+        /// The `device` field.
         device: ObjectId,
+        /// The `texture` field.
         texture: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
+        /// The `invalid_usage` field.
         invalid_usage: bool,
     },
     DestroyTexture {
+        /// The `texture` field.
         texture: ObjectId,
     },
     CreateTextureView {
+        /// The `device` field.
         device: ObjectId,
+        /// The `texture` field.
         texture: ObjectId,
+        /// The `view` field.
         view: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: TextureViewDescriptor<String>,
     },
     CreateSampler {
+        /// The `device` field.
         device: ObjectId,
+        /// The `sampler` field.
         sampler: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: SamplerDescriptor<String>,
     },
     CreateBindGroupLayout {
+        /// The `device` field.
         device: ObjectId,
+        /// The `layout` field.
         layout: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: BindGroupLayoutDescriptor,
     },
     CreatePipelineLayout {
+        /// The `device` field.
         device: ObjectId,
+        /// The `layout` field.
         layout: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: PipelineLayoutDescriptor,
     },
     CreateRenderPipeline {
+        /// The `device` field.
         device: ObjectId,
+        /// The `pipeline` field.
         pipeline: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: Box<RenderPipelineDescriptor>,
     },
     CreateRenderPipelineAsync {
+        /// The `device` field.
         device: ObjectId,
+        /// The `pipeline` field.
         pipeline: ObjectId,
+        /// The request id this message answers.
         request: RequestId,
+        /// The descriptor carried by the operation.
         descriptor: Box<RenderPipelineDescriptor>,
     },
     WriteTexture {
+        /// The `queue` field.
         queue: ObjectId,
+        /// The destination object id.
         destination: TexelCopyTextureInfo<ObjectId>,
+        /// The `data_shmem_key` field.
         data_shmem_key: usize,
+        /// The `data_len` field.
         data_len: usize,
-        layout: wgpu_types::TexelCopyBufferLayout,
+        /// The `layout` field.
+        layout: TexelCopyBufferLayout,
+        /// The byte length of the range.
         size: Extent3d,
     },
     CreateCanvasTexture {
+        /// The `device` field.
         device: ObjectId,
+        /// The `texture` field.
         texture: ObjectId,
+        /// The `canvas_id` field.
         canvas_id: crate::content::CanvasId,
+        /// The descriptor carried by the operation.
         descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
+        /// The `alpha_mode` field.
         alpha_mode: CanvasAlphaMode,
     },
     Present {
+        /// The `presentations` field.
         presentations: Vec<CanvasPresentationData>,
     },
     CreateQuerySet {
+        /// The `device` field.
         device: ObjectId,
+        /// The backend query set object id.
         query_set: ObjectId,
+        /// The descriptor carried by the operation.
         descriptor: QuerySetDescriptor<String>,
     },
     DestroyQuerySet {
+        /// The backend query set object id.
         query_set: ObjectId,
     },
     CreateRenderBundle {
+        /// The `device` field.
         device: ObjectId,
+        /// The `bundle` field.
         bundle: ObjectId,
+        /// The operations recorded in the pass.
         operations: Vec<RenderOp>,
     },
     Flush,
     FlushQueue {
+        /// The `queue` field.
         queue: ObjectId,
     },
 }
 
+/// A command on the content-to-graphics WebGPU channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WebGpuCommand {
     RegisterClient {
+        /// The `client` field.
         client: ClientId,
+        /// The `reply` field.
         reply: IpcSender<WebGpuReply>,
     },
     ReleaseClient {
+        /// The `client` field.
         client: ClientId,
     },
     ReleaseObjects {
+        /// The `client` field.
         client: ClientId,
+        /// The `objects` field.
         objects: Vec<ObjectId>,
     },
     ReleaseCanvas {
+        /// The `canvas_id` field.
         canvas_id: crate::content::CanvasId,
     },
     Call {
+        /// The `client` field.
         client: ClientId,
+        /// The `call` field.
         call: Call,
     },
 }
 
+/// The result of a `GPUBuffer.mapAsync` request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MapResult {
     Mapped { bytes: Option<SharedBytes> },
     Failed { aborted: bool },
 }
 
+/// The result of a `GPUDevice.popErrorScope` request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ErrorScopeResult {
     Error(Option<GpuErrorData>),
     OperationError,
 }
 
+/// The rejection reason of a `GPUAdapter.requestDevice` request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DeviceRequestError {
     TypeError(String),
     OperationError(String),
 }
 
+/// The result of async pipeline creation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputePipelineResult {
     Created,
@@ -690,55 +874,81 @@ pub enum ComputePipelineResult {
 
 pub type RenderPipelineResult = ComputePipelineResult;
 
+/// The body of a WebGPU reply from the graphics process.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WebGpuReplyBody {
     Adapter {
+        /// The request id this message answers.
         request: RequestId,
+        /// The backend adapter object id.
         adapter: Option<Box<AdapterReply>>,
     },
     Device {
+        /// The request id this message answers.
         request: RequestId,
+        /// The `device` field.
         device: ObjectId,
+        /// The `queue` field.
         queue: ObjectId,
+        /// The `result` field.
         result: Result<Box<Limits>, DeviceRequestError>,
     },
     DeviceLost {
+        /// The `device` field.
         device: ObjectId,
+        /// The `reason` field.
         reason: DeviceLostReason,
+        /// The `message` field.
         message: String,
     },
     Map {
+        /// The request id this message answers.
         request: RequestId,
+        /// The `result` field.
         result: MapResult,
     },
     WorkDone {
+        /// The request id this message answers.
         request: RequestId,
     },
     ErrorScope {
+        /// The request id this message answers.
         request: RequestId,
+        /// The `result` field.
         result: ErrorScopeResult,
     },
     UncapturedError {
+        /// The `device` field.
         device: ObjectId,
+        /// The `error` field.
         error: GpuErrorData,
     },
     CompilationInfo {
+        /// The request id this message answers.
         request: RequestId,
+        /// The `messages` field.
         messages: Vec<CompilationMessageData>,
     },
     ComputePipeline {
+        /// The request id this message answers.
         request: RequestId,
+        /// The `result` field.
         result: ComputePipelineResult,
     },
     RenderPipeline {
+        /// The request id this message answers.
         request: RequestId,
+        /// The `result` field.
         result: RenderPipelineResult,
     },
 }
 
+/// A WebGPU reply from the graphics process to a content client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebGpuReply {
+    /// The client this reply belongs to.
     pub client: ClientId,
+    /// The reply payload.
     pub body: WebGpuReplyBody,
 }
 
@@ -802,7 +1012,7 @@ pub fn texture_format_by_name(name: &str) -> Option<TextureFormat> {
 }
 
 /// Parse a WebGPU `GPUVertexFormat` spelling.
-pub fn vertex_format_by_name(name: &str) -> Option<wgpu_types::VertexFormat> {
+pub fn vertex_format_by_name(name: &str) -> Option<VertexFormat> {
     serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
 }
 
@@ -812,12 +1022,12 @@ pub fn compare_function_by_name(name: &str) -> Option<CompareFunction> {
 }
 
 /// Parse a WebGPU `GPUBlendFactor` spelling.
-pub fn blend_factor_by_name(name: &str) -> Option<wgpu_types::BlendFactor> {
+pub fn blend_factor_by_name(name: &str) -> Option<BlendFactor> {
     serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
 }
 
 /// Parse a WebGPU `GPUBlendOperation` spelling.
-pub fn blend_operation_by_name(name: &str) -> Option<wgpu_types::BlendOperation> {
+pub fn blend_operation_by_name(name: &str) -> Option<BlendOperation> {
     serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
 }
 

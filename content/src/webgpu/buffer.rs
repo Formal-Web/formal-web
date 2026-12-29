@@ -6,6 +6,7 @@ use ipc_messages::webgpu::{Call, ClientId, MapResult, ObjectId, RequestId};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
+use crate::html::GlobalScope;
 use crate::js::Types;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::error::{abort_error, operation_error};
@@ -19,8 +20,11 @@ type ArrayBuffer = <Types as JsTypes>::ArrayBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MapState {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffermapstate-unmapped>
     Unmapped,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffermapstate-pending>
     Pending,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffermapstate-mapped>
     Mapped,
 }
 
@@ -35,30 +39,46 @@ impl MapState {
 }
 
 pub(crate) struct ActiveMapping {
+    /// The `GPUMapMode` flags the mapping was created with.
     pub(crate) mode_flags: u32,
+    /// The byte offset of the mapped range within the buffer.
     pub(crate) offset: u64,
+    /// The byte length of the mapped range.
     pub(crate) size: u64,
+    /// The mapped bytes, synchronized with the mapping's ArrayBuffer views.
     pub(crate) bytes: Vec<u8>,
 }
 
 pub(crate) struct BufferState {
+    /// The WebGPU client this buffer belongs to.
     pub(crate) client: ClientId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
     pub(crate) device: ObjectId,
+    /// The backend buffer object id.
     pub(crate) buffer: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-size>
     pub(crate) size: u64,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-usage>
     pub(crate) usage: u32,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapstate>
     pub(crate) map_state: MapState,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-pending_map-slot>
     pub(crate) pending_map: Option<RequestId>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapping-slot>
     pub(crate) mapping: Option<ActiveMapping>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-internal-state-slot>
     pub(crate) destroyed: bool,
 }
 
 #[gc_struct]
 pub(crate) struct MappedView {
+    /// The byte offset of the view within the buffer.
     #[ignore_trace]
     offset: u64,
+    /// The byte length of the view.
     #[ignore_trace]
     size: u64,
+    /// The ArrayBuffer returned by `getMappedRange` for this view.
     array_buffer: ArrayBuffer,
 }
 
@@ -66,21 +86,28 @@ pub(crate) struct MappedView {
 /// without retaining the wrapper's object-release handle.
 #[gc_struct]
 pub(crate) struct BufferShared {
+    /// The buffer's mapping and lifecycle state.
     #[ignore_trace]
     pub(crate) state: Rc<RefCell<BufferState>>,
+    /// The ArrayBuffer views created from the active mapping.
     pub(crate) views: GcCell<Vec<MappedView>>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpubuffer>
 #[gc_struct]
 pub(crate) struct GpuBuffer {
+    /// The buffer's mapping and lifecycle state.
     #[ignore_trace]
     pub(crate) state: Rc<RefCell<BufferState>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapping-slot>
     views: GcCell<Vec<MappedView>>,
+    /// The IPC handle for the backend buffer object.
     #[ignore_trace]
     pub(crate) handle: ObjectHandle,
+    /// The allocator for request ids created for this buffer.
     #[ignore_trace]
     next_request: Rc<Cell<usize>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
 }
@@ -149,6 +176,11 @@ impl GpuBuffer {
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapstate>
     pub(crate) fn map_state(&self) -> &'static str {
+        // Step 1: If this.[[mapping]] is not null, return "mapped".
+        // Step 2: If this.[[pending_map]] is not null, return "pending".
+        // Step 3: Return "unmapped".
+        // Note: the derived state is mirrored in the `map_state` slot as the
+        // mapping and pending_map slots change.
         self.state.borrow().map_state.as_str()
     }
 
@@ -243,10 +275,9 @@ impl GpuBuffer {
             });
             (state.size, range)
         };
-        // Step 1: If size is missing: Let rangeSize be max(0, this.size - offset).
-        // Otherwise, let rangeSize be size.
+        // Step 1: If size is missing:
         let range_size = size.unwrap_or_else(|| buffer_size.saturating_sub(offset));
-        // Step 2: Check the conditions; throw OperationError and return.
+        // Step 2: If any of the following conditions are unsatisfied, throw an OperationError and return.
         let Some((mapping_offset, mapping_size, _mode, bytes)) = mapping_info else {
             return Err(operation_error(ec));
         };
@@ -302,6 +333,8 @@ impl GpuBuffer {
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-unmap>
     pub(crate) fn unmap(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
+        // The unmap algorithm is shared with GpuDevice::destroy and implemented
+        // in unmap_shared.
         unmap_shared(&self.shared(), ec)
     }
 }
@@ -343,12 +376,11 @@ pub(crate) fn unmap_shared(
         return Ok(());
     };
     // Step 3: For each ArrayBuffer ab in this.[[mapping]].views:
-    // Perform DetachArrayBuffer(ab, "WebGPUBufferMapping").
+    // Note: the bufferUpdate data (step 5.1) is captured from each view's
+    // mapped bytes before the view is detached.
     let views = shared.views.take_all(ec);
     let mut updated_bytes = mapping.bytes;
     for view in views {
-        // Step 4: Let bufferUpdate be null. If the mapping mode contains
-        // WRITE, the view's current bytes are the mapping data.
         if mapping.mode_flags & 0x2 != 0
             && let Some(view_bytes) = ec.array_buffer_data(&view.array_buffer)
         {
@@ -362,6 +394,7 @@ pub(crate) fn unmap_shared(
                 updated_bytes[offset..offset + copy].copy_from_slice(&view_bytes[..copy]);
             }
         }
+        // Step 3.1: Perform DetachArrayBuffer(ab, "WebGPUBufferMapping").
         let key = if ec.array_buffer_detach_key_supported() {
             Some(ec.value_from_string(ec.js_string_from_str("WebGPUBufferMapping")))
         } else {
@@ -369,7 +402,9 @@ pub(crate) fn unmap_shared(
         };
         ec.detach_array_buffer(view.array_buffer.clone(), key)?;
     }
-    // Step 5: Let bufferUpdate be null. If this.[[mapping]].mode contains WRITE:
+    // Step 4: Let bufferUpdate be null.
+    // Step 5: If this.[[mapping]].mode contains WRITE:
+    // Step 5.1: Set bufferUpdate to { data: this.[[mapping]].data, offset: this.[[mapping]].range[0] }.
     let buffer_update = if mapping.mode_flags & 0x2 != 0 {
         Some(updated_bytes)
     } else {
@@ -412,12 +447,14 @@ pub(crate) fn unmap_shared(
 impl GpuBuffer {
     /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-destroy>
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
-        // Note: destroying a buffer unmaps it first, detaching its views and
-        // cancelling a pending map; then the backend destroys the wgpu buffer.
+        // Step 1: Call this.unmap().
         self.unmap(ec)?;
         let client = self.state.borrow().client;
         let buffer = self.handle.id();
         self.state.borrow_mut().destroyed = true;
+        // Step 2: Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Note: the graphics process sets the device-timeline destroyed state in
+        // handle_destroy_buffer.
         send_call(ec, client, Call::DestroyBuffer { buffer })
     }
 }
@@ -442,77 +479,90 @@ fn reject_pending_map(
     Ok(())
 }
 
-/// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
-pub(crate) fn handle_map_reply(
-    pending: &WebGpuPending,
-    result: MapResult,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<(), Types> {
-    let WebGpuPending::Map {
-        request,
-        device,
-        mode_flags,
-        offset,
-        size,
-        state,
-        resolvers,
-    } = pending
-    else {
-        return Ok(());
-    };
-    let request = *request;
-    let mode_flags = *mode_flags;
-    let offset = *offset;
-    let size = *size;
-    let state = Rc::clone(state);
-    let resolvers = resolvers.clone();
-    let _ = device;
-    let current = { state.borrow().pending_map == Some(request) };
-    if !current {
-        return Ok(());
-    }
-    // Content timeline resolution steps: on success update the mapping state
-    // and resolve promise with undefined; on failure reject with AbortError
-    // or OperationError. A stale reply is dropped.
-    match result {
-        MapResult::Mapped { bytes } => {
-            let data = if mode_flags & 0x1 != 0 {
-                bytes
-                    .map(|shared| shared.to_vec())
-                    .unwrap_or_else(|| vec![0; size as usize])
-            } else {
-                vec![0; size as usize]
-            };
-            {
-                let mut state = state.borrow_mut();
-                state.pending_map = None;
-                state.map_state = MapState::Mapped;
-                state.mapping = Some(ActiveMapping {
-                    mode_flags,
-                    offset,
-                    size,
-                    bytes: data,
-                });
+impl GpuBuffer {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
+    pub(crate) fn resolve_map_reply(
+        global_scope: &GlobalScope,
+        request: RequestId,
+        result: MapResult,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
+            return Ok(());
+        };
+        let WebGpuPending::Map {
+            request,
+            device,
+            mode_flags,
+            offset,
+            size,
+            state,
+            resolvers,
+        } = pending
+        else {
+            return Ok(());
+        };
+        let _ = device;
+        // Step 1 (Content timeline): If this.[[pending_map]] != p:
+        // Note: the map has been cancelled by unmap(), and the promise has
+        // already been rejected, so the remaining steps return.
+        let current = { state.borrow().pending_map == Some(request) };
+        if !current {
+            return Ok(());
+        }
+        match result {
+            MapResult::Mapped { bytes } => {
+                // Step 2 (Content timeline): Assert p is pending.
+                // Step 3 (Content timeline): Assert internalStateAtCompletion is "unavailable".
+                // Step 4 (Content timeline): Let mapping be initialize an active buffer mapping with mode mode and range [offset, offset + rangeSize].
+                // Note: allocation failure (steps 4.1-4.2) is not reported here;
+                // the backing vector is allocated up front.
+                let data = if mode_flags & 0x1 != 0 {
+                    bytes
+                        .map(|shared| shared.to_vec())
+                        .unwrap_or_else(|| vec![0; size as usize])
+                } else {
+                    vec![0; size as usize]
+                };
+                // Step 5 (Content timeline): Set the content of mapping.data to dataForMappedRegion.
+                // Step 6 (Content timeline): Set this.[[mapping]] to mapping.
+                // Step 7 (Content timeline): Set this.[[pending_map]] to null, and resolve p.
+                {
+                    let mut state = state.borrow_mut();
+                    state.pending_map = None;
+                    state.map_state = MapState::Mapped;
+                    state.mapping = Some(ActiveMapping {
+                        mode_flags,
+                        offset,
+                        size,
+                        bytes: data,
+                    });
+                }
+                if let Err(resolve_error) = resolvers.resolve(ec.value_undefined(), ec) {
+                    log::error!("failed to resolve map promise: {}", resolve_error.display());
+                }
             }
-            if let Err(resolve_error) = resolvers.resolve(ec.value_undefined(), ec) {
-                log::error!("failed to resolve map promise: {}", resolve_error.display());
+            MapResult::Failed { aborted } => {
+                // Step 2 (Content timeline): Assert p is still pending.
+                // Step 3 (Content timeline): Set this.[[pending_map]] to null.
+                // Step 4 (Content timeline): If deviceLost:
+                // Step 4.1 (Content timeline): Reject p with an AbortError.
+                // Step 4.2 (Content timeline): Reject p with an OperationError.
+                {
+                    let mut state = state.borrow_mut();
+                    state.pending_map = None;
+                    state.map_state = MapState::Unmapped;
+                }
+                let reason = if aborted {
+                    abort_error(ec)
+                } else {
+                    operation_error(ec)
+                };
+                if let Err(reject_error) = resolvers.reject(reason, ec) {
+                    log::error!("failed to reject map promise: {}", reject_error.display());
+                }
             }
         }
-        MapResult::Failed { aborted } => {
-            {
-                let mut state = state.borrow_mut();
-                state.pending_map = None;
-                state.map_state = MapState::Unmapped;
-            }
-            let reason = if aborted {
-                abort_error(ec)
-            } else {
-                operation_error(ec)
-            };
-            if let Err(reject_error) = resolvers.reject(reason, ec) {
-                log::error!("failed to reject map promise: {}", reject_error.display());
-            }
-        }
+        Ok(())
     }
-    Ok(())
 }

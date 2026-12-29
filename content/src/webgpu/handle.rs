@@ -8,11 +8,14 @@ use ipc_messages::webgpu::ObjectId;
 /// IPC.
 #[derive(Clone)]
 pub(crate) struct ObjectHandle {
+    /// The shared handle state.
     inner: Rc<ObjectHandleInner>,
 }
 
 struct ObjectHandleInner {
+    /// The backend object id this handle releases when dropped.
     id: ObjectId,
+    /// The realm's list of object ids awaiting backend release.
     collected: Rc<std::cell::RefCell<Vec<ObjectId>>>,
 }
 

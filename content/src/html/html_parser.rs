@@ -243,14 +243,22 @@ impl<'m, 'doc> TreeSink for JsTreeSink<'m, 'doc> {
 }
 
 pub enum PendingParserScript {
+    /// An external script element encountered by the parser.
     External {
+        /// The script's source URL.
         src: String,
+        /// Whether the script has the `async` attribute.
         is_async: bool,
+        /// Whether the script has the `defer` attribute.
         is_defer: bool,
+        /// Whether the script's type is `module`.
         is_module: bool,
     },
+    /// An inline script element encountered by the parser.
     Inline {
+        /// The inline script source.
         source: String,
+        /// Whether the script's type is `module`.
         is_module: bool,
     },
 }

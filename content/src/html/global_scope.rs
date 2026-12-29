@@ -47,6 +47,7 @@ use crate::indexeddb::IdbFactory;
 use crate::js::{Engine, Types};
 use crate::storage::StorageManager;
 use crate::webgpu::canvas::GpuCanvasState;
+use crate::webgpu::device::GpuDevice;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webidl::Callback;
@@ -437,13 +438,13 @@ pub struct GlobalScope {
     graphics_sender: Rc<RefCell<Option<IpcSender<ipc_messages::graphics::GraphicsCommand>>>>,
 
     /// The realm's [SameObject] `navigator.gpu` platform object.
-    webgpu_gpu_object: GcCell<Option<JsObject>>,
+    webgpu_gpu: GcCell<Option<JsValue>>,
 
     /// Pending WebGPU promise resolvers and captured state.
     webgpu_pending: GcCell<Vec<WebGpuPending>>,
 
-    /// The GPUDevice platform objects created for this realm, by object id.
-    webgpu_device_objects: GcCell<Vec<(usize, JsObject)>>,
+    /// The GPUDevice platform data created for this realm, by object id.
+    webgpu_devices: GcCell<Vec<(usize, GpuDevice)>>,
 
     /// The WebGPU client id of this realm's GPU object, once created.
     #[ignore_trace]
@@ -585,9 +586,9 @@ impl GlobalScope {
             media_pipeline_registry: Rc::new(RefCell::new(None)),
             canvas_registry: Rc::new(RefCell::new(None)),
             graphics_sender: Rc::new(RefCell::new(None)),
-            webgpu_gpu_object: gc_cell_new(None, ec),
+            webgpu_gpu: gc_cell_new(None, ec),
             webgpu_pending: gc_cell_new(Vec::new(), ec),
-            webgpu_device_objects: gc_cell_new(Vec::new(), ec),
+            webgpu_devices: gc_cell_new(Vec::new(), ec),
             webgpu_client_id: Rc::new(RefCell::new(None)),
             webgpu_reply_sender: Rc::new(RefCell::new(None)),
             webgpu_collected: Rc::new(RefCell::new(Vec::new())),
@@ -2286,20 +2287,20 @@ impl GlobalScope {
         self.webgpu_reply_sender.borrow().clone()
     }
 
-    pub(crate) fn webgpu_gpu_object(
+    pub(crate) fn webgpu_gpu(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Option<JsObject> {
-        self.webgpu_gpu_object.get(ec)
+    ) -> Option<JsValue> {
+        self.webgpu_gpu.get(ec)
     }
 
-    pub(crate) fn set_webgpu_gpu_object(
+    pub(crate) fn set_webgpu_gpu(
         &self,
-        object: JsObject,
+        object: JsValue,
         client: ClientId,
         ec: &mut dyn ExecutionContext<Types>,
     ) {
-        self.webgpu_gpu_object.set(Some(object), ec);
+        self.webgpu_gpu.set(Some(object), ec);
         self.webgpu_client_id.borrow_mut().replace(client);
     }
 
@@ -2382,24 +2383,24 @@ impl GlobalScope {
     pub(crate) fn register_webgpu_device(
         &self,
         device: ObjectId,
-        object: JsObject,
+        platform: GpuDevice,
         ec: &mut dyn ExecutionContext<Types>,
     ) {
-        self.webgpu_device_objects
+        self.webgpu_devices
             .borrow_mut(ec)
-            .push((device.0, object));
+            .push((device.0, platform));
     }
 
-    pub(crate) fn webgpu_device_object(
+    pub(crate) fn webgpu_device(
         &self,
         device: ObjectId,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Option<JsObject> {
-        let objects = self.webgpu_device_objects.get(ec);
-        objects
+    ) -> Option<GpuDevice> {
+        let devices = self.webgpu_devices.get(ec);
+        devices
             .into_iter()
             .find(|(id, _)| *id == device.0)
-            .map(|(_, object)| object)
+            .map(|(_, platform)| platform)
     }
 }
 

@@ -3,10 +3,11 @@ use std::rc::Rc;
 
 use ipc_messages::webgpu::{
     AdapterInfoData, AdapterReply, Call, ClientId, DeviceDescriptor, ObjectId, RequestId,
+    SupportedLimits,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
-use wgpu_types::{Features, Limits};
+use wgpu_types::Features;
 
 use crate::js::Types;
 use crate::webgpu::pending::WebGpuPending;
@@ -74,24 +75,16 @@ impl WgslLanguageFeatures {
 #[gc_struct]
 pub(crate) struct GpuSupportedLimits {
     #[ignore_trace]
-    limits: Limits,
+    limits: SupportedLimits,
 }
 
 impl GpuSupportedLimits {
-    pub(crate) fn new(limits: Limits) -> Self {
+    pub(crate) fn new(limits: SupportedLimits) -> Self {
         Self { limits }
     }
 
     pub(crate) fn value(&self, name: &str) -> u64 {
-        match name {
-            "maxStorageBuffersInVertexStage" => 0,
-            "maxStorageBuffersInFragmentStage" => {
-                self.limits.max_storage_buffers_per_shader_stage as u64
-            }
-            "maxStorageTexturesInVertexStage" => 0,
-            "maxStorageTexturesInFragmentStage" => 0,
-            _ => ipc_messages::webgpu::get_limit(&self.limits, name).unwrap_or(0),
-        }
+        self.limits.value(name).unwrap_or(0)
     }
 }
 

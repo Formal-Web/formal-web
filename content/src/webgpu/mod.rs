@@ -153,7 +153,7 @@ pub(crate) fn handle_webgpu_reply(
                     return Ok(());
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(limits) => {
                         consumed.set(true);
                         let handle = global_scope.webgpu_object_handle(device);
                         let domain = crate::webgpu::device::GpuDevice::create(
@@ -163,6 +163,7 @@ pub(crate) fn handle_webgpu_reply(
                             next_object,
                             next_request,
                             adapter_reply,
+                            *limits,
                             features,
                             label,
                             handle,

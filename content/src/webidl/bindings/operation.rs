@@ -95,21 +95,40 @@ where
         struct OpCapture<T: JsTypes> {
             #[ignore_trace]
             func: NativeMethod<T>,
+            #[ignore_trace]
+            promise_type: bool,
         }
 
-        fn op_fn<T: JsTypes>(
+        fn op_fn<T: JsTypes + JsTypesWithRealm>(
             args: &[T::JsValue],
             this: T::JsValue,
             captures: &OpCapture<T>,
             ec: &mut dyn ExecutionContext<T>,
         ) -> Completion<T::JsValue, T> {
-            (captures.func)(&this, args, ec)
+            match (captures.func)(&this, args, ec) {
+                Ok(value) => Ok(value),
+                Err(reason) if captures.promise_type => {
+                    let realm = ec.current_realm();
+                    let intrinsics = ec.realm_intrinsics(&realm);
+                    let capability = ec.new_promise_capability(intrinsics.promise)?;
+                    let reject = T::object_from_function(capability.reject);
+                    let undefined = ec.value_undefined();
+                    ec.call(&reject, &undefined, &[reason])?;
+                    let promise = T::value_as_object(&capability.promise)
+                        .ok_or_else(|| ec.new_type_error("promise capability is not an object"))?;
+                    Ok(T::value_from_object(promise))
+                }
+                Err(reason) => Err(reason),
+            }
         }
 
         let name_key = engine.property_key_from_str(op.id);
         let method = crate::js::create_builtin_fn_with_traced_captures(
             engine,
-            OpCapture { func: op.method },
+            OpCapture {
+                func: op.method,
+                promise_type: op.promise_type,
+            },
             op_fn::<Ty>,
             op.length as u32,
             name_key,

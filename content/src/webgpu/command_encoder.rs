@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::webgpu::{
-    Call, ClientId, ComputeOp, EncoderOp, ObjectId, RenderLoadOp, RenderOp,
+    Call, ClientId, ComputeOp, EncoderOp, ObjectId, QueryType, RenderLoadOp, RenderOp,
     RenderPassDescriptorData, RenderStoreOp, TexelCopyBufferInfoData, TexelCopyTextureInfoData,
 };
 use js_engine::gc_struct;
@@ -22,15 +22,30 @@ use crate::webgpu::{bind_group::GpuBindGroup, buffer::GpuBuffer};
 
 type JsObject = <Types as JsTypes>::JsObject;
 
+pub(crate) struct ComputePassTimestampWrites {
+    pub(crate) query_set: GpuQuerySet,
+    pub(crate) beginning_of_pass_write_index: Option<u32>,
+    pub(crate) end_of_pass_write_index: Option<u32>,
+}
+
+pub(crate) struct ComputePassDescriptor {
+    pub(crate) label: String,
+    pub(crate) timestamp_writes: Option<ComputePassTimestampWrites>,
+}
+
 pub(crate) struct OpenComputePass {
     pub(crate) ops: Vec<ComputeOp>,
     pub(crate) token: Rc<()>,
+    pub(crate) debug_group_depth: i32,
+    pub(crate) valid: bool,
 }
 
 pub(crate) struct OpenRenderPass {
     pub(crate) descriptor: RenderPassDescriptorData,
     pub(crate) ops: Vec<RenderOp>,
     pub(crate) token: Rc<()>,
+    pub(crate) debug_group_depth: i32,
+    pub(crate) valid: bool,
 }
 
 pub(crate) struct EncoderState {
@@ -41,6 +56,9 @@ pub(crate) struct EncoderState {
     pub(crate) open_compute_pass: Option<OpenComputePass>,
     pub(crate) open_render_pass: Option<OpenRenderPass>,
     pub(crate) finished: bool,
+    pub(crate) valid: bool,
+    pub(crate) debug_group_depth: i32,
+    pub(crate) deferred_validation_error: Option<String>,
 }
 
 impl EncoderState {
@@ -87,6 +105,9 @@ impl GpuCommandEncoder {
                 open_compute_pass: None,
                 open_render_pass: None,
                 finished: false,
+                valid: true,
+                debug_group_depth: 0,
+                deferred_validation_error: None,
             })),
             label: Rc::new(RefCell::new(String::new())),
         }
@@ -111,32 +132,79 @@ impl GpuCommandEncoder {
         )
     }
 
+    fn timestamp_writes_valid(
+        &self,
+        device: ObjectId,
+        timestamp_writes: &ComputePassTimestampWrites,
+    ) -> bool {
+        let query_set = &timestamp_writes.query_set;
+        if query_set.device() != device
+            || !query_set.is_valid()
+            || query_set.ty() != QueryType::Timestamp
+        {
+            return false;
+        }
+        if timestamp_writes.beginning_of_pass_write_index.is_none()
+            && timestamp_writes.end_of_pass_write_index.is_none()
+        {
+            return false;
+        }
+        if timestamp_writes.beginning_of_pass_write_index
+            == timestamp_writes.end_of_pass_write_index
+        {
+            return false;
+        }
+        let count = query_set.count();
+        timestamp_writes
+            .beginning_of_pass_write_index
+            .is_none_or(|index| index < count)
+            && timestamp_writes
+                .end_of_pass_write_index
+                .is_none_or(|index| index < count)
+    }
+
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-begincomputepass>
     pub(crate) fn begin_compute_pass(
         &self,
+        descriptor: ComputePassDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsObject, Types> {
         let mut state = self.state.borrow_mut();
         let can_open = state.can_record();
+        let ended = state.finished;
         let client = state.client;
         let device = state.device;
+        let label = descriptor.label;
         let token = Rc::new(());
         if can_open {
+            if descriptor
+                .timestamp_writes
+                .as_ref()
+                .is_some_and(|timestamp_writes| {
+                    !self.timestamp_writes_valid(device, timestamp_writes)
+                })
+            {
+                state.deferred_validation_error = Some(String::from("timestampWrites is invalid"));
+            }
             state.open_compute_pass = Some(OpenComputePass {
                 ops: Vec::new(),
                 token: Rc::clone(&token),
+                debug_group_depth: 0,
+                valid: true,
             });
+        } else if !ended {
+            state.valid = false;
         }
         drop(state);
-        if !can_open {
-            self.report_validation_error("command encoder is locked or invalid", ec)?;
+        if ended {
+            self.report_validation_error("command encoder state is ended", ec)?;
         }
         let pass = GpuComputePassEncoder {
             state: Rc::clone(&self.state),
             token,
             client,
             device,
-            label: Rc::new(RefCell::new(String::new())),
+            label: Rc::new(RefCell::new(label)),
         };
         crate::webidl::bindings::create_interface_instance::<Types, GpuComputePassEncoder>(pass, ec)
     }
@@ -150,6 +218,7 @@ impl GpuCommandEncoder {
         // Step 1: Let pass be a new GPURenderPassEncoder object.
         let mut state = self.state.borrow_mut();
         let can_open = state.can_record();
+        let ended = state.finished;
         let client = state.client;
         let device = state.device;
         let token = Rc::new(());
@@ -159,11 +228,15 @@ impl GpuCommandEncoder {
                 descriptor,
                 ops: Vec::new(),
                 token: Rc::clone(&token),
+                debug_group_depth: 0,
+                valid: true,
             });
+        } else if !ended {
+            state.valid = false;
         }
         drop(state);
-        if !can_open {
-            self.report_validation_error("command encoder is locked or invalid", ec)?;
+        if ended {
+            self.report_validation_error("command encoder state is ended", ec)?;
         }
         let pass = GpuRenderPassEncoder {
             state: Rc::clone(&self.state),
@@ -273,14 +346,17 @@ impl GpuCommandEncoder {
     ) -> Completion<(), Types> {
         let mut state = self.state.borrow_mut();
         let can_record = state.can_record();
+        let ended = state.finished;
         if can_record {
             f(&mut state.operations);
+            return Ok(());
+        }
+        if !ended {
+            state.valid = false;
+            return Ok(());
         }
         drop(state);
-        if !can_record {
-            self.report_validation_error("command encoder is locked or invalid", ec)?;
-        }
-        Ok(())
+        self.report_validation_error("command encoder state is ended", ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-resolvequeryset>
@@ -306,14 +382,82 @@ impl GpuCommandEncoder {
         })
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-pushdebuggroup>
+    pub(crate) fn push_debug_group(
+        &self,
+        label: String,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let mut state = self.state.borrow_mut();
+        if state.can_record() {
+            state.debug_group_depth += 1;
+            return Ok(());
+        }
+        let ended = state.finished;
+        if !ended {
+            state.valid = false;
+            return Ok(());
+        }
+        drop(state);
+        self.report_validation_error(&format!("command encoder state is ended: {label}"), ec)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-popdebuggroup>
+    pub(crate) fn pop_debug_group(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let mut state = self.state.borrow_mut();
+        if state.can_record() {
+            if state.debug_group_depth == 0 {
+                state.valid = false;
+            } else {
+                state.debug_group_depth -= 1;
+            }
+            return Ok(());
+        }
+        let ended = state.finished;
+        if !ended {
+            state.valid = false;
+            return Ok(());
+        }
+        drop(state);
+        self.report_validation_error("command encoder state is ended", ec)
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-insertdebugmarker>
+    pub(crate) fn insert_debug_marker(
+        &self,
+        label: String,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let mut state = self.state.borrow_mut();
+        if state.can_record() {
+            return Ok(());
+        }
+        let ended = state.finished;
+        if !ended {
+            state.valid = false;
+            return Ok(());
+        }
+        drop(state);
+        self.report_validation_error(&format!("command encoder state is ended: {label}"), ec)
+    }
+
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-finish>
     pub(crate) fn finish(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsObject, Types> {
-        let (client, device, next_object, operations, can_finish) = {
+        let (client, device, next_object, operations, validation_succeeded) = {
             let mut state = self.state.borrow_mut();
             let can_finish = state.can_record();
+            let debug_groups_unbalanced = state.debug_group_depth != 0;
+            let deferred_validation_error = state.deferred_validation_error.take();
+            let validation_succeeded = state.valid
+                && can_finish
+                && !debug_groups_unbalanced
+                && deferred_validation_error.is_none();
             let operations = std::mem::take(&mut state.operations);
             state.finished = true;
             (
@@ -321,11 +465,11 @@ impl GpuCommandEncoder {
                 state.device,
                 Rc::clone(&state.next_object),
                 operations,
-                can_finish,
+                validation_succeeded,
             )
         };
-        if !can_finish {
-            self.report_validation_error("command encoder is locked or invalid", ec)?;
+        if !validation_succeeded {
+            self.report_validation_error("command encoder is invalid", ec)?;
         }
         let command_buffer_id = ObjectId(next_object.get());
         next_object.set(command_buffer_id.0 + 1);
@@ -340,15 +484,17 @@ impl GpuCommandEncoder {
             command_buffer,
             ec,
         )?;
-        send_call(
-            ec,
-            client,
-            Call::Finish {
-                device,
-                command_buffer: command_buffer_id,
-                operations,
-            },
-        )?;
+        if validation_succeeded {
+            send_call(
+                ec,
+                client,
+                Call::Finish {
+                    device,
+                    command_buffer: command_buffer_id,
+                    operations,
+                },
+            )?;
+        }
         Ok(object)
     }
 }
@@ -472,6 +618,78 @@ impl GpuComputePassEncoder {
         })
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-pushdebuggroup>
+    pub(crate) fn push_debug_group(
+        &self,
+        label: String,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let mut state = self.state.borrow_mut();
+        if state.is_compute_open(&self.token) && !state.finished {
+            if let Some(pass) = state.open_compute_pass.as_mut() {
+                pass.debug_group_depth += 1;
+            }
+            return Ok(());
+        }
+        drop(state);
+        send_call(
+            ec,
+            self.client,
+            Call::ReportValidationError {
+                device: self.device,
+                message: format!("compute pass encoder has ended: {label}"),
+            },
+        )
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-popdebuggroup>
+    pub(crate) fn pop_debug_group(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let mut state = self.state.borrow_mut();
+        if state.is_compute_open(&self.token) && !state.finished {
+            if let Some(pass) = state.open_compute_pass.as_mut() {
+                if pass.debug_group_depth == 0 {
+                    pass.valid = false;
+                } else {
+                    pass.debug_group_depth -= 1;
+                }
+            }
+            return Ok(());
+        }
+        drop(state);
+        send_call(
+            ec,
+            self.client,
+            Call::ReportValidationError {
+                device: self.device,
+                message: String::from("compute pass encoder has ended"),
+            },
+        )
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-insertdebugmarker>
+    pub(crate) fn insert_debug_marker(
+        &self,
+        label: String,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let state = self.state.borrow();
+        if state.is_compute_open(&self.token) && !state.finished {
+            return Ok(());
+        }
+        drop(state);
+        send_call(
+            ec,
+            self.client,
+            Call::ReportValidationError {
+                device: self.device,
+                message: format!("compute pass encoder has ended: {label}"),
+            },
+        )
+    }
+
     /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepassencoder-end>
     pub(crate) fn end(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         let mut state = self.state.borrow_mut();
@@ -480,7 +698,11 @@ impl GpuComputePassEncoder {
                 .open_compute_pass
                 .take()
                 .expect("open pass checked above");
+            let valid = pass.valid && pass.debug_group_depth == 0;
             state.operations.push(EncoderOp::ComputePass(pass.ops));
+            if !valid {
+                state.valid = false;
+            }
             Ok(())
         } else {
             drop(state);
@@ -779,6 +1001,78 @@ impl GpuRenderPassEncoder {
         })
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-pushdebuggroup>
+    pub(crate) fn push_debug_group(
+        &self,
+        label: String,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let mut state = self.state.borrow_mut();
+        if state.is_render_open(&self.token) && !state.finished {
+            if let Some(pass) = state.open_render_pass.as_mut() {
+                pass.debug_group_depth += 1;
+            }
+            return Ok(());
+        }
+        drop(state);
+        send_call(
+            ec,
+            self.client,
+            Call::ReportValidationError {
+                device: self.device,
+                message: format!("render pass encoder has ended: {label}"),
+            },
+        )
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-popdebuggroup>
+    pub(crate) fn pop_debug_group(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let mut state = self.state.borrow_mut();
+        if state.is_render_open(&self.token) && !state.finished {
+            if let Some(pass) = state.open_render_pass.as_mut() {
+                if pass.debug_group_depth == 0 {
+                    pass.valid = false;
+                } else {
+                    pass.debug_group_depth -= 1;
+                }
+            }
+            return Ok(());
+        }
+        drop(state);
+        send_call(
+            ec,
+            self.client,
+            Call::ReportValidationError {
+                device: self.device,
+                message: String::from("render pass encoder has ended"),
+            },
+        )
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-insertdebugmarker>
+    pub(crate) fn insert_debug_marker(
+        &self,
+        label: String,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let state = self.state.borrow();
+        if state.is_render_open(&self.token) && !state.finished {
+            return Ok(());
+        }
+        drop(state);
+        send_call(
+            ec,
+            self.client,
+            Call::ReportValidationError {
+                device: self.device,
+                message: format!("render pass encoder has ended: {label}"),
+            },
+        )
+    }
+
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-end>
     pub(crate) fn end(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         let mut state = self.state.borrow_mut();
@@ -787,10 +1081,14 @@ impl GpuRenderPassEncoder {
                 .open_render_pass
                 .take()
                 .expect("open pass checked above");
+            let valid = pass.valid && pass.debug_group_depth == 0;
             state.operations.push(EncoderOp::RenderPass {
                 descriptor: pass.descriptor,
                 operations: pass.ops,
             });
+            if !valid {
+                state.valid = false;
+            }
             Ok(())
         } else {
             drop(state);

@@ -23,6 +23,10 @@ use js_engine::{Completion, ExecutionContext, JsTypes};
 impl WebIdlInterface<crate::js::Types> for DOMException {
     const NAME: &'static str = "DOMException";
 
+    fn error_stack() -> bool {
+        true
+    }
+
     fn create_platform_object(
         _new_target: &JsValue,
         args: &[JsValue],

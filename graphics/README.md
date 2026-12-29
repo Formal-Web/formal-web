@@ -386,6 +386,27 @@ counter that falls back to the same floor after each navigation is not.
 
 ## Open risks and questions
 
+- **WebGPU destroyed buffers and textures keep their wgpu resource until release.**
+  `GPUBuffer.destroy()` and `GPUTexture.destroy()` mark the object destroyed but do
+  not call `wgpu::Buffer::destroy`/`wgpu::Texture::destroy`: wgpu rejects bind
+  groups and views that reference destroyed resources, while WebGPU keeps them
+  valid to use with the device. The wgpu allocation is freed when the object is
+  released or its client closes.
+- **WebGPU command-buffer resource validation runs at finish, not submit.**
+  `handle_finish` encodes the recorded operations immediately, so buffer map-state
+  changes and resource destruction between `finish()` and `submit()` are not
+  revalidated. The CTS `queue,buffer_mapped` and `texture,destroy` suites fail on
+  those submit-time cases.
+- **WebGPU workgroup storage limits are not enforced when overridden constants
+  raise them.** Pipeline compilation does not check the computed
+  `workgroupStorageUsed` against `maxComputeWorkgroupStorageSize` when overrides
+  change a shader's workgroup storage; the remaining compute-pipeline CTS
+  failures are these workgroup-limit cases.
+- **WebGPU render-bundle compatibility metadata is not checked.** Executing a
+  render bundle does not compare its color formats, depth/stencil formats or
+  read-only flags with the enclosing render pass, so the CTS render-bundle
+  mismatch cases fail.
+
 - **The graphics process's physical footprint reached gigabytes during a full
   WPT run.** Activity Monitor reported 2.45 GB / 2.23 GB for the run's
   `formal-web-graphics` while `ps` reported ~97 MB resident and 466 GB virtual

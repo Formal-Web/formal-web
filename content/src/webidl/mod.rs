@@ -41,7 +41,8 @@ pub(crate) use dom_exception::{
     security_error_value, syntax_error_value,
 };
 pub(crate) use integer::{
-    convert_js_to_unsigned_long_long, enforce_range_unsigned_long, enforce_range_unsigned_long_long,
+    convert_js_to_clamped_unsigned_short, convert_js_to_unsigned_long_long,
+    enforce_range_unsigned_long, enforce_range_unsigned_long_long,
 };
 pub(crate) use iterable::{PairIterable, define_pair_iteration_methods};
 pub(crate) use promise::{

@@ -42,6 +42,25 @@ pub(crate) fn convert_js_to_unsigned_long_long(
     Ok(wrapped as u64)
 }
 
+/// <https://webidl.spec.whatwg.org/#js-to-unsigned-short>
+pub(crate) fn convert_js_to_clamped_unsigned_short(
+    value: &JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<u16, Types> {
+    // Step 1: Let x be ? ConvertToInt(V, 16, "unsigned").
+    // Note: this is the [Clamp] branch of ConvertToInt: NaN becomes 0, values
+    // are clamped to [0, 65535], and non-integers are rounded to the nearest
+    // even integer instead of wrapping modulo 2^16.
+    let number = ec.to_number(value.clone())?;
+    let clamped = if number.is_nan() {
+        0.0
+    } else {
+        number.clamp(0.0, f64::from(u16::MAX))
+    };
+    // Step 2: Return the IDL unsigned short value that represents the same numeric value as x.
+    Ok(clamped.round_ties_even() as u16)
+}
+
 /// <https://webidl.spec.whatwg.org/#js-to-unsigned-long>
 pub(crate) fn enforce_range_unsigned_long(
     value: &JsValue,

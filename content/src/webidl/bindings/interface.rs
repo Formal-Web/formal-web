@@ -72,6 +72,11 @@ pub(crate) trait WebIdlInterface<T: JsTypes + JsTypesWithRealm>: 'static {
         false
     }
 
+    /// Whether instances carry an ECMAScript error stack property.
+    fn error_stack() -> bool {
+        false
+    }
+
     /// Defines the interface's members for a realm's secure-context state.
     fn define_members_in_realm(def: &mut InterfaceDefinition<T>, _secure_context: bool)
     where
@@ -135,7 +140,7 @@ pub(crate) fn create_interface_instance<Ty, T>(
 ) -> Completion<Ty::JsObject, Ty>
 where
     Ty: JsTypes + JsTypesWithRealm + PostCreateReflector<Ty>,
-    T: js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
+    T: WebIdlInterface<Ty> + js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
 {
     // <https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface>
 
@@ -166,8 +171,27 @@ where
     //   Not yet implemented.
     // Step 14: "Return instance."
     <Ty as PostCreateReflector<Ty>>::set_reflector(&instance, ec);
+    if T::error_stack() {
+        set_error_stack(&instance, ec)?;
+    }
 
     Ok(instance)
+}
+
+fn set_error_stack<Ty: JsTypes + JsTypesWithRealm>(
+    instance: &Ty::JsObject,
+    ec: &mut dyn ExecutionContext<Ty>,
+) -> Completion<(), Ty> {
+    let error = ec.new_type_error("");
+    let Some(error_object) = Ty::value_as_object(&error) else {
+        return Ok(());
+    };
+    let stack_key = ec.property_key_from_str("stack");
+    let stack = ExecutionContext::get(ec, error_object, stack_key.clone())?;
+    if !ec.create_data_property(instance.clone(), stack_key, stack)? {
+        return Err(ec.new_type_error("failed to define error stack"));
+    }
+    Ok(())
 }
 
 /// <https://webidl.spec.whatwg.org/#internally-create-a-new-object-implementing-the-interface>
@@ -178,10 +202,13 @@ pub(crate) fn create_interface_instance_with_prototype<Ty, T>(
 ) -> Completion<Ty::JsObject, Ty>
 where
     Ty: JsTypes + JsTypesWithRealm + PostCreateReflector<Ty>,
-    T: js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
+    T: WebIdlInterface<Ty> + js_engine::gc::Trace + js_engine::gc::Finalize + 'static,
 {
     let instance = js_engine::create_platform_object(ec, &prototype, data);
     <Ty as PostCreateReflector<Ty>>::set_reflector(&instance, ec);
+    if T::error_stack() {
+        set_error_stack(&instance, ec)?;
+    }
     Ok(instance)
 }
 
@@ -409,6 +436,9 @@ where
             let instance = js_engine::create_platform_object(ec, &resolved_prototype, obj);
 
             <Ty as PostCreateReflector<Ty>>::set_reflector(&instance, ec);
+            if I::error_stack() {
+                set_error_stack(&instance, ec)?;
+            }
 
             // Step 11: "For every interface ancestor interface in interfaces:"
             // Only copies own interface's [[Unforgeables]]; ancestor iteration

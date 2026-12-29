@@ -47,10 +47,12 @@ do not restate it here.
 - `integer.rs` implements the Web IDL integer conversions that the engine's
   `to_uint32`/`to_number` do not cover — `enforce_range_unsigned_long`
   (`[EnforceRange] unsigned long`,
-  <https://webidl.spec.whatwg.org/#js-to-unsigned-long>) and
+  <https://webidl.spec.whatwg.org/#js-to-unsigned-long>),
   `enforce_range_unsigned_long_long` (`[EnforceRange] unsigned long long`,
-  <https://webidl.spec.whatwg.org/#js-to-unsigned-long-long>).  Bindings call
-  it; they never re-implement an integer conversion or carry its steps.
+  <https://webidl.spec.whatwg.org/#js-to-unsigned-long-long>),
+  `convert_js_to_unsigned_long_long` (wrapping `unsigned long long`), and
+  `convert_js_to_clamped_unsigned_short` (`[Clamp] unsigned short`).
+  Bindings call it; they never re-implement an integer conversion or carry its steps.
 - `enumeration.rs` implements `convert_js_to_enumeration`
   (<https://webidl.spec.whatwg.org/#js-to-enumeration>), the ToString and
   membership check for IDL enumeration values; bindings map the returned index
@@ -109,11 +111,23 @@ the work left):
 - **Operation `this`-value normalization, security checks, and overload
   resolution** (operation steps 2.1.1–2.1.5): delegated to the
   user-provided method function; the wrapper the spec generates is not
-  auto-generated.
+  auto-generated.  Promise-returning operations (`OperationDef::promise_type`)
+  do wrap an abrupt completion from argument conversion or the operation steps
+  in a rejected promise (step 14.4–14.6 of
+  <https://webidl.spec.whatwg.org/#call-a-user-objects-operation>).
 - **Namespace objects**: simple creation only — no namespace prototype
   handling or extended-attribute support.
 
 ## Design decisions
+
+### Error-prototype interfaces carry their own stack
+
+An interface whose prototype chain inherits `Error.prototype` (DOMException,
+GPUPipelineError) returns `true` from `WebIdlInterface::error_stack()`, and
+`create_interface_instance`/the constructor defines an own `stack` string on
+the instance.  A platform object does not get V8's internal error slots merely
+by sharing the prototype, so without this own property `instanceof Error`
+holds while `typeof error.stack` is `undefined`.
 
 ### `this`-value checking is manual
 

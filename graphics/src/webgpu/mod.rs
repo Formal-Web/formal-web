@@ -20,14 +20,16 @@ use ipc_messages::webgpu::{
     MapResult, ObjectId, PipelineLayoutDescriptor, PowerPreference, QuerySetDescriptorData,
     QueryType, RenderLoadOp, RenderOp, RenderPassDescriptorData, RenderPipelineDescriptor,
     RenderPipelineResult, RenderStoreOp, RequestId, SamplerDescriptorData, ShaderModuleDescriptor,
-    TexelCopyTextureInfoData, TextureDescriptorData, TextureViewDescriptorData, WebGpuCommand,
-    WebGpuReply, WebGpuReplyBody, get_limit,
+    SupportedLimits, TexelCopyTextureInfoData, TextureDescriptorData, TextureViewDescriptorData,
+    WebGpuCommand, WebGpuReply, WebGpuReplyBody,
 };
 use log::{error, info};
 use wgpu::{
-    Backends, DeviceLostReason as WgpuDeviceLostReason, Features, Instance, InstanceDescriptor,
-    InstanceFlags, Limits, MapMode, PollType, PowerPreference as WgpuPowerPreference,
-    RequestAdapterOptions,
+    Backends, BindingType, DeviceLostReason as WgpuDeviceLostReason, ExternalTexture,
+    ExternalTextureDescriptor, ExternalTextureFormat, ExternalTextureTransferFunction, Features,
+    Instance, InstanceDescriptor, InstanceFlags, MapMode, PipelineCompilationOptions, PollType,
+    PowerPreference as WgpuPowerPreference, RequestAdapterOptions, TextureAspect, TextureDimension,
+    TextureFormat, TextureUsages, TextureViewDimension,
 };
 
 pub struct WebGpuIncoming {
@@ -192,12 +194,12 @@ enum Resource {
     },
     Buffer(BufferResource),
     Texture(TextureResource),
-    TextureView(wgpu::TextureView),
+    TextureView(TextureViewResource),
     Sampler(wgpu::Sampler),
     ShaderModule(wgpu::ShaderModule),
-    BindGroupLayout(wgpu::BindGroupLayout),
+    BindGroupLayout(BindGroupLayoutResource),
     PipelineLayout(wgpu::PipelineLayout),
-    BindGroup(wgpu::BindGroup),
+    BindGroup(wgpu::BindGroup, Vec<ExternalTexture>),
     ComputePipeline(wgpu::ComputePipeline),
     RenderPipeline(wgpu::RenderPipeline),
     QuerySet(wgpu::QuerySet),
@@ -214,6 +216,25 @@ struct TextureResource {
     descriptor: TextureDescriptorData,
     destroyed: bool,
     canvas: Option<(CanvasId, CanvasAlphaMode)>,
+}
+
+#[derive(Clone)]
+struct TextureViewResource {
+    view: wgpu::TextureView,
+    format: TextureFormat,
+    aspect: TextureAspect,
+    dimension: TextureViewDimension,
+    mip_level_count: u32,
+    sample_count: u32,
+    usage: TextureUsages,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone)]
+struct BindGroupLayoutResource {
+    layout: wgpu::BindGroupLayout,
+    external_texture_bindings: Vec<u32>,
 }
 
 #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
@@ -244,7 +265,7 @@ struct AdapterResource {
     adapter: wgpu::Adapter,
     consumed: bool,
     features: Features,
-    limits: Limits,
+    limits: SupportedLimits,
 }
 
 struct BufferResource {
@@ -268,6 +289,7 @@ struct BackendErrorScope {
 struct DeviceState {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    limits: SupportedLimits,
     held: Vec<wgpu::CommandBuffer>,
     outstanding_work_done: Vec<RequestId>,
     error_scopes: Vec<BackendErrorScope>,
@@ -296,7 +318,7 @@ fn run_webgpu_thread(
 ) {
     let instance = Instance::new(InstanceDescriptor {
         backends: Backends::all(),
-        flags: InstanceFlags::default(),
+        flags: InstanceFlags::default() | InstanceFlags::STRICT_WEBGPU_COMPLIANCE,
         ..InstanceDescriptor::new_without_display_handle()
     });
     let (event_tx, event_rx) = unbounded::<BackendEvent>();
@@ -420,7 +442,12 @@ fn handle_incoming(
         WebGpuCommand::ReleaseObjects { client, objects } => {
             if let Some(client_state) = clients.get_mut(&client) {
                 for object in objects {
-                    client_state.objects.remove(&object);
+                    if let Some(Resource::BindGroup(group, external_textures)) =
+                        client_state.objects.remove(&object)
+                    {
+                        drop(group);
+                        drop(external_textures);
+                    }
                 }
             }
         }
@@ -546,7 +573,13 @@ fn handle_call(
             queue,
             descriptor,
         } => handle_request_device(
-            event_tx, client, request, adapter, device, queue, descriptor,
+            event_tx,
+            client,
+            request,
+            adapter,
+            device,
+            queue,
+            &descriptor,
         ),
         Call::CreateBuffer {
             device,
@@ -775,7 +808,7 @@ fn handle_request_adapter(
         return;
     };
     let features = adapter.features() & Features::all_webgpu_mask();
-    let limits = adapter.limits();
+    let limits = SupportedLimits::from_adapter_limits(adapter.limits());
     let info = adapter.get_info();
     let is_fallback_adapter =
         info.device_type == wgpu::DeviceType::Cpu || options.force_fallback_adapter;
@@ -816,7 +849,7 @@ fn handle_request_device(
     adapter_id: ObjectId,
     device_id: ObjectId,
     queue_id: ObjectId,
-    descriptor: Box<DeviceDescriptor>,
+    descriptor: &DeviceDescriptor,
 ) {
     let Some(Resource::Adapter(adapter_resource)) = client.objects.get(&adapter_id) else {
         client.reply(WebGpuReplyBody::Device {
@@ -845,17 +878,6 @@ fn handle_request_device(
         });
         return;
     }
-    if descriptor.invalid_required_limits {
-        client.reply(WebGpuReplyBody::Device {
-            request,
-            device: device_id,
-            queue: queue_id,
-            result: Err(DeviceRequestError::OperationError(String::from(
-                "requiredLimits contains an unknown or invalid limit",
-            ))),
-        });
-        return;
-    }
     if consumed {
         client.reply(WebGpuReplyBody::Device {
             request,
@@ -867,15 +889,38 @@ fn handle_request_device(
         });
         return;
     }
-    for (name, value) in ipc_messages::webgpu::limit_values(&descriptor.required_limits) {
-        let Some(adapter_value) = get_limit(&adapter_limits, name) else {
-            continue;
+    for requested in &descriptor.required_limits {
+        let Some(adapter_value) = adapter_limits.value(&requested.name) else {
+            client.reply(WebGpuReplyBody::Device {
+                request,
+                device: device_id,
+                queue: queue_id,
+                result: Err(DeviceRequestError::OperationError(String::from(
+                    "requiredLimits contains an unknown or invalid limit",
+                ))),
+            });
+            return;
         };
-        let alignment = name.starts_with("min");
+        let alignment = SupportedLimits::is_alignment_limit(&requested.name);
+        if alignment
+            && (requested.value == 0
+                || requested.value >= (1u64 << 32)
+                || !requested.value.is_power_of_two())
+        {
+            client.reply(WebGpuReplyBody::Device {
+                request,
+                device: device_id,
+                queue: queue_id,
+                result: Err(DeviceRequestError::OperationError(String::from(
+                    "requiredLimits contains an unknown or invalid limit",
+                ))),
+            });
+            return;
+        }
         let better = if alignment {
-            value < adapter_value
+            requested.value < adapter_value
         } else {
-            value > adapter_value
+            requested.value > adapter_value
         };
         if better {
             client.reply(WebGpuReplyBody::Device {
@@ -883,17 +928,40 @@ fn handle_request_device(
                 device: device_id,
                 queue: queue_id,
                 result: Err(DeviceRequestError::OperationError(format!(
-                    "required limit {name} is better than the adapter limitation"
+                    "required limit {} is better than the adapter limitation",
+                    requested.name
                 ))),
             });
             return;
         }
     }
 
+    let mut device_limits = SupportedLimits::defaults();
+    for requested in &descriptor.required_limits {
+        if !device_limits.apply_requested_limit(&requested.name, requested.value) {
+            client.reply(WebGpuReplyBody::Device {
+                request,
+                device: device_id,
+                queue: queue_id,
+                result: Err(DeviceRequestError::OperationError(String::from(
+                    "requiredLimits contains an unknown or invalid limit",
+                ))),
+            });
+            return;
+        }
+    }
+    // Note: this implementation only supports the core default feature level.
+    device_limits.normalize_stage_limits(true);
+
+    let external_texture_feature = if adapter.features().contains(Features::EXTERNAL_TEXTURE) {
+        Features::EXTERNAL_TEXTURE
+    } else {
+        Features::empty()
+    };
     let device_descriptor = wgpu::DeviceDescriptor {
         label: Some(descriptor.label.as_str()),
-        required_features: descriptor.required_features,
-        required_limits: adapter_limits.clone(),
+        required_features: descriptor.required_features | external_texture_feature,
+        required_limits: device_limits.limits.clone(),
         ..Default::default()
     };
     let device_result = pollster::block_on(adapter.request_device(&device_descriptor));
@@ -914,7 +982,14 @@ fn handle_request_device(
     if let Some(Resource::Adapter(adapter_resource)) = client.objects.get_mut(&adapter_id) {
         adapter_resource.consumed = true;
     }
-    let state = create_device_state(event_tx, client.client, device_id, device, queue);
+    let state = create_device_state(
+        event_tx,
+        client.client,
+        device_id,
+        device,
+        queue,
+        device_limits.clone(),
+    );
     client
         .objects
         .insert(device_id, Resource::Device(Rc::new(RefCell::new(state))));
@@ -925,7 +1000,7 @@ fn handle_request_device(
         request,
         device: device_id,
         queue: queue_id,
-        result: Ok(()),
+        result: Ok(Box::new(device_limits)),
     });
 }
 
@@ -935,6 +1010,7 @@ fn create_device_state(
     device_id: ObjectId,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    limits: SupportedLimits,
 ) -> DeviceState {
     let raised = Arc::new(Mutex::new(Vec::new()));
     let raised_for_errors = Arc::clone(&raised);
@@ -996,6 +1072,7 @@ fn create_device_state(
     DeviceState {
         device,
         queue,
+        limits,
         held: Vec::new(),
         outstanding_work_done: Vec::new(),
         error_scopes: Vec::new(),
@@ -1031,6 +1108,19 @@ fn handle_create_buffer(
         client.objects.insert(buffer_id, Resource::Invalid);
         return;
     };
+    if descriptor.invalid_usage {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from("buffer usage is invalid"),
+            },
+        );
+        client.objects.insert(buffer_id, Resource::Invalid);
+        return;
+    }
     let device = state.borrow().device.clone();
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(descriptor.label.as_str()),
@@ -1071,7 +1161,10 @@ fn handle_destroy_buffer(client: &mut ClientState, buffer_id: ObjectId) {
         buffer_resource.destroyed = true;
         buffer_resource.mapped = false;
         buffer_resource.current_map = None;
-        buffer_resource.buffer.destroy();
+        // Note: wgpu rejects bind groups referencing a destroyed buffer, while
+        // WebGPU keeps a destroyed buffer valid to use with its device. The
+        // wgpu buffer stays alive until the object is released; operations
+        // that invalidate on a destroyed buffer check `destroyed` here.
     }
 }
 
@@ -1519,13 +1612,40 @@ fn handle_create_compute_pipeline(
         client.objects.insert(pipeline_id, Resource::Invalid);
         return;
     };
+    let layout = match descriptor.layout {
+        Some(layout_id) => match client.objects.get(&layout_id) {
+            Some(Resource::PipelineLayout(layout)) => Some(layout.clone()),
+            _ => {
+                dispatch_one_error(
+                    client,
+                    device_id,
+                    &state,
+                    GpuErrorData {
+                        kind: GpuErrorKind::Validation,
+                        message: String::from("pipeline layout is invalid"),
+                    },
+                );
+                client.objects.insert(pipeline_id, Resource::Invalid);
+                return;
+            }
+        },
+        None => None,
+    };
     let module = module.clone();
+    let constants: Vec<(&str, f64)> = descriptor
+        .constants
+        .iter()
+        .map(|(name, value)| (name.as_str(), *value))
+        .collect();
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(descriptor.label.as_str()),
-        layout: None,
+        layout: layout.as_ref(),
         module: &module,
         entry_point: descriptor.entry_point.as_deref(),
-        compilation_options: Default::default(),
+        compilation_options: PipelineCompilationOptions {
+            constants: &constants,
+            zero_initialize_workgroup_memory: true,
+        },
         cache: None,
     });
     client
@@ -1572,12 +1692,38 @@ fn handle_create_compute_pipeline_async(
             return;
         }
     };
+    let layout = match descriptor.layout {
+        Some(layout_id) => match client.objects.get(&layout_id) {
+            Some(Resource::PipelineLayout(layout)) => Some(layout.clone()),
+            _ => {
+                let error = GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("pipeline layout is invalid"),
+                };
+                client.objects.insert(pipeline_id, Resource::Invalid);
+                client.reply(WebGpuReplyBody::ComputePipeline {
+                    request,
+                    result: ComputePipelineResult::ValidationError(error),
+                });
+                return;
+            }
+        },
+        None => None,
+    };
+    let constants: Vec<(&str, f64)> = descriptor
+        .constants
+        .iter()
+        .map(|(name, value)| (name.as_str(), *value))
+        .collect();
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(descriptor.label.as_str()),
-        layout: None,
+        layout: layout.as_ref(),
         module: &module,
         entry_point: descriptor.entry_point.as_deref(),
-        compilation_options: Default::default(),
+        compilation_options: PipelineCompilationOptions {
+            constants: &constants,
+            zero_initialize_workgroup_memory: true,
+        },
         cache: None,
     });
     let errors = drain_wgpu_errors(&state);
@@ -1628,9 +1774,59 @@ fn handle_get_bind_group_layout(
         client.objects.insert(layout_id, Resource::Invalid);
         return;
     };
-    client
-        .objects
-        .insert(layout_id, Resource::BindGroupLayout(layout));
+    client.objects.insert(
+        layout_id,
+        Resource::BindGroupLayout(BindGroupLayoutResource {
+            layout,
+            external_texture_bindings: Vec::new(),
+        }),
+    );
+}
+
+fn external_texture_validation_message(view: &TextureViewResource) -> Option<String> {
+    if !view.usage.contains(TextureUsages::TEXTURE_BINDING) {
+        return Some(String::from(
+            "external texture view usage lacks TEXTURE_BINDING",
+        ));
+    }
+    if view.dimension != TextureViewDimension::D2 {
+        return Some(String::from("external texture view dimension must be 2d"));
+    }
+    if view.mip_level_count != 1 {
+        return Some(String::from(
+            "external texture view mip level count must be 1",
+        ));
+    }
+    if !matches!(
+        view.format,
+        TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm | TextureFormat::Rgba16Float
+    ) {
+        return Some(String::from(
+            "external texture view format is not supported",
+        ));
+    }
+    if view.sample_count != 1 {
+        return Some(String::from("external texture sample count must be 1"));
+    }
+    None
+}
+
+fn create_external_texture(device: &wgpu::Device, view: &TextureViewResource) -> ExternalTexture {
+    let descriptor = ExternalTextureDescriptor {
+        label: None,
+        width: view.width,
+        height: view.height,
+        format: ExternalTextureFormat::Rgba,
+        yuv_conversion_matrix: [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+        gamut_conversion_matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        src_transfer_function: ExternalTextureTransferFunction::default(),
+        dst_transfer_function: ExternalTextureTransferFunction::default(),
+        sample_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        load_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+    device.create_external_texture(&descriptor, &[&view.view])
 }
 
 fn handle_create_bind_group(
@@ -1644,38 +1840,51 @@ fn handle_create_bind_group(
         return;
     };
     let device = state.borrow().device.clone();
-    let Some(Resource::BindGroupLayout(layout)) = client.objects.get(&descriptor.layout) else {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("bind group layout is invalid"),
-            },
-        );
-        client.objects.insert(group_id, Resource::Invalid);
-        return;
+    let (layout, external_texture_bindings) = match client.objects.get(&descriptor.layout) {
+        Some(Resource::BindGroupLayout(layout)) => (
+            layout.layout.clone(),
+            layout.external_texture_bindings.clone(),
+        ),
+        _ => {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("bind group layout is invalid"),
+                },
+            );
+            client.objects.insert(group_id, Resource::Invalid);
+            return;
+        }
     };
-    let layout = layout.clone();
     enum OwnedBindingResource {
         Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
         Sampler(wgpu::Sampler),
-        TextureView(wgpu::TextureView),
+        TextureView(TextureViewResource),
+        ExternalTexture(usize),
     }
     let mut resources: Vec<OwnedBindingResource> = Vec::with_capacity(descriptor.entries.len());
+    let mut external_textures: Vec<ExternalTexture> = Vec::new();
     let mut validation_message = None;
     for entry in &descriptor.entries {
+        let expects_external_texture = external_texture_bindings.contains(&entry.binding);
         match &entry.resource {
             BindGroupResourceDescriptor::Buffer {
                 buffer,
                 offset,
                 size,
             } => match client.objects.get(buffer) {
-                Some(Resource::Buffer(buffer_resource)) if !buffer_resource.destroyed => {
-                    let end = size.map(|size| offset.saturating_add(size));
+                Some(Resource::Buffer(buffer_resource)) => {
+                    let effective_size = match size {
+                        Some(size) => *size,
+                        None => buffer_resource.size.saturating_sub(*offset),
+                    };
+                    let end = offset.saturating_add(effective_size);
                     if *offset > buffer_resource.size
-                        || end.is_some_and(|end| end > buffer_resource.size)
+                        || effective_size == 0
+                        || end > buffer_resource.size
                     {
                         validation_message = Some(String::from(
                             "bind group buffer range is outside the buffer",
@@ -1707,11 +1916,60 @@ fn handle_create_bind_group(
             BindGroupResourceDescriptor::TextureView(view_id) => {
                 match client.objects.get(view_id) {
                     Some(Resource::TextureView(view)) => {
-                        resources.push(OwnedBindingResource::TextureView(view.clone()));
+                        if expects_external_texture {
+                            if let Some(message) = external_texture_validation_message(view) {
+                                validation_message = Some(message);
+                                break;
+                            }
+                            let index = external_textures.len();
+                            external_textures.push(create_external_texture(&device, view));
+                            resources.push(OwnedBindingResource::ExternalTexture(index));
+                        } else {
+                            resources.push(OwnedBindingResource::TextureView(view.clone()));
+                        }
                     }
                     _ => {
                         validation_message =
                             Some(String::from("bind group texture view is invalid"));
+                        break;
+                    }
+                }
+            }
+            BindGroupResourceDescriptor::Texture(texture_id) => {
+                match client.objects.get(texture_id) {
+                    Some(Resource::Texture(texture)) => {
+                        let dimension = match texture.descriptor.dimension {
+                            TextureDimension::D1 => TextureViewDimension::D1,
+                            TextureDimension::D2 => TextureViewDimension::D2,
+                            TextureDimension::D3 => TextureViewDimension::D3,
+                        };
+                        let view = TextureViewResource {
+                            view: texture
+                                .texture
+                                .create_view(&wgpu::TextureViewDescriptor::default()),
+                            format: texture.descriptor.format,
+                            aspect: TextureAspect::All,
+                            dimension,
+                            mip_level_count: texture.descriptor.mip_level_count,
+                            sample_count: texture.descriptor.sample_count,
+                            usage: texture.descriptor.usage,
+                            width: texture.descriptor.size.width,
+                            height: texture.descriptor.size.height,
+                        };
+                        if expects_external_texture {
+                            if let Some(message) = external_texture_validation_message(&view) {
+                                validation_message = Some(message);
+                                break;
+                            }
+                            let index = external_textures.len();
+                            external_textures.push(create_external_texture(&device, &view));
+                            resources.push(OwnedBindingResource::ExternalTexture(index));
+                        } else {
+                            resources.push(OwnedBindingResource::TextureView(view));
+                        }
+                    }
+                    _ => {
+                        validation_message = Some(String::from("bind group texture is invalid"));
                         break;
                     }
                 }
@@ -1746,7 +2004,12 @@ fn handle_create_bind_group(
                     })
                 }
                 OwnedBindingResource::Sampler(sampler) => wgpu::BindingResource::Sampler(sampler),
-                OwnedBindingResource::TextureView(view) => wgpu::BindingResource::TextureView(view),
+                OwnedBindingResource::TextureView(view) => {
+                    wgpu::BindingResource::TextureView(&view.view)
+                }
+                OwnedBindingResource::ExternalTexture(index) => {
+                    wgpu::BindingResource::ExternalTexture(&external_textures[*index])
+                }
             },
         })
         .collect();
@@ -1755,7 +2018,9 @@ fn handle_create_bind_group(
         layout: &layout,
         entries: &entries,
     });
-    client.objects.insert(group_id, Resource::BindGroup(group));
+    client
+        .objects
+        .insert(group_id, Resource::BindGroup(group, external_textures));
 }
 
 fn handle_create_texture(
@@ -1769,6 +2034,19 @@ fn handle_create_texture(
         client.objects.insert(texture_id, Resource::Invalid);
         return;
     };
+    if descriptor.invalid_usage {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from("texture usage is invalid"),
+            },
+        );
+        client.objects.insert(texture_id, Resource::Invalid);
+        return;
+    }
     let device = state.borrow().device.clone();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(descriptor.label.as_str()),
@@ -1798,7 +2076,10 @@ fn handle_destroy_texture(client: &mut ClientState, texture_id: ObjectId) {
     };
     if !texture.destroyed {
         texture.destroyed = true;
-        texture.texture.destroy();
+        // Note: wgpu rejects views of a destroyed texture, while WebGPU keeps
+        // a destroyed texture valid to use with its device. The wgpu texture
+        // stays alive until the object is released; operations that invalidate
+        // on a destroyed texture check `destroyed` here.
     }
 }
 
@@ -1813,31 +2094,90 @@ fn handle_create_texture_view(
         client.objects.insert(view_id, Resource::Invalid);
         return;
     };
-    let Some(Resource::Texture(texture)) = client.objects.get(&texture_id) else {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("texture view texture is invalid"),
-            },
-        );
-        client.objects.insert(view_id, Resource::Invalid);
-        return;
+    let view_resource = {
+        let Some(Resource::Texture(texture)) = client.objects.get(&texture_id) else {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("texture view texture is invalid"),
+                },
+            );
+            client.objects.insert(view_id, Resource::Invalid);
+            return;
+        };
+        let default_dimension = match texture.descriptor.dimension {
+            TextureDimension::D1 => TextureViewDimension::D1,
+            TextureDimension::D2 => {
+                if texture.descriptor.size.depth_or_array_layers > 1 {
+                    TextureViewDimension::D2Array
+                } else {
+                    TextureViewDimension::D2
+                }
+            }
+            TextureDimension::D3 => TextureViewDimension::D3,
+        };
+        let format = descriptor.format.unwrap_or(texture.descriptor.format);
+        let dimension = descriptor.dimension.unwrap_or(default_dimension);
+        let usage = match descriptor.usage {
+            Some(usage) if !usage.is_empty() => {
+                if !texture.descriptor.usage.contains(usage)
+                    || (texture
+                        .descriptor
+                        .usage
+                        .contains(TextureUsages::TRANSIENT_ATTACHMENT)
+                        && usage != texture.descriptor.usage)
+                {
+                    dispatch_one_error(
+                        client,
+                        device_id,
+                        &state,
+                        GpuErrorData {
+                            kind: GpuErrorKind::Validation,
+                            message: String::from("texture view usage is invalid"),
+                        },
+                    );
+                    client.objects.insert(view_id, Resource::Invalid);
+                    return;
+                }
+                usage
+            }
+            _ => texture.descriptor.usage,
+        };
+        let mip_level_count = descriptor.mip_level_count.unwrap_or_else(|| {
+            texture
+                .descriptor
+                .mip_level_count
+                .saturating_sub(descriptor.base_mip_level)
+        });
+        let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some(descriptor.label.as_str()),
+            format: descriptor.format,
+            dimension: descriptor.dimension,
+            usage: Some(usage),
+            aspect: descriptor.aspect,
+            base_mip_level: descriptor.base_mip_level,
+            mip_level_count: descriptor.mip_level_count,
+            base_array_layer: descriptor.base_array_layer,
+            array_layer_count: descriptor.array_layer_count,
+        });
+        TextureViewResource {
+            view,
+            format,
+            aspect: descriptor.aspect,
+            dimension,
+            mip_level_count,
+            sample_count: texture.descriptor.sample_count,
+            usage,
+            width: texture.descriptor.size.width,
+            height: texture.descriptor.size.height,
+        }
     };
-    let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
-        label: Some(descriptor.label.as_str()),
-        format: descriptor.format,
-        dimension: descriptor.dimension,
-        usage: None,
-        aspect: descriptor.aspect,
-        base_mip_level: descriptor.base_mip_level,
-        mip_level_count: descriptor.mip_level_count,
-        base_array_layer: descriptor.base_array_layer,
-        array_layer_count: descriptor.array_layer_count,
-    });
-    client.objects.insert(view_id, Resource::TextureView(view));
+    client
+        .objects
+        .insert(view_id, Resource::TextureView(view_resource));
 }
 
 fn handle_create_sampler(
@@ -1880,14 +2220,37 @@ fn handle_create_bind_group_layout(
         client.objects.insert(layout_id, Resource::Invalid);
         return;
     };
+    if let Some(message) = descriptor.validation_error {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message,
+            },
+        );
+        client.objects.insert(layout_id, Resource::Invalid);
+        return;
+    }
+    let external_texture_bindings = descriptor
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.ty, BindingType::ExternalTexture))
+        .map(|entry| entry.binding)
+        .collect();
     let device = state.borrow().device.clone();
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(descriptor.label.as_str()),
         entries: &descriptor.entries,
     });
-    client
-        .objects
-        .insert(layout_id, Resource::BindGroupLayout(layout));
+    client.objects.insert(
+        layout_id,
+        Resource::BindGroupLayout(BindGroupLayoutResource {
+            layout,
+            external_texture_bindings,
+        }),
+    );
 }
 
 fn handle_create_pipeline_layout(
@@ -1900,10 +2263,28 @@ fn handle_create_pipeline_layout(
         client.objects.insert(layout_id, Resource::Invalid);
         return;
     };
+    let max_bind_groups = state.borrow().limits.limits.max_bind_groups as usize;
+    if descriptor.bind_group_layouts.len() > max_bind_groups {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from("too many bind group layouts in pipeline layout"),
+            },
+        );
+        client.objects.insert(layout_id, Resource::Invalid);
+        return;
+    }
     let mut layouts = Vec::with_capacity(descriptor.bind_group_layouts.len());
     for layout in &descriptor.bind_group_layouts {
+        let Some(layout) = layout else {
+            layouts.push(None);
+            continue;
+        };
         match client.objects.get(layout) {
-            Some(Resource::BindGroupLayout(layout)) => layouts.push(Some(layout.clone())),
+            Some(Resource::BindGroupLayout(layout)) => layouts.push(Some(layout.layout.clone())),
             _ => {
                 dispatch_one_error(
                     client,
@@ -2021,13 +2402,33 @@ fn handle_create_render_pipeline(
             })
         })
         .collect();
+    let vertex_constants: Vec<(&str, f64)> = descriptor
+        .vertex
+        .constants
+        .iter()
+        .map(|(name, value)| (name.as_str(), *value))
+        .collect();
+    let fragment_constants: Vec<(&str, f64)> = descriptor
+        .fragment
+        .as_ref()
+        .map(|fragment| {
+            fragment
+                .constants
+                .iter()
+                .map(|(name, value)| (name.as_str(), *value))
+                .collect()
+        })
+        .unwrap_or_default();
     let fragment = descriptor
         .fragment
         .as_ref()
         .map(|fragment| wgpu::FragmentState {
             module: fragment_module.as_ref().expect("validated fragment module"),
             entry_point: fragment.entry_point.as_deref(),
-            compilation_options: Default::default(),
+            compilation_options: PipelineCompilationOptions {
+                constants: &fragment_constants,
+                zero_initialize_workgroup_memory: true,
+            },
             targets: &fragment.targets,
         });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2036,7 +2437,10 @@ fn handle_create_render_pipeline(
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: descriptor.vertex.entry_point.as_deref(),
-            compilation_options: Default::default(),
+            compilation_options: PipelineCompilationOptions {
+                constants: &vertex_constants,
+                zero_initialize_workgroup_memory: true,
+            },
             buffers: &vertex_buffers,
         },
         primitive: descriptor.primitive,
@@ -2080,7 +2484,7 @@ fn handle_create_query_set(
             QueryType::Occlusion => wgpu::QueryType::Occlusion,
             QueryType::Timestamp => wgpu::QueryType::Timestamp,
         },
-        count: descriptor.count,
+        count: descriptor.count.max(1),
     });
     client
         .objects
@@ -2693,7 +3097,7 @@ fn handle_finish(
                         } => {
                             let bind_group =
                                 group.and_then(|group_id| match client.objects.get(&group_id) {
-                                    Some(Resource::BindGroup(group)) => Some(group.clone()),
+                                    Some(Resource::BindGroup(group, ..)) => Some(group.clone()),
                                     _ => {
                                         dispatch_one_error(
                                             client,
@@ -3071,6 +3475,7 @@ fn handle_render_pass(
     struct ResolvedColor {
         view: wgpu::TextureView,
         resolve_target: Option<wgpu::TextureView>,
+        depth_slice: Option<u32>,
         clear_value: [f64; 4],
         load_op: RenderLoadOp,
         store_op: RenderStoreOp,
@@ -3083,14 +3488,14 @@ fn handle_render_pass(
             continue;
         };
         let view = match client.objects.get(&attachment.view) {
-            Some(Resource::TextureView(view)) => Some(view.clone()),
+            Some(Resource::TextureView(view)) => Some(view.view.clone()),
             _ => None,
         };
         let resolve_target =
             attachment
                 .resolve_target
                 .and_then(|target| match client.objects.get(&target) {
-                    Some(Resource::TextureView(view)) => Some(view.clone()),
+                    Some(Resource::TextureView(view)) => Some(view.view.clone()),
                     _ => {
                         dispatch_one_error(
                             client,
@@ -3108,6 +3513,7 @@ fn handle_render_pass(
             Some(view) => colors.push(Some(ResolvedColor {
                 view,
                 resolve_target,
+                depth_slice: attachment.depth_slice,
                 clear_value: attachment.clear_value,
                 load_op: attachment.load_op,
                 store_op: attachment.store_op,
@@ -3139,8 +3545,47 @@ fn handle_render_pass(
     if let Some(attachment) = &descriptor.depth_stencil_attachment {
         match client.objects.get(&attachment.view) {
             Some(Resource::TextureView(view)) => {
+                let (has_depth, has_stencil) = match view.aspect {
+                    TextureAspect::DepthOnly => (true, false),
+                    TextureAspect::StencilOnly => (false, true),
+                    TextureAspect::All => (
+                        view.format.has_depth_aspect(),
+                        view.format.has_stencil_aspect(),
+                    ),
+                    TextureAspect::Plane0 | TextureAspect::Plane1 | TextureAspect::Plane2 => {
+                        (false, false)
+                    }
+                };
+                let depth_ops_ok = if has_depth && !attachment.depth_read_only {
+                    attachment.depth_load_op.is_some() && attachment.depth_store_op.is_some()
+                } else {
+                    attachment.depth_load_op.is_none() && attachment.depth_store_op.is_none()
+                };
+                let stencil_ops_ok = if has_stencil && !attachment.stencil_read_only {
+                    attachment.stencil_load_op.is_some() && attachment.stencil_store_op.is_some()
+                } else {
+                    attachment.stencil_load_op.is_none() && attachment.stencil_store_op.is_none()
+                };
+                let transient_ok = !view.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT)
+                    || ((!has_depth
+                        || (attachment.depth_load_op == Some(RenderLoadOp::Clear)
+                            && attachment.depth_store_op == Some(RenderStoreOp::Discard)))
+                        && (!has_stencil
+                            || (attachment.stencil_load_op == Some(RenderLoadOp::Clear)
+                                && attachment.stencil_store_op == Some(RenderStoreOp::Discard))));
+                if !depth_ops_ok || !stencil_ops_ok || !transient_ok {
+                    dispatch_one_error(
+                        client,
+                        device_id,
+                        state,
+                        GpuErrorData {
+                            kind: GpuErrorKind::Validation,
+                            message: String::from("depth/stencil attachment settings are invalid"),
+                        },
+                    );
+                }
                 depth_stencil = Some(ResolvedDepthStencil {
-                    view: view.clone(),
+                    view: view.view.clone(),
                     depth_clear: attachment.depth_clear_value,
                     stencil_clear: attachment.stencil_clear_value,
                     depth_load: attachment.depth_load_op,
@@ -3167,7 +3612,7 @@ fn handle_render_pass(
                 .as_ref()
                 .map(|attachment| wgpu::RenderPassColorAttachment {
                     view: &attachment.view,
-                    depth_slice: None,
+                    depth_slice: attachment.depth_slice,
                     resolve_target: attachment.resolve_target.as_ref(),
                     ops: wgpu::Operations {
                         load: match attachment.load_op {
@@ -3277,7 +3722,7 @@ fn handle_render_pass(
                 offsets,
             } => {
                 let bind_group = group.and_then(|group_id| match client.objects.get(&group_id) {
-                    Some(Resource::BindGroup(group)) => Some(group.clone()),
+                    Some(Resource::BindGroup(group, ..)) => Some(group.clone()),
                     _ => {
                         dispatch_one_error(
                             client,

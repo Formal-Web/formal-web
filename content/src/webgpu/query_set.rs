@@ -21,9 +21,13 @@ pub(crate) struct GpuQuerySet {
     #[ignore_trace]
     pub(crate) handle: ObjectHandle,
     #[ignore_trace]
+    device: ObjectId,
+    #[ignore_trace]
     ty: QueryType,
     #[ignore_trace]
     count: u32,
+    #[ignore_trace]
+    valid: bool,
     #[ignore_trace]
     destroyed: Rc<Cell<bool>>,
     #[ignore_trace]
@@ -39,17 +43,28 @@ impl GpuObjectBase for GpuQuerySet {
 impl GpuQuerySet {
     pub(crate) fn new(
         client: ClientId,
+        device: ObjectId,
         handle: ObjectHandle,
         descriptor: &ipc_messages::webgpu::QuerySetDescriptorData,
     ) -> Self {
         Self {
             client,
             handle,
+            device,
             ty: descriptor.ty,
             count: descriptor.count,
+            valid: descriptor.count <= 4096,
             destroyed: Rc::new(Cell::new(false)),
             label: Rc::new(RefCell::new(descriptor.label.clone())),
         }
+    }
+
+    pub(crate) fn device(&self) -> ObjectId {
+        self.device
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.valid && !self.destroyed.get()
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-type>
@@ -101,7 +116,7 @@ impl GpuQuerySet {
                 descriptor: descriptor.clone(),
             },
         )?;
-        let query_set = GpuQuerySet::new(client, handle, &descriptor);
+        let query_set = GpuQuerySet::new(client, device, handle, &descriptor);
         crate::webidl::bindings::create_interface_instance::<Types, GpuQuerySet>(query_set, ec)
     }
 }

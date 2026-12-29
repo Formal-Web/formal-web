@@ -10,7 +10,7 @@ use ipc_messages::webgpu::{
     ComputePipelineDescriptor, DepthStencilAttachmentData, DeviceDescriptor, ErrorFilter,
     FragmentStateData, ObjectId, PipelineLayoutDescriptor, PowerPreference, QuerySetDescriptorData,
     QueryType, RenderLoadOp, RenderPassDescriptorData, RenderPipelineDescriptor, RenderStoreOp,
-    SamplerDescriptorData, ShaderModuleDescriptor, TexelCopyBufferInfoData,
+    RequestedLimit, SamplerDescriptorData, ShaderModuleDescriptor, TexelCopyBufferInfoData,
     TexelCopyTextureInfoData, TextureDescriptorData, TextureViewDescriptorData,
     VertexBufferLayoutData, VertexStateData, address_mode_by_name, blend_factor_by_name,
     blend_operation_by_name, compare_function_by_name, filter_mode_by_name,
@@ -21,10 +21,10 @@ use js_engine::{Completion, ExecutionContext, JsTypes};
 use wgpu_types::{
     BindGroupLayoutEntry, BindingType, BlendComponent, BlendState, BufferBindingType, BufferUsages,
     ColorTargetState, ColorWrites, CompareFunction, DepthBiasState, DepthStencilState, Extent3d,
-    Features, IndexFormat, Limits, MultisampleState, PrimitiveState, PrimitiveTopology,
-    SamplerBindingType, ShaderStages, StencilFaceState, StencilState, StorageTextureAccess,
-    TextureAspect, TextureDimension, TextureSampleType, TextureUsages, TextureViewDimension,
-    VertexAttribute, VertexFormat, VertexStepMode,
+    Features, IndexFormat, MultisampleState, PrimitiveState, PrimitiveTopology, SamplerBindingType,
+    ShaderStages, StencilFaceState, StencilState, StorageTextureAccess, TextureAspect,
+    TextureDimension, TextureSampleType, TextureUsages, TextureViewDimension, VertexAttribute,
+    VertexFormat, VertexStepMode,
 };
 
 use crate::html::event_handler::{
@@ -39,7 +39,8 @@ use crate::webgpu::bind_group::GpuBindGroup;
 use crate::webgpu::buffer::GpuBuffer;
 use crate::webgpu::canvas::{CanvasConfiguration, GpuCanvasContext, canvas_object};
 use crate::webgpu::command_encoder::{
-    GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder, GpuRenderPassEncoder,
+    ComputePassDescriptor, ComputePassTimestampWrites, GpuCommandBuffer, GpuCommandEncoder,
+    GpuComputePassEncoder, GpuRenderPassEncoder,
 };
 use crate::webgpu::common::{GpuObjectBase, label_value, set_label_value};
 use crate::webgpu::device::GpuDevice;
@@ -64,9 +65,10 @@ use crate::webidl::bindings::{
 use crate::webidl::dictionary::{DictionaryAccess, convert_js_to_dictionary};
 use crate::webidl::{
     AllowSharedBufferSource, ExceptionBehavior, callback_function_value,
-    convert_js_to_allow_shared_buffer_source, convert_js_to_enumeration, convert_js_to_sequence,
-    convert_js_to_unsigned_long_long, convert_js_to_usv_string, enforce_range_unsigned_long,
-    invoke_callback_function, nullable_value,
+    convert_js_to_allow_shared_buffer_source, convert_js_to_clamped_unsigned_short,
+    convert_js_to_enumeration, convert_js_to_sequence, convert_js_to_unsigned_long_long,
+    convert_js_to_usv_string, enforce_range_unsigned_long, invoke_callback_function,
+    nullable_value,
 };
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -335,8 +337,7 @@ fn convert_device_descriptor(
             required_features |= feature;
         }
     }
-    let mut required_limits = Limits::defaults();
-    let mut invalid_required_limits = false;
+    let mut required_limits = Vec::new();
     if let Some(limits_value) = dict.get_member("requiredLimits", ec)? {
         let entries = crate::webidl::convert_js_to_record(
             limits_value,
@@ -351,18 +352,8 @@ fn convert_device_descriptor(
             },
         )?;
         for (name, value) in entries {
-            let Some(value) = value else {
-                continue;
-            };
-            if (name == "minUniformBufferOffsetAlignment"
-                || name == "minStorageBufferOffsetAlignment")
-                && (value == 0 || value >= (1u64 << 32) || !value.is_power_of_two())
-            {
-                invalid_required_limits = true;
-                continue;
-            }
-            if !ipc_messages::webgpu::set_limit(&mut required_limits, &name, value) {
-                invalid_required_limits = true;
+            if let Some(value) = value {
+                required_limits.push(RequestedLimit { name, value });
             }
         }
     }
@@ -370,7 +361,6 @@ fn convert_device_descriptor(
         label,
         required_features,
         required_limits,
-        invalid_required_limits,
     })
 }
 
@@ -383,12 +373,22 @@ fn convert_buffer_descriptor(
     let size = required_u64(&dict, "size", ec)?;
     let usage_value = required_member(&dict, "usage", ec)?;
     let usage_bits = enforce_range_unsigned_long(&usage_value, ec)?;
+    let allowed_usages = 0x03ff;
+    let map_read = 0x0001;
+    let map_write = 0x0002;
+    let copy_src = 0x0004;
+    let copy_dst = 0x0008;
+    let invalid_usage = usage_bits == 0
+        || usage_bits & !allowed_usages != 0
+        || (usage_bits & map_read != 0 && usage_bits & !(copy_dst | map_read) != 0)
+        || (usage_bits & map_write != 0 && usage_bits & !(copy_src | map_write) != 0);
     let mapped_at_creation = member_bool(&dict, "mappedAtCreation", false, ec)?;
     Ok(BufferDescriptor {
         label,
         size,
         usage: BufferUsages::from_bits_truncate(usage_bits),
         mapped_at_creation,
+        invalid_usage,
     })
 }
 
@@ -401,6 +401,27 @@ fn convert_shader_module_descriptor(
     let code_value = required_member(&dict, "code", ec)?;
     let code = convert_js_to_usv_string(code_value, ec)?.to_rust_string();
     Ok(ShaderModuleDescriptor { label, code })
+}
+
+fn convert_pipeline_constants(
+    dict: &DictionaryAccess<Types>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<Vec<(String, f64)>, Types> {
+    let Some(constants_value) = dict.get_member("constants", ec)? else {
+        return Ok(Vec::new());
+    };
+    crate::webidl::convert_js_to_record(
+        constants_value,
+        ec,
+        |key, ec| ec.to_rust_string(key),
+        |value, ec| {
+            let number = ec.to_number(value)?;
+            if !number.is_finite() {
+                return Err(ec.new_type_error("pipeline constant value must be finite"));
+            }
+            Ok(number)
+        },
+    )
 }
 
 fn convert_compute_pipeline_descriptor(
@@ -417,7 +438,12 @@ fn convert_compute_pipeline_descriptor(
         }
         None
     } else {
-        return Err(ec.new_type_error("GPUPipelineLayout is not implemented"));
+        Some(object_id_of::<GpuPipelineLayout>(
+            &layout_value,
+            ec,
+            "GPUPipelineLayout",
+            |layout| layout.handle.id(),
+        )?)
     };
     let compute_value = required_member(&dict, "compute", ec)?;
     let compute = dictionary(Some(&compute_value), ec)?;
@@ -429,11 +455,13 @@ fn convert_compute_pipeline_descriptor(
         Some(value) => Some(convert_js_to_usv_string(value, ec)?.to_rust_string()),
         None => None,
     };
+    let constants = convert_pipeline_constants(&compute, ec)?;
     Ok(ComputePipelineDescriptor {
         label,
         layout,
         module,
         entry_point,
+        constants,
     })
 }
 
@@ -500,6 +528,15 @@ fn convert_bind_group_entry_resource(
         return Ok(BindGroupEntryDescriptor {
             binding,
             resource: BindGroupResourceDescriptor::TextureView(view.handle.id()),
+        });
+    }
+    if let Some(texture) = ec
+        .with_object_any(&object)
+        .and_then(|data| data.downcast_ref::<GpuTexture>().cloned())
+    {
+        return Ok(BindGroupEntryDescriptor {
+            binding,
+            resource: BindGroupResourceDescriptor::Texture(texture.handle.id()),
         });
     }
     let dict = convert_js_to_dictionary(resource, ec)?;
@@ -631,6 +668,10 @@ fn convert_texture_descriptor(
     })?;
     let usage_value = required_member(&dict, "usage", ec)?;
     let usage_bits = enforce_range_unsigned_long(&usage_value, ec)?;
+    let allowed_usages = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20;
+    let invalid_usage = usage_bits == 0
+        || usage_bits & !allowed_usages != 0
+        || (usage_bits & 0x20 != 0 && usage_bits != (0x20 | 0x10));
     let mut view_formats = Vec::new();
     if let Some(view_formats_value) = dict.get_member("viewFormats", ec)? {
         let names =
@@ -651,6 +692,7 @@ fn convert_texture_descriptor(
         format,
         usage: TextureUsages::from_bits_truncate(usage_bits),
         view_formats,
+        invalid_usage,
     })
 }
 
@@ -687,6 +729,12 @@ fn convert_texture_view_descriptor(
         }
         None => None,
     };
+    let usage = match dict.get_member("usage", ec)? {
+        Some(v) => Some(TextureUsages::from_bits_truncate(
+            enforce_range_unsigned_long(&v, ec)?,
+        )),
+        None => None,
+    };
     let aspect = match dict.get_member("aspect", ec)? {
         Some(v) => {
             match convert_js_to_enumeration(v, &["all", "stencil-only", "depth-only"], ec)? {
@@ -717,6 +765,7 @@ fn convert_texture_view_descriptor(
         label,
         format,
         dimension,
+        usage,
         aspect,
         base_mip_level,
         mip_level_count,
@@ -777,7 +826,7 @@ fn convert_sampler_descriptor(
         None => None,
     };
     let max_anisotropy = match dict.get_member("maxAnisotropy", ec)? {
-        Some(v) => enforce_range_unsigned_long(&v, ec)?.min(u16::MAX as u32) as u16,
+        Some(v) => convert_js_to_clamped_unsigned_short(&v, ec)?,
         None => 1,
     };
     let border_color = match dict.get_member("borderColor", ec)? {
@@ -881,6 +930,7 @@ fn convert_bind_group_layout_descriptor(
     let dict = dictionary(value, ec)?;
     let label = member_string(&dict, "label", "", ec)?;
     let entries_value = required_member(&dict, "entries", ec)?;
+    let mut validation_error = None;
     let entries = convert_js_to_sequence(entries_value, ec, |entry, ec| {
         let entry_dict = convert_js_to_dictionary(&entry, ec)?;
         let binding_value = required_member(&entry_dict, "binding", ec)?;
@@ -888,7 +938,22 @@ fn convert_bind_group_layout_descriptor(
         let visibility_value = required_member(&entry_dict, "visibility", ec)?;
         let visibility =
             ShaderStages::from_bits_truncate(enforce_range_unsigned_long(&visibility_value, ec)?);
-        let ty = if let Some(buffer_value) = entry_dict.get_member("buffer", ec)? {
+        let buffer_value = entry_dict.get_member("buffer", ec)?;
+        let sampler_value = entry_dict.get_member("sampler", ec)?;
+        let texture_value = entry_dict.get_member("texture", ec)?;
+        let storage_value = entry_dict.get_member("storageTexture", ec)?;
+        let external_texture_value = entry_dict.get_member("externalTexture", ec)?;
+        let binding_type_count = usize::from(buffer_value.is_some())
+            + usize::from(sampler_value.is_some())
+            + usize::from(texture_value.is_some())
+            + usize::from(storage_value.is_some())
+            + usize::from(external_texture_value.is_some());
+        if binding_type_count != 1 && validation_error.is_none() {
+            validation_error = Some(String::from(
+                "exactly one of buffer, sampler, texture, storageTexture, or externalTexture must be specified",
+            ));
+        }
+        let ty = if let Some(buffer_value) = buffer_value {
             let buffer_dict = convert_js_to_dictionary(&buffer_value, ec)?;
             let kind = member_enum_string(&buffer_dict, "type", "uniform", ec)?;
             let ty = match kind.as_str() {
@@ -907,7 +972,7 @@ fn convert_bind_group_layout_descriptor(
                 has_dynamic_offset,
                 min_binding_size,
             }
-        } else if let Some(sampler_value) = entry_dict.get_member("sampler", ec)? {
+        } else if let Some(sampler_value) = sampler_value {
             let sampler_dict = convert_js_to_dictionary(&sampler_value, ec)?;
             let kind = member_enum_string(&sampler_dict, "type", "filtering", ec)?;
             let ty = match kind.as_str() {
@@ -917,7 +982,7 @@ fn convert_bind_group_layout_descriptor(
                 _ => return Err(ec.new_type_error("invalid GPUSamplerBindingType")),
             };
             BindingType::Sampler(ty)
-        } else if let Some(texture_value) = entry_dict.get_member("texture", ec)? {
+        } else if let Some(texture_value) = texture_value {
             let texture_dict = convert_js_to_dictionary(&texture_value, ec)?;
             let sample = member_enum_string(&texture_dict, "sampleType", "float", ec)?;
             let sample_type = match sample.as_str() {
@@ -936,7 +1001,7 @@ fn convert_bind_group_layout_descriptor(
                 view_dimension,
                 multisampled,
             }
-        } else if let Some(storage_value) = entry_dict.get_member("storageTexture", ec)? {
+        } else if let Some(storage_value) = storage_value {
             let storage_dict = convert_js_to_dictionary(&storage_value, ec)?;
             let access_name = member_enum_string(&storage_dict, "access", "write-only", ec)?;
             let access = match access_name.as_str() {
@@ -956,6 +1021,8 @@ fn convert_bind_group_layout_descriptor(
                 format,
                 view_dimension,
             }
+        } else if external_texture_value.is_some() {
+            BindingType::ExternalTexture
         } else {
             BindingType::Buffer {
                 ty: BufferBindingType::Uniform,
@@ -970,7 +1037,11 @@ fn convert_bind_group_layout_descriptor(
             count: None,
         })
     })?;
-    Ok(BindGroupLayoutDescriptor { label, entries })
+    Ok(BindGroupLayoutDescriptor {
+        label,
+        entries,
+        validation_error,
+    })
 }
 
 fn convert_pipeline_layout_descriptor(
@@ -981,9 +1052,13 @@ fn convert_pipeline_layout_descriptor(
     let label = member_string(&dict, "label", "", ec)?;
     let layouts_value = required_member(&dict, "bindGroupLayouts", ec)?;
     let bind_group_layouts = convert_js_to_sequence(layouts_value, ec, |item, ec| {
+        if Types::value_is_null(&item) || Types::value_is_undefined(&item) {
+            return Ok(None);
+        }
         object_id_of::<GpuBindGroupLayout>(&item, ec, "GPUBindGroupLayout", |layout| {
             layout.handle.id()
         })
+        .map(Some)
     })?;
     Ok(PipelineLayoutDescriptor {
         label,
@@ -1030,6 +1105,7 @@ fn convert_render_pipeline_descriptor(
         Some(v) => Some(convert_js_to_usv_string(v, ec)?.to_rust_string()),
         None => None,
     };
+    let vertex_constants = convert_pipeline_constants(&vertex_dict, ec)?;
     let mut buffers = Vec::new();
     if let Some(buffers_value) = vertex_dict.get_member("buffers", ec)? {
         buffers = convert_js_to_sequence(buffers_value, ec, |item, ec| {
@@ -1079,6 +1155,7 @@ fn convert_render_pipeline_descriptor(
                 Some(v) => Some(convert_js_to_usv_string(v, ec)?.to_rust_string()),
                 None => None,
             };
+            let constants = convert_pipeline_constants(&fragment_dict, ec)?;
             let targets_value = required_member(&fragment_dict, "targets", ec)?;
             let targets = convert_js_to_sequence(targets_value, ec, |item, ec| {
                 if Types::value_is_null(&item) || Types::value_is_undefined(&item) {
@@ -1152,6 +1229,7 @@ fn convert_render_pipeline_descriptor(
             Some(FragmentStateData {
                 module,
                 entry_point,
+                constants,
                 targets,
             })
         }
@@ -1314,6 +1392,7 @@ fn convert_render_pipeline_descriptor(
         vertex: VertexStateData {
             module,
             entry_point,
+            constants: vertex_constants,
             buffers,
         },
         fragment,
@@ -1322,6 +1401,71 @@ fn convert_render_pipeline_descriptor(
         multisample,
         multiview,
     })
+}
+
+fn texture_view_id_from_value(
+    value: &JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<ObjectId, Types> {
+    let object = Types::value_as_object(value)
+        .ok_or_else(|| ec.new_type_error("expected GPUTextureView or GPUTexture"))?;
+    if let Some(view) = ec
+        .with_object_any(&object)
+        .and_then(|data| data.downcast_ref::<GpuTextureView>().cloned())
+    {
+        return Ok(view.handle.id());
+    }
+    if let Some(texture) = ec
+        .with_object_any(&object)
+        .and_then(|data| data.downcast_ref::<GpuTexture>().cloned())
+    {
+        return texture.default_view_id(ec);
+    }
+    Err(ec.new_type_error("expected GPUTextureView or GPUTexture"))
+}
+
+fn convert_gpu_color(
+    value: &JsValue,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<[f64; 4], Types> {
+    if Types::value_as_object(value).is_some() {
+        let iterator_key = ec.property_key_from_well_known_symbol("iterator");
+        let iterator_method = ec.get_method(value.clone(), iterator_key)?;
+        if iterator_method.is_some() {
+            let components = convert_js_to_sequence(value.clone(), ec, |item, ec| {
+                let number = ec.to_number(item)?;
+                if !number.is_finite() {
+                    return Err(ec.new_type_error("color component must be finite"));
+                }
+                Ok(number)
+            })?;
+            return Ok([
+                components.first().copied().unwrap_or(0.0),
+                components.get(1).copied().unwrap_or(0.0),
+                components.get(2).copied().unwrap_or(0.0),
+                components.get(3).copied().unwrap_or(1.0),
+            ]);
+        }
+        let dict = convert_js_to_dictionary(value, ec)?;
+        let channel =
+            |name: &str, ec: &mut dyn ExecutionContext<Types>| -> Completion<f64, Types> {
+                let channel_value = dict
+                    .get_member(name, ec)?
+                    .ok_or_else(|| ec.new_type_error(&format!("GPUColorDict is missing {name}")))?;
+                let number = ec.to_number(channel_value)?;
+                if !number.is_finite() {
+                    return Err(ec.new_type_error("color component must be finite"));
+                }
+                Ok(number)
+            };
+        return Ok([
+            channel("r", ec)?,
+            channel("g", ec)?,
+            channel("b", ec)?,
+            channel("a", ec)?,
+        ]);
+    }
+    Err(ec.new_type_error("expected GPUColor"))
 }
 
 fn convert_render_pass_descriptor(
@@ -1337,25 +1481,19 @@ fn convert_render_pass_descriptor(
         }
         let attachment_dict = convert_js_to_dictionary(&item, ec)?;
         let view_value = required_member(&attachment_dict, "view", ec)?;
-        let view = object_id_of::<GpuTextureView>(&view_value, ec, "GPUTextureView", |view| {
-            view.handle.id()
-        })?;
+        let view = texture_view_id_from_value(&view_value, ec)?;
         let resolve_target = match attachment_dict.get_member("resolveTarget", ec)? {
-            Some(v) if !Types::value_is_null(&v) && !Types::value_is_undefined(&v) => Some(
-                object_id_of::<GpuTextureView>(&v, ec, "GPUTextureView", |view| view.handle.id())?,
-            ),
+            Some(v) if !Types::value_is_null(&v) && !Types::value_is_undefined(&v) => {
+                Some(texture_view_id_from_value(&v, ec)?)
+            }
+            _ => None,
+        };
+        let depth_slice = match attachment_dict.get_member("depthSlice", ec)? {
+            Some(v) if !Types::value_is_undefined(&v) => Some(enforce_range_unsigned_long(&v, ec)?),
             _ => None,
         };
         let clear_value = match attachment_dict.get_member("clearValue", ec)? {
-            Some(v) if !Types::value_is_undefined(&v) => {
-                let components = convert_js_to_sequence(v, ec, |item, ec| ec.to_number(item))?;
-                [
-                    components.first().copied().unwrap_or(0.0),
-                    components.get(1).copied().unwrap_or(0.0),
-                    components.get(2).copied().unwrap_or(0.0),
-                    components.get(3).copied().unwrap_or(1.0),
-                ]
-            }
+            Some(v) if !Types::value_is_undefined(&v) => convert_gpu_color(&v, ec)?,
             _ => [0.0, 0.0, 0.0, 0.0],
         };
         let load_op = match member_enum_string(&attachment_dict, "loadOp", "load", ec)?.as_str() {
@@ -1372,6 +1510,7 @@ fn convert_render_pass_descriptor(
         Ok(Some(ColorAttachmentData {
             view,
             resolve_target,
+            depth_slice,
             clear_value,
             load_op,
             store_op,
@@ -1381,12 +1520,10 @@ fn convert_render_pass_descriptor(
         Some(v) if !Types::value_is_null(&v) && !Types::value_is_undefined(&v) => {
             let ds_dict = convert_js_to_dictionary(&v, ec)?;
             let view_value = required_member(&ds_dict, "view", ec)?;
-            let view = object_id_of::<GpuTextureView>(&view_value, ec, "GPUTextureView", |view| {
-                view.handle.id()
-            })?;
+            let view = texture_view_id_from_value(&view_value, ec)?;
             let depth_clear_value = match ds_dict.get_member("depthClearValue", ec)? {
                 Some(v) if !Types::value_is_undefined(&v) => ec.to_number(v.clone())? as f32,
-                _ => 0.0,
+                _ => f32::NAN,
             };
             let stencil_clear_value = match ds_dict.get_member("stencilClearValue", ec)? {
                 Some(v) if !Types::value_is_undefined(&v) => enforce_range_unsigned_long(&v, ec)?,
@@ -1426,7 +1563,6 @@ fn convert_render_pass_descriptor(
             let depth_store_op = parse_store("depthStoreOp", ec)?;
             let stencil_load_op = parse_op("stencilLoadOp", ec)?;
             let stencil_store_op = parse_store("stencilStoreOp", ec)?;
-            let _ = (depth_read_only, stencil_read_only);
             Some(DepthStencilAttachmentData {
                 view,
                 depth_clear_value,
@@ -1435,6 +1571,8 @@ fn convert_render_pass_descriptor(
                 stencil_clear_value,
                 stencil_load_op,
                 stencil_store_op,
+                depth_read_only,
+                stencil_read_only,
             })
         }
         _ => None,
@@ -3099,16 +3237,60 @@ impl WebIdlInterface<Types> for GpuCommandEncoder {
         );
         operation!(def, "clearBuffer", 1, encoder_clear_buffer);
         operation!(def, "resolveQuerySet", 5, encoder_resolve_query_set);
+        operation!(def, "pushDebugGroup", 1, encoder_push_debug_group);
+        operation!(def, "popDebugGroup", 0, encoder_pop_debug_group);
+        operation!(def, "insertDebugMarker", 1, encoder_insert_debug_marker);
         operation!(def, "finish", 0, encoder_finish);
     }
 }
+fn convert_compute_pass_descriptor(
+    value: Option<&JsValue>,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<ComputePassDescriptor, Types> {
+    let dict = dictionary(value, ec)?;
+    let label = member_string(&dict, "label", "", ec)?;
+    let timestamp_writes = match dict.get_member("timestampWrites", ec)? {
+        Some(v) if !Types::value_is_null(&v) && !Types::value_is_undefined(&v) => {
+            let tw_dict = convert_js_to_dictionary(&v, ec)?;
+            let query_set_value = required_member(&tw_dict, "querySet", ec)?;
+            let query_set = downcast::<GpuQuerySet>(&query_set_value, ec, "GPUQuerySet")?;
+            let beginning_of_pass_write_index =
+                match tw_dict.get_member("beginningOfPassWriteIndex", ec)? {
+                    Some(v) if !Types::value_is_undefined(&v) => {
+                        Some(enforce_range_unsigned_long(&v, ec)?)
+                    }
+                    _ => None,
+                };
+            let end_of_pass_write_index = match tw_dict.get_member("endOfPassWriteIndex", ec)? {
+                Some(v) if !Types::value_is_undefined(&v) => {
+                    Some(enforce_range_unsigned_long(&v, ec)?)
+                }
+                _ => None,
+            };
+            Some(ComputePassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index,
+                end_of_pass_write_index,
+            })
+        }
+        _ => None,
+    };
+    Ok(ComputePassDescriptor {
+        label,
+        timestamp_writes,
+    })
+}
+
 fn encoder_begin_compute_pass(
     this: &JsValue,
-    _args: &[JsValue],
+    args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let encoder = downcast::<GpuCommandEncoder>(this, ec, "GPUCommandEncoder")?;
-    Ok(Types::value_from_object(encoder.begin_compute_pass(ec)?))
+    let descriptor = convert_compute_pass_descriptor(args.first(), ec)?;
+    Ok(Types::value_from_object(
+        encoder.begin_compute_pass(descriptor, ec)?,
+    ))
 }
 fn encoder_copy_buffer_to_buffer(
     this: &JsValue,
@@ -3286,6 +3468,37 @@ fn encoder_resolve_query_set(
     encoder.resolve_query_set(query_set, first_query, query_count, destination, offset, ec)?;
     Ok(ec.value_undefined())
 }
+fn encoder_push_debug_group(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let encoder = downcast::<GpuCommandEncoder>(this, ec, "GPUCommandEncoder")?;
+    let undefined = ec.value_undefined();
+    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    encoder.push_debug_group(label, ec)?;
+    Ok(ec.value_undefined())
+}
+fn encoder_pop_debug_group(
+    this: &JsValue,
+    _args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let encoder = downcast::<GpuCommandEncoder>(this, ec, "GPUCommandEncoder")?;
+    encoder.pop_debug_group(ec)?;
+    Ok(ec.value_undefined())
+}
+fn encoder_insert_debug_marker(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let encoder = downcast::<GpuCommandEncoder>(this, ec, "GPUCommandEncoder")?;
+    let undefined = ec.value_undefined();
+    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    encoder.insert_debug_marker(label, ec)?;
+    Ok(ec.value_undefined())
+}
 fn encoder_finish(
     this: &JsValue,
     _args: &[JsValue],
@@ -3321,6 +3534,9 @@ impl WebIdlInterface<Types> for GpuComputePassEncoder {
             2,
             pass_dispatch_workgroups_indirect
         );
+        operation!(def, "pushDebugGroup", 1, pass_push_debug_group);
+        operation!(def, "popDebugGroup", 0, pass_pop_debug_group);
+        operation!(def, "insertDebugMarker", 1, pass_insert_debug_marker);
         operation!(def, "end", 0, pass_end);
     }
 }
@@ -3418,6 +3634,37 @@ fn pass_dispatch_workgroups_indirect(
     pass.dispatch_workgroups_indirect(buffer, offset, ec)?;
     Ok(ec.value_undefined())
 }
+fn pass_push_debug_group(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let pass = downcast::<GpuComputePassEncoder>(this, ec, "GPUComputePassEncoder")?;
+    let undefined = ec.value_undefined();
+    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    pass.push_debug_group(label, ec)?;
+    Ok(ec.value_undefined())
+}
+fn pass_pop_debug_group(
+    this: &JsValue,
+    _args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let pass = downcast::<GpuComputePassEncoder>(this, ec, "GPUComputePassEncoder")?;
+    pass.pop_debug_group(ec)?;
+    Ok(ec.value_undefined())
+}
+fn pass_insert_debug_marker(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let pass = downcast::<GpuComputePassEncoder>(this, ec, "GPUComputePassEncoder")?;
+    let undefined = ec.value_undefined();
+    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    pass.insert_debug_marker(label, ec)?;
+    Ok(ec.value_undefined())
+}
 fn pass_end(
     this: &JsValue,
     _args: &[JsValue],
@@ -3465,6 +3712,9 @@ impl WebIdlInterface<Types> for GpuRenderPassEncoder {
         );
         operation!(def, "endOcclusionQuery", 0, render_pass_end_occlusion_query);
         operation!(def, "executeBundles", 1, render_pass_execute_bundles);
+        operation!(def, "pushDebugGroup", 1, render_pass_push_debug_group);
+        operation!(def, "popDebugGroup", 0, render_pass_pop_debug_group);
+        operation!(def, "insertDebugMarker", 1, render_pass_insert_debug_marker);
         operation!(def, "end", 0, render_pass_end);
     }
 }
@@ -3788,6 +4038,37 @@ fn render_pass_execute_bundles(
     pass.execute_bundles(bundles, ec)?;
     Ok(ec.value_undefined())
 }
+fn render_pass_push_debug_group(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let pass = downcast::<GpuRenderPassEncoder>(this, ec, "GPURenderPassEncoder")?;
+    let undefined = ec.value_undefined();
+    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    pass.push_debug_group(label, ec)?;
+    Ok(ec.value_undefined())
+}
+fn render_pass_pop_debug_group(
+    this: &JsValue,
+    _args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let pass = downcast::<GpuRenderPassEncoder>(this, ec, "GPURenderPassEncoder")?;
+    pass.pop_debug_group(ec)?;
+    Ok(ec.value_undefined())
+}
+fn render_pass_insert_debug_marker(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let pass = downcast::<GpuRenderPassEncoder>(this, ec, "GPURenderPassEncoder")?;
+    let undefined = ec.value_undefined();
+    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    pass.insert_debug_marker(label, ec)?;
+    Ok(ec.value_undefined())
+}
 fn render_pass_end(
     this: &JsValue,
     _args: &[JsValue],
@@ -3994,6 +4275,9 @@ impl WebIdlInterface<Types> for GpuRenderBundleEncoder {
         operation!(def, "drawIndexed", 1, bundle_draw_indexed);
         operation!(def, "drawIndirect", 2, bundle_draw_indirect);
         operation!(def, "drawIndexedIndirect", 2, bundle_draw_indexed_indirect);
+        operation!(def, "pushDebugGroup", 1, bundle_push_debug_group);
+        operation!(def, "popDebugGroup", 0, bundle_pop_debug_group);
+        operation!(def, "insertDebugMarker", 1, bundle_insert_debug_marker);
         operation!(def, "finish", 0, bundle_finish);
     }
 }
@@ -4195,6 +4479,37 @@ fn bundle_draw_indexed_indirect(
     encoder.draw_indexed_indirect(buffer, offset, ec)?;
     Ok(ec.value_undefined())
 }
+fn bundle_push_debug_group(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let encoder = downcast::<GpuRenderBundleEncoder>(this, ec, "GPURenderBundleEncoder")?;
+    let undefined = ec.value_undefined();
+    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    encoder.push_debug_group(label, ec)?;
+    Ok(ec.value_undefined())
+}
+fn bundle_pop_debug_group(
+    this: &JsValue,
+    _args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let encoder = downcast::<GpuRenderBundleEncoder>(this, ec, "GPURenderBundleEncoder")?;
+    encoder.pop_debug_group(ec)?;
+    Ok(ec.value_undefined())
+}
+fn bundle_insert_debug_marker(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let encoder = downcast::<GpuRenderBundleEncoder>(this, ec, "GPURenderBundleEncoder")?;
+    let undefined = ec.value_undefined();
+    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    encoder.insert_debug_marker(label, ec)?;
+    Ok(ec.value_undefined())
+}
 fn bundle_finish(
     this: &JsValue,
     args: &[JsValue],
@@ -4334,6 +4649,7 @@ impl WebIdlNamespace<Types> for GpuTextureUsageNamespace {
         def.add_constant(ConstantDef::number("TEXTURE_BINDING", 0x0004 as f64));
         def.add_constant(ConstantDef::number("STORAGE_BINDING", 0x0008 as f64));
         def.add_constant(ConstantDef::number("RENDER_ATTACHMENT", 0x0010 as f64));
+        def.add_constant(ConstantDef::number("TRANSIENT_ATTACHMENT", 0x0020 as f64));
     }
 }
 pub(crate) struct GpuShaderStageNamespace;
@@ -4372,6 +4688,9 @@ impl WebIdlInterface<Types> for GpuPipelineError {
     const NAME: &'static str = "GPUPipelineError";
     fn parent_name() -> Option<&'static str> {
         Some("DOMException")
+    }
+    fn error_stack() -> bool {
+        true
     }
     fn secure_context() -> bool {
         true

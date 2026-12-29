@@ -6,7 +6,7 @@ use ipc_messages::webgpu::{
 };
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
-use wgpu_types::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use wgpu_types::{Extent3d, TextureAspect, TextureDimension, TextureFormat, TextureUsages};
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
@@ -174,6 +174,36 @@ impl GpuTexture {
         // Step 3: Return view.
         let view = GpuTextureView::new(handle, label);
         crate::webidl::bindings::create_interface_instance::<Types, GpuTextureView>(view, ec)
+    }
+
+    pub(crate) fn default_view_id(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<ObjectId, Types> {
+        let view_id = ObjectId(self.next_object.get());
+        self.next_object.set(view_id.0 + 1);
+        let descriptor = TextureViewDescriptorData {
+            label: String::new(),
+            format: None,
+            dimension: None,
+            usage: None,
+            aspect: TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: None,
+            base_array_layer: 0,
+            array_layer_count: None,
+        };
+        send_call(
+            ec,
+            self.client,
+            Call::CreateTextureView {
+                device: self.device,
+                texture: self.handle.id(),
+                view: view_id,
+                descriptor,
+            },
+        )?;
+        Ok(view_id)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gputexture-destroy>

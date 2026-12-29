@@ -5,7 +5,7 @@ use ipc_messages::webgpu::{
     AdapterReply, BindGroupDescriptor, BindGroupLayoutDescriptor, BufferDescriptor, Call, ClientId,
     ComputePipelineDescriptor, ErrorFilter, GpuErrorData, ObjectId, PipelineLayoutDescriptor,
     QuerySetDescriptorData, RenderPipelineDescriptor, SamplerDescriptorData,
-    ShaderModuleDescriptor, TextureDescriptorData,
+    ShaderModuleDescriptor, SupportedLimits, TextureDescriptorData,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers, gc_struct};
@@ -54,6 +54,8 @@ pub(crate) struct GpuDevice {
     #[ignore_trace]
     pub(crate) adapter_reply: AdapterReply,
     #[ignore_trace]
+    limits: SupportedLimits,
+    #[ignore_trace]
     features: wgpu_types::Features,
     buffers: GcCell<Vec<BufferShared>>,
     #[ignore_trace]
@@ -89,6 +91,7 @@ impl GpuDevice {
         next_object: Rc<Cell<usize>>,
         next_request: Rc<Cell<usize>>,
         adapter_reply: AdapterReply,
+        limits: SupportedLimits,
         features: wgpu_types::Features,
         label: String,
         handle: ObjectHandle,
@@ -105,6 +108,7 @@ impl GpuDevice {
             next_object,
             next_request,
             adapter_reply,
+            limits,
             features,
             buffers: gc_cell_new(Vec::new(), ec),
             handle,
@@ -159,7 +163,7 @@ impl GpuDevice {
             return Ok(object);
         }
         let object = create_interface_instance::<Types, GpuSupportedLimits>(
-            GpuSupportedLimits::new(self.adapter_reply.limits.clone()),
+            GpuSupportedLimits::new(self.limits.clone()),
             ec,
         )?;
         self.limits_object.set(Some(object.clone()), ec);

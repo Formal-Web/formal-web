@@ -241,6 +241,71 @@ impl GpuRenderBundleEncoder {
         })
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-pushdebuggroup>
+    pub(crate) fn push_debug_group(
+        &self,
+        label: String,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let state = self.state.borrow();
+        if state.finished {
+            drop(state);
+            send_call(
+                ec,
+                self.client,
+                Call::ReportValidationError {
+                    device: self.device,
+                    message: format!("render bundle encoder has finished: {label}"),
+                },
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-popdebuggroup>
+    pub(crate) fn pop_debug_group(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let state = self.state.borrow();
+        if state.finished {
+            drop(state);
+            send_call(
+                ec,
+                self.client,
+                Call::ReportValidationError {
+                    device: self.device,
+                    message: String::from("render bundle encoder has finished"),
+                },
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-insertdebugmarker>
+    pub(crate) fn insert_debug_marker(
+        &self,
+        label: String,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        let state = self.state.borrow();
+        if state.finished {
+            drop(state);
+            send_call(
+                ec,
+                self.client,
+                Call::ReportValidationError {
+                    device: self.device,
+                    message: format!("render bundle encoder has finished: {label}"),
+                },
+            )
+        } else {
+            Ok(())
+        }
+    }
+
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderbundleencoder-finish>
     pub(crate) fn finish(
         &self,

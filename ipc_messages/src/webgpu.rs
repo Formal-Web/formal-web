@@ -57,9 +57,243 @@ pub struct AdapterInfoData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterReply {
     pub features: Features,
-    pub limits: Limits,
+    pub limits: SupportedLimits,
     pub info: AdapterInfoData,
     pub is_fallback_adapter: bool,
+}
+
+/// <https://www.w3.org/TR/webgpu/#supported-limits>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupportedLimits {
+    pub limits: Limits,
+    pub max_storage_buffers_in_vertex_stage: u32,
+    pub max_storage_buffers_in_fragment_stage: u32,
+    pub max_storage_textures_in_vertex_stage: u32,
+    pub max_storage_textures_in_fragment_stage: u32,
+}
+
+impl SupportedLimits {
+    pub fn defaults() -> Self {
+        let limits = Limits::defaults();
+        Self {
+            max_storage_buffers_in_vertex_stage: limits.max_storage_buffers_per_shader_stage,
+            max_storage_buffers_in_fragment_stage: limits.max_storage_buffers_per_shader_stage,
+            max_storage_textures_in_vertex_stage: limits.max_storage_textures_per_shader_stage,
+            max_storage_textures_in_fragment_stage: limits.max_storage_textures_per_shader_stage,
+            limits,
+        }
+    }
+
+    pub fn from_adapter_limits(limits: Limits) -> Self {
+        Self {
+            max_storage_buffers_in_vertex_stage: limits.max_storage_buffers_per_shader_stage,
+            max_storage_buffers_in_fragment_stage: limits.max_storage_buffers_per_shader_stage,
+            max_storage_textures_in_vertex_stage: limits.max_storage_textures_per_shader_stage,
+            max_storage_textures_in_fragment_stage: limits.max_storage_textures_per_shader_stage,
+            limits,
+        }
+    }
+
+    pub fn is_alignment_limit(name: &str) -> bool {
+        matches!(
+            name,
+            "minUniformBufferOffsetAlignment" | "minStorageBufferOffsetAlignment"
+        )
+    }
+
+    pub fn value(&self, name: &str) -> Option<u64> {
+        let value = match name {
+            "maxTextureDimension1D" => self.limits.max_texture_dimension_1d as u64,
+            "maxTextureDimension2D" => self.limits.max_texture_dimension_2d as u64,
+            "maxTextureDimension3D" => self.limits.max_texture_dimension_3d as u64,
+            "maxTextureArrayLayers" => self.limits.max_texture_array_layers as u64,
+            "maxBindGroups" => self.limits.max_bind_groups as u64,
+            "maxBindGroupsPlusVertexBuffers" => {
+                self.limits.max_bind_groups_plus_vertex_buffers as u64
+            }
+            "maxBindingsPerBindGroup" => self.limits.max_bindings_per_bind_group as u64,
+            "maxDynamicUniformBuffersPerPipelineLayout" => {
+                self.limits.max_dynamic_uniform_buffers_per_pipeline_layout as u64
+            }
+            "maxDynamicStorageBuffersPerPipelineLayout" => {
+                self.limits.max_dynamic_storage_buffers_per_pipeline_layout as u64
+            }
+            "maxSampledTexturesPerShaderStage" => {
+                self.limits.max_sampled_textures_per_shader_stage as u64
+            }
+            "maxSamplersPerShaderStage" => self.limits.max_samplers_per_shader_stage as u64,
+            "maxStorageBuffersPerShaderStage" => {
+                self.limits.max_storage_buffers_per_shader_stage as u64
+            }
+            "maxStorageBuffersInVertexStage" => self.max_storage_buffers_in_vertex_stage as u64,
+            "maxStorageBuffersInFragmentStage" => self.max_storage_buffers_in_fragment_stage as u64,
+            "maxStorageTexturesPerShaderStage" => {
+                self.limits.max_storage_textures_per_shader_stage as u64
+            }
+            "maxStorageTexturesInVertexStage" => self.max_storage_textures_in_vertex_stage as u64,
+            "maxStorageTexturesInFragmentStage" => {
+                self.max_storage_textures_in_fragment_stage as u64
+            }
+            "maxUniformBuffersPerShaderStage" => {
+                self.limits.max_uniform_buffers_per_shader_stage as u64
+            }
+            "maxUniformBufferBindingSize" => self.limits.max_uniform_buffer_binding_size,
+            "maxStorageBufferBindingSize" => self.limits.max_storage_buffer_binding_size,
+            "minUniformBufferOffsetAlignment" => {
+                self.limits.min_uniform_buffer_offset_alignment as u64
+            }
+            "minStorageBufferOffsetAlignment" => {
+                self.limits.min_storage_buffer_offset_alignment as u64
+            }
+            "maxVertexBuffers" => self.limits.max_vertex_buffers as u64,
+            "maxBufferSize" => self.limits.max_buffer_size,
+            "maxVertexAttributes" => self.limits.max_vertex_attributes as u64,
+            "maxVertexBufferArrayStride" => self.limits.max_vertex_buffer_array_stride as u64,
+            "maxInterStageShaderVariables" => self.limits.max_inter_stage_shader_variables as u64,
+            "maxColorAttachments" => self.limits.max_color_attachments as u64,
+            "maxColorAttachmentBytesPerSample" => {
+                self.limits.max_color_attachment_bytes_per_sample as u64
+            }
+            "maxComputeWorkgroupStorageSize" => {
+                self.limits.max_compute_workgroup_storage_size as u64
+            }
+            "maxComputeInvocationsPerWorkgroup" => {
+                self.limits.max_compute_invocations_per_workgroup as u64
+            }
+            "maxComputeWorkgroupSizeX" => self.limits.max_compute_workgroup_size_x as u64,
+            "maxComputeWorkgroupSizeY" => self.limits.max_compute_workgroup_size_y as u64,
+            "maxComputeWorkgroupSizeZ" => self.limits.max_compute_workgroup_size_z as u64,
+            "maxComputeWorkgroupsPerDimension" => {
+                self.limits.max_compute_workgroups_per_dimension as u64
+            }
+            _ => return None,
+        };
+        Some(value)
+    }
+
+    pub fn set_value(&mut self, name: &str, value: u64) -> bool {
+        match name {
+            "maxTextureDimension1D" => self.limits.max_texture_dimension_1d = value as u32,
+            "maxTextureDimension2D" => self.limits.max_texture_dimension_2d = value as u32,
+            "maxTextureDimension3D" => self.limits.max_texture_dimension_3d = value as u32,
+            "maxTextureArrayLayers" => self.limits.max_texture_array_layers = value as u32,
+            "maxBindGroups" => self.limits.max_bind_groups = value as u32,
+            "maxBindGroupsPlusVertexBuffers" => {
+                self.limits.max_bind_groups_plus_vertex_buffers = value as u32
+            }
+            "maxBindingsPerBindGroup" => self.limits.max_bindings_per_bind_group = value as u32,
+            "maxDynamicUniformBuffersPerPipelineLayout" => {
+                self.limits.max_dynamic_uniform_buffers_per_pipeline_layout = value as u32
+            }
+            "maxDynamicStorageBuffersPerPipelineLayout" => {
+                self.limits.max_dynamic_storage_buffers_per_pipeline_layout = value as u32
+            }
+            "maxSampledTexturesPerShaderStage" => {
+                self.limits.max_sampled_textures_per_shader_stage = value as u32
+            }
+            "maxSamplersPerShaderStage" => self.limits.max_samplers_per_shader_stage = value as u32,
+            "maxStorageBuffersPerShaderStage" => {
+                self.limits.max_storage_buffers_per_shader_stage = value as u32
+            }
+            "maxStorageBuffersInVertexStage" => {
+                self.max_storage_buffers_in_vertex_stage = value as u32
+            }
+            "maxStorageBuffersInFragmentStage" => {
+                self.max_storage_buffers_in_fragment_stage = value as u32
+            }
+            "maxStorageTexturesPerShaderStage" => {
+                self.limits.max_storage_textures_per_shader_stage = value as u32
+            }
+            "maxStorageTexturesInVertexStage" => {
+                self.max_storage_textures_in_vertex_stage = value as u32
+            }
+            "maxStorageTexturesInFragmentStage" => {
+                self.max_storage_textures_in_fragment_stage = value as u32
+            }
+            "maxUniformBuffersPerShaderStage" => {
+                self.limits.max_uniform_buffers_per_shader_stage = value as u32
+            }
+            "maxUniformBufferBindingSize" => self.limits.max_uniform_buffer_binding_size = value,
+            "maxStorageBufferBindingSize" => self.limits.max_storage_buffer_binding_size = value,
+            "minUniformBufferOffsetAlignment" => {
+                self.limits.min_uniform_buffer_offset_alignment = value as u32
+            }
+            "minStorageBufferOffsetAlignment" => {
+                self.limits.min_storage_buffer_offset_alignment = value as u32
+            }
+            "maxVertexBuffers" => self.limits.max_vertex_buffers = value as u32,
+            "maxBufferSize" => self.limits.max_buffer_size = value,
+            "maxVertexAttributes" => self.limits.max_vertex_attributes = value as u32,
+            "maxVertexBufferArrayStride" => {
+                self.limits.max_vertex_buffer_array_stride = value as u32
+            }
+            "maxInterStageShaderVariables" => {
+                self.limits.max_inter_stage_shader_variables = value as u32
+            }
+            "maxColorAttachments" => self.limits.max_color_attachments = value as u32,
+            "maxColorAttachmentBytesPerSample" => {
+                self.limits.max_color_attachment_bytes_per_sample = value as u32
+            }
+            "maxComputeWorkgroupStorageSize" => {
+                self.limits.max_compute_workgroup_storage_size = value as u32
+            }
+            "maxComputeInvocationsPerWorkgroup" => {
+                self.limits.max_compute_invocations_per_workgroup = value as u32
+            }
+            "maxComputeWorkgroupSizeX" => self.limits.max_compute_workgroup_size_x = value as u32,
+            "maxComputeWorkgroupSizeY" => self.limits.max_compute_workgroup_size_y = value as u32,
+            "maxComputeWorkgroupSizeZ" => self.limits.max_compute_workgroup_size_z = value as u32,
+            "maxComputeWorkgroupsPerDimension" => {
+                self.limits.max_compute_workgroups_per_dimension = value as u32
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn apply_requested_limit(&mut self, name: &str, value: u64) -> bool {
+        let Some(current) = self.value(name) else {
+            return false;
+        };
+        let better = if Self::is_alignment_limit(name) {
+            value < current
+        } else {
+            value > current
+        };
+        if better && !self.set_value(name, value) {
+            return false;
+        }
+        true
+    }
+
+    pub fn normalize_stage_limits(&mut self, core_features: bool) {
+        self.limits.max_storage_buffers_per_shader_stage = self
+            .limits
+            .max_storage_buffers_per_shader_stage
+            .max(self.max_storage_buffers_in_vertex_stage)
+            .max(self.max_storage_buffers_in_fragment_stage);
+        self.limits.max_storage_textures_per_shader_stage = self
+            .limits
+            .max_storage_textures_per_shader_stage
+            .max(self.max_storage_textures_in_vertex_stage)
+            .max(self.max_storage_textures_in_fragment_stage);
+        if core_features {
+            self.max_storage_buffers_in_vertex_stage =
+                self.limits.max_storage_buffers_per_shader_stage;
+            self.max_storage_buffers_in_fragment_stage =
+                self.limits.max_storage_buffers_per_shader_stage;
+            self.max_storage_textures_in_vertex_stage =
+                self.limits.max_storage_textures_per_shader_stage;
+            self.max_storage_textures_in_fragment_stage =
+                self.limits.max_storage_textures_per_shader_stage;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestedLimit {
+    pub name: String,
+    pub value: u64,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpudevicedescriptor>
@@ -67,8 +301,7 @@ pub struct AdapterReply {
 pub struct DeviceDescriptor {
     pub label: String,
     pub required_features: Features,
-    pub required_limits: Limits,
-    pub invalid_required_limits: bool,
+    pub required_limits: Vec<RequestedLimit>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpubufferdescriptor>
@@ -78,6 +311,7 @@ pub struct BufferDescriptor {
     pub size: u64,
     pub usage: BufferUsages,
     pub mapped_at_creation: bool,
+    pub invalid_usage: bool,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gputexturedescriptor>
@@ -91,6 +325,7 @@ pub struct TextureDescriptorData {
     pub format: TextureFormat,
     pub usage: TextureUsages,
     pub view_formats: Vec<TextureFormat>,
+    pub invalid_usage: bool,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gputextureviewdescriptor>
@@ -99,6 +334,7 @@ pub struct TextureViewDescriptorData {
     pub label: String,
     pub format: Option<TextureFormat>,
     pub dimension: Option<TextureViewDimension>,
+    pub usage: Option<TextureUsages>,
     pub aspect: TextureAspect,
     pub base_mip_level: u32,
     pub mip_level_count: Option<u32>,
@@ -128,13 +364,14 @@ pub struct SamplerDescriptorData {
 pub struct BindGroupLayoutDescriptor {
     pub label: String,
     pub entries: Vec<BindGroupLayoutEntry>,
+    pub validation_error: Option<String>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpupipelinelayoutdescriptor>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineLayoutDescriptor {
     pub label: String,
-    pub bind_group_layouts: Vec<ObjectId>,
+    pub bind_group_layouts: Vec<Option<ObjectId>>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpushadermoduledescriptor>
@@ -151,6 +388,7 @@ pub struct ComputePipelineDescriptor {
     pub layout: Option<ObjectId>,
     pub module: ObjectId,
     pub entry_point: Option<String>,
+    pub constants: Vec<(String, f64)>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpuvertexbufferlayout>
@@ -166,6 +404,7 @@ pub struct VertexBufferLayoutData {
 pub struct VertexStateData {
     pub module: ObjectId,
     pub entry_point: Option<String>,
+    pub constants: Vec<(String, f64)>,
     pub buffers: Vec<VertexBufferLayoutData>,
 }
 
@@ -174,6 +413,7 @@ pub struct VertexStateData {
 pub struct FragmentStateData {
     pub module: ObjectId,
     pub entry_point: Option<String>,
+    pub constants: Vec<(String, f64)>,
     pub targets: Vec<Option<ColorTargetState>>,
 }
 
@@ -199,6 +439,7 @@ pub enum BindGroupResourceDescriptor {
         size: Option<u64>,
     },
     Sampler(ObjectId),
+    Texture(ObjectId),
     TextureView(ObjectId),
 }
 
@@ -259,6 +500,7 @@ pub enum RenderStoreOp {
 pub struct ColorAttachmentData {
     pub view: ObjectId,
     pub resolve_target: Option<ObjectId>,
+    pub depth_slice: Option<u32>,
     pub clear_value: [f64; 4],
     pub load_op: RenderLoadOp,
     pub store_op: RenderStoreOp,
@@ -274,6 +516,8 @@ pub struct DepthStencilAttachmentData {
     pub stencil_clear_value: u32,
     pub stencil_load_op: Option<RenderLoadOp>,
     pub stencil_store_op: Option<RenderStoreOp>,
+    pub depth_read_only: bool,
+    pub stencil_read_only: bool,
 }
 
 /// <https://www.w3.org/TR/webgpu/#enumdef-gpuquerytype>
@@ -730,7 +974,7 @@ pub enum WebGpuReplyBody {
         request: RequestId,
         device: ObjectId,
         queue: ObjectId,
-        result: Result<(), DeviceRequestError>,
+        result: Result<Box<SupportedLimits>, DeviceRequestError>,
     },
     DeviceLost {
         device: ObjectId,
@@ -824,195 +1068,6 @@ pub fn feature_names(features: Features) -> Vec<String> {
         .filter(|name| feature_by_name(name).is_some_and(|bit| features.contains(bit)))
         .map(|name| (*name).to_owned())
         .collect()
-}
-
-/// The WebGPU-defined limit names and their values in `limits`.
-pub fn limit_values(limits: &Limits) -> Vec<(&'static str, u64)> {
-    vec![
-        (
-            "maxTextureDimension1D",
-            limits.max_texture_dimension_1d as u64,
-        ),
-        (
-            "maxTextureDimension2D",
-            limits.max_texture_dimension_2d as u64,
-        ),
-        (
-            "maxTextureDimension3D",
-            limits.max_texture_dimension_3d as u64,
-        ),
-        (
-            "maxTextureArrayLayers",
-            limits.max_texture_array_layers as u64,
-        ),
-        ("maxBindGroups", limits.max_bind_groups as u64),
-        (
-            "maxBindGroupsPlusVertexBuffers",
-            limits.max_bind_groups_plus_vertex_buffers as u64,
-        ),
-        (
-            "maxBindingsPerBindGroup",
-            limits.max_bindings_per_bind_group as u64,
-        ),
-        (
-            "maxDynamicUniformBuffersPerPipelineLayout",
-            limits.max_dynamic_uniform_buffers_per_pipeline_layout as u64,
-        ),
-        (
-            "maxDynamicStorageBuffersPerPipelineLayout",
-            limits.max_dynamic_storage_buffers_per_pipeline_layout as u64,
-        ),
-        (
-            "maxSampledTexturesPerShaderStage",
-            limits.max_sampled_textures_per_shader_stage as u64,
-        ),
-        (
-            "maxSamplersPerShaderStage",
-            limits.max_samplers_per_shader_stage as u64,
-        ),
-        (
-            "maxStorageBuffersPerShaderStage",
-            limits.max_storage_buffers_per_shader_stage as u64,
-        ),
-        (
-            "maxStorageTexturesPerShaderStage",
-            limits.max_storage_textures_per_shader_stage as u64,
-        ),
-        (
-            "maxUniformBuffersPerShaderStage",
-            limits.max_uniform_buffers_per_shader_stage as u64,
-        ),
-        (
-            "maxUniformBufferBindingSize",
-            limits.max_uniform_buffer_binding_size,
-        ),
-        (
-            "maxStorageBufferBindingSize",
-            limits.max_storage_buffer_binding_size,
-        ),
-        (
-            "minUniformBufferOffsetAlignment",
-            limits.min_uniform_buffer_offset_alignment as u64,
-        ),
-        (
-            "minStorageBufferOffsetAlignment",
-            limits.min_storage_buffer_offset_alignment as u64,
-        ),
-        ("maxVertexBuffers", limits.max_vertex_buffers as u64),
-        ("maxBufferSize", limits.max_buffer_size),
-        ("maxVertexAttributes", limits.max_vertex_attributes as u64),
-        (
-            "maxVertexBufferArrayStride",
-            limits.max_vertex_buffer_array_stride as u64,
-        ),
-        (
-            "maxInterStageShaderVariables",
-            limits.max_inter_stage_shader_variables as u64,
-        ),
-        ("maxColorAttachments", limits.max_color_attachments as u64),
-        (
-            "maxColorAttachmentBytesPerSample",
-            limits.max_color_attachment_bytes_per_sample as u64,
-        ),
-        (
-            "maxComputeWorkgroupStorageSize",
-            limits.max_compute_workgroup_storage_size as u64,
-        ),
-        (
-            "maxComputeInvocationsPerWorkgroup",
-            limits.max_compute_invocations_per_workgroup as u64,
-        ),
-        (
-            "maxComputeWorkgroupSizeX",
-            limits.max_compute_workgroup_size_x as u64,
-        ),
-        (
-            "maxComputeWorkgroupSizeY",
-            limits.max_compute_workgroup_size_y as u64,
-        ),
-        (
-            "maxComputeWorkgroupSizeZ",
-            limits.max_compute_workgroup_size_z as u64,
-        ),
-        (
-            "maxComputeWorkgroupsPerDimension",
-            limits.max_compute_workgroups_per_dimension as u64,
-        ),
-    ]
-}
-
-/// Read one WebGPU-defined limit value by name.
-pub fn get_limit(limits: &Limits, name: &str) -> Option<u64> {
-    limit_values(limits)
-        .into_iter()
-        .find(|(candidate, _)| *candidate == name)
-        .map(|(_, value)| value)
-}
-
-/// Set one WebGPU-defined limit value by name; returns false for an unknown
-/// name.
-pub fn set_limit(limits: &mut Limits, name: &str, value: u64) -> bool {
-    match name {
-        "maxTextureDimension1D" => limits.max_texture_dimension_1d = value as u32,
-        "maxTextureDimension2D" => limits.max_texture_dimension_2d = value as u32,
-        "maxTextureDimension3D" => limits.max_texture_dimension_3d = value as u32,
-        "maxTextureArrayLayers" => limits.max_texture_array_layers = value as u32,
-        "maxBindGroups" => limits.max_bind_groups = value as u32,
-        "maxBindGroupsPlusVertexBuffers" => {
-            limits.max_bind_groups_plus_vertex_buffers = value as u32
-        }
-        "maxBindingsPerBindGroup" => limits.max_bindings_per_bind_group = value as u32,
-        "maxDynamicUniformBuffersPerPipelineLayout" => {
-            limits.max_dynamic_uniform_buffers_per_pipeline_layout = value as u32
-        }
-        "maxDynamicStorageBuffersPerPipelineLayout" => {
-            limits.max_dynamic_storage_buffers_per_pipeline_layout = value as u32
-        }
-        "maxSampledTexturesPerShaderStage" => {
-            limits.max_sampled_textures_per_shader_stage = value as u32
-        }
-        "maxSamplersPerShaderStage" => limits.max_samplers_per_shader_stage = value as u32,
-        "maxStorageBuffersPerShaderStage" => {
-            limits.max_storage_buffers_per_shader_stage = value as u32
-        }
-        "maxStorageTexturesPerShaderStage" => {
-            limits.max_storage_textures_per_shader_stage = value as u32
-        }
-        "maxUniformBuffersPerShaderStage" => {
-            limits.max_uniform_buffers_per_shader_stage = value as u32
-        }
-        "maxUniformBufferBindingSize" => limits.max_uniform_buffer_binding_size = value,
-        "maxStorageBufferBindingSize" => limits.max_storage_buffer_binding_size = value,
-        "minUniformBufferOffsetAlignment" => {
-            limits.min_uniform_buffer_offset_alignment = value as u32
-        }
-        "minStorageBufferOffsetAlignment" => {
-            limits.min_storage_buffer_offset_alignment = value as u32
-        }
-        "maxVertexBuffers" => limits.max_vertex_buffers = value as u32,
-        "maxBufferSize" => limits.max_buffer_size = value,
-        "maxVertexAttributes" => limits.max_vertex_attributes = value as u32,
-        "maxVertexBufferArrayStride" => limits.max_vertex_buffer_array_stride = value as u32,
-        "maxInterStageShaderVariables" => limits.max_inter_stage_shader_variables = value as u32,
-        "maxColorAttachments" => limits.max_color_attachments = value as u32,
-        "maxColorAttachmentBytesPerSample" => {
-            limits.max_color_attachment_bytes_per_sample = value as u32
-        }
-        "maxComputeWorkgroupStorageSize" => {
-            limits.max_compute_workgroup_storage_size = value as u32
-        }
-        "maxComputeInvocationsPerWorkgroup" => {
-            limits.max_compute_invocations_per_workgroup = value as u32
-        }
-        "maxComputeWorkgroupSizeX" => limits.max_compute_workgroup_size_x = value as u32,
-        "maxComputeWorkgroupSizeY" => limits.max_compute_workgroup_size_y = value as u32,
-        "maxComputeWorkgroupSizeZ" => limits.max_compute_workgroup_size_z = value as u32,
-        "maxComputeWorkgroupsPerDimension" => {
-            limits.max_compute_workgroups_per_dimension = value as u32
-        }
-        _ => return false,
-    }
-    true
 }
 
 /// Parse a WebGPU `GPUTextureFormat` spelling.

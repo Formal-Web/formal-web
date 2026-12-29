@@ -214,6 +214,7 @@ impl GpuCanvasContext {
             format: configuration.format,
             usage: configuration.usage,
             view_formats: configuration.view_formats.clone(),
+            invalid_usage: false,
         };
         let (presentation, generation) = {
             let mut state = self.state.borrow_mut();

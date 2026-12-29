@@ -42,6 +42,7 @@ use vello::{
 use wgpu::{Texture, TextureViewDescriptor};
 
 use crate::ComposedScene;
+use crate::webgpu::WebGpuPollRequest;
 use verification::TLATracer;
 
 /// Trace the composition kind a frame implements, immediately before the
@@ -111,25 +112,30 @@ pub enum RenderError {
     Failed,
 }
 
-/// A request for the GPU poll thread to block until the given device
-/// submission completes. The readback map callbacks (CPU path) fire there
-/// and deliver the backend's `RenderData`; when `done` is present
-/// (zero-copy path, which has no map callback) the poll thread delivers it
-/// after the poll.
-pub struct PollRequest<D> {
-    pub device: wgpu_context::DeviceHandle,
-    /// The submission to wait for; `None` waits for all submitted work
-    /// (used by the shared-texture path, where Vello submits internally).
-    pub submission_index: Option<wgpu::SubmissionIndex>,
-    /// Zero-copy path: delivered after the GPU work completes.
-    pub done: Option<D>,
+/// A request to the single GPU poll thread, which polls the shared graphics
+/// device and every WebGPU device. `D` is the surface backend's `RenderData`.
+pub enum PollRequest<D> {
+    /// Block until a renderer's device submission completes. The readback map
+    /// callbacks (CPU path) fire on the poll thread and deliver the backend's
+    /// `RenderData`; when `done` is present (zero-copy path, which has no map
+    /// callback) the poll thread delivers it after the poll.
+    Render {
+        device: wgpu_context::DeviceHandle,
+        /// The submission to wait for; `None` waits for all submitted work
+        /// (used by the shared-texture path, where Vello submits internally).
+        submission_index: Option<wgpu::SubmissionIndex>,
+        /// Zero-copy path: delivered after the GPU work completes.
+        done: Option<D>,
+    },
+    /// Poll a WebGPU device and deliver its presentation completion.
+    WebGpu(WebGpuPollRequest),
 }
 
 /// The channels connecting the renderers to the GPU poll thread and the
 /// main loop, created once at graphics-process startup. `D` is the surface
 /// backend's `RenderData`.
 pub struct ReadbackChannels<D> {
-    /// Requests for the poll thread to block on a device submission.
+    /// Requests for the poll thread to poll a GPU device.
     pub poll_tx: crossbeam_channel::Sender<PollRequest<D>>,
     /// Completed frames: delivered by the readback map callbacks (CPU path)
     /// and by the poll thread (zero-copy path).

@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -29,8 +29,8 @@ use wgpu::{
 };
 use wgpu_types::{
     BufferDescriptor, Color, DeviceDescriptor as WgpuDeviceDescriptor, DeviceLostReason, Limits,
-    LoadOp, QuerySetDescriptor, SamplerDescriptor, StoreOp, TexelCopyTextureInfo, TextureDescriptor,
-    TextureViewDescriptor,
+    LoadOp, QuerySetDescriptor, SamplerDescriptor, StoreOp, TexelCopyTextureInfo,
+    TextureDescriptor, TextureViewDescriptor,
 };
 
 pub struct WebGpuIncoming {
@@ -81,8 +81,33 @@ struct DevicePollDone {
     presentations: Vec<(CanvasId, u64, Option<PresentationSurface>)>,
 }
 
-enum DevicePollRequest {
-    Poll { done: Option<DevicePollDone> },
+/// A request to the graphics GPU poll thread to poll a WebGPU device and
+/// deliver its pending presentation completion, if any.
+pub struct WebGpuPollRequest {
+    /// The device to poll.
+    device: wgpu::Device,
+    /// The WebGPU thread's backend event sender.
+    event_tx: Sender<BackendEvent>,
+    /// The presentation completion delivered after the poll.
+    done: Option<DevicePollDone>,
+}
+
+impl WebGpuPollRequest {
+    /// Blocks in `device.poll(Wait)` on the graphics GPU poll thread and
+    /// sends the presentation completion to the WebGPU thread.
+    pub(crate) fn poll(self) {
+        if let Err(poll_error) = self.device.poll(PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        }) {
+            error!("[webgpu] device poll failed: {poll_error:?}");
+        }
+        if let Some(done) = self.done
+            && let Err(send_error) = self.event_tx.send(BackendEvent::PresentationDone(done))
+        {
+            error!("[webgpu] failed to deliver presentation done: {send_error}");
+        }
+    }
 }
 
 enum BackendEvent {
@@ -238,6 +263,9 @@ pub struct WebGpuRuntime {
     sender: Sender<WebGpuIncoming>,
     /// The receiver for canvas presentation events.
     presentation_rx: Receiver<WebGpuPresentationEvent>,
+    /// The receiver for device poll requests the WebGPU thread schedules on
+    /// the graphics GPU poll thread.
+    poll_request_rx: Receiver<WebGpuPollRequest>,
     /// The thread handle for joining on shutdown.
     join: Option<JoinHandle<()>>,
 }
@@ -246,9 +274,10 @@ impl WebGpuRuntime {
     pub fn start() -> Self {
         let (sender, receiver) = unbounded();
         let (presentation_tx, presentation_rx) = unbounded();
+        let (poll_request_tx, poll_request_rx) = unbounded();
         let join = match std::thread::Builder::new()
             .name(String::from("formal-web:webgpu"))
-            .spawn(move || run_webgpu_thread(receiver, presentation_tx))
+            .spawn(move || run_webgpu_thread(receiver, presentation_tx, poll_request_tx))
         {
             Ok(join) => Some(join),
             Err(spawn_error) => {
@@ -259,12 +288,17 @@ impl WebGpuRuntime {
         Self {
             sender,
             presentation_rx,
+            poll_request_rx,
             join,
         }
     }
 
     pub fn presentation_receiver(&self) -> &Receiver<WebGpuPresentationEvent> {
         &self.presentation_rx
+    }
+
+    pub(crate) fn poll_request_receiver(&self) -> &Receiver<WebGpuPollRequest> {
+        &self.poll_request_rx
     }
 
     pub fn send(&self, command: WebGpuCommand, shmem_regions: HashMap<usize, IpcSharedRegion>) {
@@ -480,14 +514,13 @@ struct DeviceState {
     outstanding_work_done: Vec<RequestId>,
     /// The error scope stack.
     error_scopes: Vec<BackendErrorScope>,
-    /// The uncaptured errors raised by the device.
-    raised: Arc<Mutex<Vec<wgpu::Error>>>,
+    /// The uncaptured errors sent by the wgpu error callback.
+    uncaptured_errors_rx: Receiver<wgpu::Error>,
     /// Whether the device is lost.
     lost: bool,
-    /// The sender that stops the poll thread.
-    poll_tx: Option<Sender<DevicePollRequest>>,
-    /// The device poll thread handle.
-    poll_join: Option<JoinHandle<()>>,
+    /// The sender to the graphics loop that schedules device polls on the
+    /// graphics GPU poll thread.
+    poll_request_tx: Option<Sender<WebGpuPollRequest>>,
     /// The canvas blit pipelines.
     blit: Option<BlitPipelines>,
 }
@@ -495,18 +528,13 @@ struct DeviceState {
 impl Drop for DeviceState {
     fn drop(&mut self) {
         self.held.clear();
-        self.poll_tx.take();
-        if let Some(join) = self.poll_join.take()
-            && let Err(join_error) = join.join()
-        {
-            error!("[webgpu] device poll thread panicked: {join_error:?}");
-        }
     }
 }
 
 fn run_webgpu_thread(
     command_rx: Receiver<WebGpuIncoming>,
     presentation_tx: Sender<WebGpuPresentationEvent>,
+    poll_request_tx: Sender<WebGpuPollRequest>,
 ) {
     let instance = Instance::new(InstanceDescriptor {
         backends: Backends::all(),
@@ -555,7 +583,13 @@ fn run_webgpu_thread(
             }
             recv(event_rx) -> event => {
                 let Ok(event) = event else { break };
-                handle_backend_event(&event_tx, &mut clients, event, &presentation_tx);
+                handle_backend_event(
+                    &event_tx,
+                    &mut clients,
+                    &poll_request_tx,
+                    event,
+                    &presentation_tx,
+                );
             }
         }
     }
@@ -675,6 +709,7 @@ fn handle_incoming(
 fn handle_backend_event(
     event_tx: &Sender<BackendEvent>,
     clients: &mut HashMap<ClientId, ClientState>,
+    poll_request_tx: &Sender<WebGpuPollRequest>,
     event: BackendEvent,
     presentation_tx: &Sender<WebGpuPresentationEvent>,
 ) {
@@ -770,6 +805,7 @@ fn handle_backend_event(
                         }
                         let state = create_device_state(
                             event_tx,
+                            poll_request_tx.clone(),
                             client,
                             device_id,
                             device,
@@ -1242,18 +1278,18 @@ fn handle_request_device(
 
 fn create_device_state(
     event_tx: &Sender<BackendEvent>,
+    poll_request_tx: Sender<WebGpuPollRequest>,
     client: ClientId,
     device_id: ObjectId,
     device: wgpu::Device,
     queue: wgpu::Queue,
     limits: Limits,
 ) -> DeviceState {
-    let raised = Arc::new(Mutex::new(Vec::new()));
-    let raised_for_errors = Arc::clone(&raised);
+    let (uncaptured_errors_tx, uncaptured_errors_rx) = unbounded::<wgpu::Error>();
     let errors_tx = event_tx.clone();
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-        if let Ok(mut list) = raised_for_errors.lock() {
-            list.push(error);
+        if let Err(send_error) = uncaptured_errors_tx.send(error) {
+            error!("[webgpu] failed to record device error: {send_error}");
         }
         if let Err(send_error) = errors_tx.send(BackendEvent::Errors { client }) {
             error!("[webgpu] failed to report device error: {send_error}");
@@ -1272,35 +1308,6 @@ fn create_device_state(
         }
     });
 
-    let (poll_tx, poll_rx) = unbounded::<DevicePollRequest>();
-    let poll_device = device.clone();
-    let poll_event_tx = event_tx.clone();
-    let poll_join = match std::thread::Builder::new()
-        .name(String::from("formal-web:webgpu-poll"))
-        .spawn(move || {
-            while let Ok(request) = poll_rx.recv() {
-                if let Err(poll_error) = poll_device.poll(PollType::Wait {
-                    submission_index: None,
-                    timeout: None,
-                }) {
-                    error!("[webgpu] device poll failed: {poll_error:?}");
-                }
-                if let DevicePollRequest::Poll { done } = request
-                    && let Some(done) = done
-                    && let Err(send_error) =
-                        poll_event_tx.send(BackendEvent::PresentationDone(done))
-                {
-                    error!("[webgpu] failed to deliver presentation done: {send_error}");
-                }
-            }
-        }) {
-        Ok(join) => Some(join),
-        Err(spawn_error) => {
-            error!("[webgpu] failed to spawn device poll thread: {spawn_error}");
-            None
-        }
-    };
-
     DeviceState {
         device,
         queue,
@@ -1308,10 +1315,9 @@ fn create_device_state(
         held: Vec::new(),
         outstanding_work_done: Vec::new(),
         error_scopes: Vec::new(),
-        raised,
+        uncaptured_errors_rx,
         lost: false,
-        poll_tx: Some(poll_tx),
-        poll_join,
+        poll_request_tx: Some(poll_request_tx),
         blit: None,
     }
 }
@@ -1523,7 +1529,9 @@ fn handle_map_async(
     let callback_tx = event_tx.clone();
     let callback_client = client.client;
     let callback_buffer = buffer_id;
-    buffer_handle.slice(offset..offset + size).map_async(map_mode, move |result| {
+    buffer_handle
+        .slice(offset..offset + size)
+        .map_async(map_mode, move |result| {
             if let Err(send_error) = callback_tx.send(BackendEvent::Map {
                 client: callback_client,
                 buffer: callback_buffer,
@@ -1532,11 +1540,9 @@ fn handle_map_async(
             }) {
                 error!("[webgpu] failed to report map result: {send_error}");
             }
-        },
-    );
-    send_poll_request(&state);
+        });
+    send_poll_request(&state, event_tx);
 }
-
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
 fn handle_map_callback(
@@ -3210,8 +3216,6 @@ fn handle_present(
     client: &mut ClientState,
     presentations: Vec<CanvasPresentationData>,
 ) {
-    #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
-    let _ = event_tx;
     let mut groups: HashMap<ObjectId, Vec<CanvasPresentItem>> = HashMap::new();
     for presentation in presentations {
         let item = match client.objects.get(&presentation.texture) {
@@ -3385,6 +3389,7 @@ fn handle_present(
             if !done.is_empty() {
                 send_poll_request_with_done(
                     &state,
+                    event_tx,
                     Some(DevicePollDone {
                         presentations: done,
                     }),
@@ -3498,7 +3503,7 @@ fn handle_present(
             state.borrow_mut().held.push(command_buffer);
             flush_device(&state);
             if mapped_any {
-                send_poll_request(&state);
+                send_poll_request(&state, event_tx);
             }
         }
     }
@@ -4527,7 +4532,7 @@ fn handle_on_submitted_work_done(
         }
     });
     state.borrow_mut().outstanding_work_done.push(request);
-    send_poll_request(&state);
+    send_poll_request(&state, event_tx);
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
@@ -4659,14 +4664,12 @@ fn dispatch_all_errors(client: &ClientState) {
 }
 
 fn drain_wgpu_errors(state: &Rc<RefCell<DeviceState>>) -> Vec<wgpu::Error> {
-    let raised = Arc::clone(&state.borrow().raised);
-    match raised.lock() {
-        Ok(mut list) => list.drain(..).collect(),
-        Err(poisoned) => {
-            error!("[webgpu] device error list mutex was poisoned");
-            poisoned.into_inner().drain(..).collect()
-        }
+    let state = state.borrow();
+    let mut errors = Vec::new();
+    while let Ok(error) = state.uncaptured_errors_rx.try_recv() {
+        errors.push(error);
     }
+    errors
 }
 
 fn describe_wgpu_error(error: wgpu::Error) -> GpuErrorData {
@@ -4720,14 +4723,25 @@ fn dispatch_one_error(
     }
 }
 
-fn send_poll_request(state: &Rc<RefCell<DeviceState>>) {
-    send_poll_request_with_done(state, None);
+fn send_poll_request(state: &Rc<RefCell<DeviceState>>, event_tx: &Sender<BackendEvent>) {
+    send_poll_request_with_done(state, event_tx, None);
 }
 
-fn send_poll_request_with_done(state: &Rc<RefCell<DeviceState>>, done: Option<DevicePollDone>) {
-    let sender = state.borrow().poll_tx.clone();
+fn send_poll_request_with_done(
+    state: &Rc<RefCell<DeviceState>>,
+    event_tx: &Sender<BackendEvent>,
+    done: Option<DevicePollDone>,
+) {
+    let (sender, device) = {
+        let state = state.borrow();
+        (state.poll_request_tx.clone(), state.device.clone())
+    };
     if let Some(sender) = sender
-        && let Err(send_error) = sender.send(DevicePollRequest::Poll { done })
+        && let Err(send_error) = sender.send(WebGpuPollRequest {
+            device,
+            event_tx: event_tx.clone(),
+            done,
+        })
     {
         error!("[webgpu] failed to request a device poll: {send_error}");
     }

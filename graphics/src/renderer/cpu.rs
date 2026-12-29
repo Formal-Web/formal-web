@@ -408,7 +408,7 @@ impl SurfaceRenderer for CpuRenderer {
             self.pending_readbacks
                 .insert(generation, PendingReadback { layer_id, slot });
             // Ask the poll thread to block until this submission completes.
-            if let Err(send_error) = self.channels.poll_tx.send(PollRequest {
+            if let Err(send_error) = self.channels.poll_tx.send(PollRequest::Render {
                 device: self.gpu.device_handle.clone(),
                 submission_index: Some(submission_index),
                 done: None,

@@ -14,7 +14,7 @@ compile_error!(
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::renderer::{ReadbackChannels, SharedGpu, SurfaceRenderer};
+use crate::renderer::{PollRequest, ReadbackChannels, SharedGpu, SurfaceRenderer};
 use compositor::{Compositor, CompositorVideoFrame, ContentFrame, LayerUpdate};
 use crossbeam_channel::{Receiver, after, never, select, tick};
 use ipc_messages::content::{
@@ -175,9 +175,10 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
     let mut webviews: HashMap<WebviewId, WebviewState<R>> = HashMap::new();
     let event_sender = graphics_event_tx;
 
-    // Readback plumbing created once at startup: a native poll thread blocks
-    // on device.poll(Wait) for each submitted frame (firing the readback map
-    // callbacks on the CPU path), so the select! loop never has to poll at an
+    // Readback plumbing created once at startup: one poll thread blocks in
+    // device.poll(Wait) for each submitted frame (firing the readback map
+    // callbacks on the CPU path) and polls WebGPU devices when the WebGPU
+    // thread schedules a poll, so the select! loop never has to poll at an
     // interval or busy-wait. Completed frames arrive on the single
     // `render_done` channel, whose message type is the renderer's RenderData.
     let shared_gpu =
@@ -188,21 +189,30 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
         .name(String::from("formal-web:gpu-poll"))
         .spawn(move || {
             while let Ok(request) = poll_rx.recv() {
-                // Block until the requested submission(s) complete; the map
-                // callbacks registered with map_buffer_on_submit fire here,
-                // delivering the completed frame to the main loop.
-                if let Err(poll_error) = request.device.device.poll(wgpu::PollType::Wait {
-                    submission_index: request.submission_index,
-                    timeout: None,
-                }) {
-                    error!("[graphics] gpu poll failed: {poll_error:?}");
-                }
-                // Zero-copy path: no map callback exists; deliver the done
-                // notice directly.
-                if let Some(done) = request.done
-                    && let Err(send_error) = render_done_tx.send(done)
-                {
-                    error!("[graphics] failed to deliver render done: {send_error}");
+                match request {
+                    PollRequest::Render {
+                        device,
+                        submission_index,
+                        done,
+                    } => {
+                        // Block until the requested submission(s) complete; the map
+                        // callbacks registered with map_buffer_on_submit fire here,
+                        // delivering the completed frame to the main loop.
+                        if let Err(poll_error) = device.device.poll(wgpu::PollType::Wait {
+                            submission_index,
+                            timeout: None,
+                        }) {
+                            error!("[graphics] gpu poll failed: {poll_error:?}");
+                        }
+                        // Zero-copy path: no map callback exists; deliver the done
+                        // notice directly.
+                        if let Some(done) = done
+                            && let Err(send_error) = render_done_tx.send(done)
+                        {
+                            error!("[graphics] failed to deliver render done: {send_error}");
+                        }
+                    }
+                    PollRequest::WebGpu(request) => request.poll(),
                 }
             }
         })
@@ -251,6 +261,7 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
     let mut tla_tracer = TLATracer::new("RenderingOpportunity", "formal-web:graphics", None);
     let mut webgpu_runtime = webgpu::WebGpuRuntime::start();
     let webgpu_presentation_rx = webgpu_runtime.presentation_receiver().clone();
+    let webgpu_poll_request_rx = webgpu_runtime.poll_request_receiver().clone();
 
     // Use crossbeam's never() channel when there's no backend so the select! loop
     // has a single uniform structure regardless of whether a backend exists.
@@ -373,6 +384,12 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
                     &channels,
                 );
             }
+            recv(webgpu_poll_request_rx) -> request => {
+                let Ok(request) = request else { break };
+                if let Err(send_error) = channels.poll_tx.send(PollRequest::WebGpu(request)) {
+                    error!("[graphics] failed to schedule WebGPU device poll: {send_error}");
+                }
+            }
             recv(deadline_timer) -> _ => {
                 compose_expired_deadlines(
                     &mut webviews,
@@ -386,17 +403,19 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
         }
     }
 
-    // Shutdown: drop every poll sender (the renderers' ReadbackChannels clones
-    // and the main channels) so the poll thread's channel closes, then join it.
-    // The poll thread may still be blocked in device.poll(Wait) for the current
-    // submission; that completes, the next recv() sees the closed channel, and
-    // the thread exits.
-    webgpu_runtime.shutdown();
+    // Shutdown: drop every renderer poll sender (the renderers'
+    // ReadbackChannels clones and the main channels) so the poll thread's
+    // channel closes, then join it. The poll thread may still be blocked in
+    // device.poll(Wait) for the current submission; that completes, the next
+    // recv() sees the closed channel, and the thread exits. The WebGPU thread
+    // stays alive until the poll thread has drained its queued poll requests
+    // so their completions still reach the WebGPU event channel.
     drop(webviews);
     drop(channels);
     if let Err(error) = poll_thread.join() {
         error!("[graphics] gpu poll thread panicked: {error:?}");
     }
+    webgpu_runtime.shutdown();
 }
 
 /// The webview one media pipeline is tied to: the webview whose compositor

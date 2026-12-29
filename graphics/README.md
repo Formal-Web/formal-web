@@ -393,6 +393,12 @@ WebGPU device-timeline futures (`requestAdapter`, `requestDevice`,
 replies to content. Each `handle_*` device-timeline handler carries its WebGPU
 spec anchor and the steps of the algorithm it implements.
 
+All wgpu device polling — the shared graphics device and every WebGPU
+device — runs on the one `formal-web:gpu-poll` thread. The WebGPU thread
+schedules a poll by sending the device and any presentation completion back
+to the main graphics loop (`WebGpuRuntime::poll_request_receiver`), which
+forwards the request to that thread; a `DeviceState` owns no poll thread.
+
 ## Open risks and questions
 
 - **WebGPU destroyed buffers and textures keep their wgpu resource until release.**

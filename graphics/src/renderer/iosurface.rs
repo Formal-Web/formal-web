@@ -256,7 +256,7 @@ impl SurfaceRenderer for IosurfaceRenderer {
             layers: topology,
             metadata,
         };
-        if let Err(send_error) = self.channels.poll_tx.send(PollRequest {
+        if let Err(send_error) = self.channels.poll_tx.send(PollRequest::Render {
             device: self.gpu.device_handle.clone(),
             submission_index: None,
             done: Some(done),

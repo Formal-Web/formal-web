@@ -81,6 +81,25 @@ struct DevicePollDone {
     presentations: Vec<(CanvasId, u64, Option<PresentationSurface>)>,
 }
 
+/// The data carried by a completed timeline event.
+enum TimelineEventData {
+    /// Shader module compilation completed with these messages.
+    CompilationInfo(Vec<CompilationMessageData>),
+    /// All currently-enqueued queue operations completed.
+    WorkDone,
+}
+
+/// The outcome issued to a timeline event listener's steps.
+enum TimelineEventOutcome {
+    /// The timeline event completed with this data.
+    Completed(TimelineEventData),
+    /// The device became lost before the event completed.
+    DeviceLost,
+}
+
+/// Steps issued when a timeline event completes or the device is lost.
+type TimelineEventSteps = Box<dyn FnOnce(TimelineEventOutcome) + Send>;
+
 /// A request to the graphics GPU poll thread to poll a WebGPU device and
 /// deliver its pending presentation completion, if any.
 pub struct WebGpuPollRequest {
@@ -120,12 +139,6 @@ enum BackendEvent {
         request: RequestId,
         /// Whether the operation succeeded.
         success: bool,
-    },
-    WorkDone {
-        /// The WebGPU client this entry belongs to.
-        client: ClientId,
-        /// The request id.
-        request: RequestId,
     },
     DeviceLost {
         /// The WebGPU client this entry belongs to.
@@ -169,13 +182,15 @@ enum BackendEvent {
         /// The operation result.
         result: Result<Box<(wgpu::Device, wgpu::Queue)>, String>,
     },
-    CompilationInfoReady {
+    TimelineEvent {
         /// The WebGPU client this entry belongs to.
         client: ClientId,
-        /// The request id.
-        request: RequestId,
-        /// The compilation messages.
-        messages: Vec<CompilationMessageData>,
+        /// The backend device object id.
+        device: ObjectId,
+        /// The request id identifying the event listener.
+        event: RequestId,
+        /// The completed event data.
+        data: TimelineEventData,
     },
     PresentationDone(DevicePollDone),
     #[cfg(any(not(target_os = "macos"), feature = "cpu_readback"))]
@@ -345,6 +360,27 @@ struct ClientState {
 
 impl ClientState {
     fn reply(&self, body: WebGpuReplyBody) {
+        self.reply_sender().send(body);
+    }
+
+    fn reply_sender(&self) -> ClientReply {
+        ClientReply {
+            client: self.client,
+            reply: self.reply.clone(),
+        }
+    }
+}
+
+/// A cloned reply channel for a client, carried by timeline-event steps.
+struct ClientReply {
+    /// The WebGPU client this reply belongs to.
+    client: ClientId,
+    /// The client's reply sender.
+    reply: IpcSender<WebGpuReply>,
+}
+
+impl ClientReply {
+    fn send(&self, body: WebGpuReplyBody) {
         if let Err(send_error) = self.reply.send(WebGpuReply {
             client: self.client,
             body,
@@ -366,7 +402,7 @@ enum Resource {
     Texture(TextureResource),
     TextureView(TextureViewResource),
     Sampler(wgpu::Sampler),
-    ShaderModule(wgpu::ShaderModule),
+    ShaderModule(ShaderModuleResource),
     BindGroupLayout(BindGroupLayoutResource),
     PipelineLayout(wgpu::PipelineLayout),
     BindGroup(wgpu::BindGroup, Vec<ExternalTexture>),
@@ -380,6 +416,13 @@ enum Resource {
         /// The backend buffer.
         buffer: Option<wgpu::CommandBuffer>,
     },
+}
+
+struct ShaderModuleResource {
+    /// The backend device object id.
+    device: ObjectId,
+    /// The backend shader module.
+    module: wgpu::ShaderModule,
 }
 
 struct TextureResource {
@@ -510,8 +553,8 @@ struct DeviceState {
     limits: Limits,
     /// The command buffers held until flush.
     held: Vec<wgpu::CommandBuffer>,
-    /// The pending onSubmittedWorkDone request ids.
-    outstanding_work_done: Vec<RequestId>,
+    /// The pending timeline-event listeners keyed by event request id.
+    timeline_listeners: HashMap<RequestId, TimelineEventSteps>,
     /// The error scope stack.
     error_scopes: Vec<BackendErrorScope>,
     /// The uncaptured errors sent by the wgpu error callback.
@@ -724,11 +767,6 @@ fn handle_backend_event(
                 handle_map_callback(client_state, buffer, request, success);
             }
         }
-        BackendEvent::WorkDone { client, request } => {
-            if let Some(client_state) = clients.get_mut(&client) {
-                client_state.reply(WebGpuReplyBody::WorkDone { request });
-            }
-        }
         BackendEvent::DeviceLost {
             client,
             device,
@@ -836,13 +874,16 @@ fn handle_backend_event(
                 }
             }
         }
-        BackendEvent::CompilationInfoReady {
+        BackendEvent::TimelineEvent {
             client,
-            request,
-            messages,
+            device,
+            event,
+            data,
         } => {
-            if let Some(client_state) = clients.get_mut(&client) {
-                client_state.reply(WebGpuReplyBody::CompilationInfo { request, messages });
+            if let Some(client_state) = clients.get(&client)
+                && let Some(state) = device_state(client_state, device)
+            {
+                complete_timeline_event(&state, event, data);
             }
         }
         BackendEvent::PresentationDone(done) => {
@@ -889,6 +930,38 @@ fn handle_backend_event(
                 error!("[webgpu] failed to deliver presentation failure: {send_error}");
             }
         }
+    }
+}
+
+/// <https://www.w3.org/TR/webgpu/#abstract-opdef-listen-for-timeline-event>
+fn listen_for_timeline_event(
+    state: &Rc<RefCell<DeviceState>>,
+    event: RequestId,
+    steps: TimelineEventSteps,
+) {
+    // To listen for timeline event event on device device, handled by steps on timeline timeline:
+    // If or when the device timeline has been informed of the completion of event, or
+    // If device is lost already, or when it becomes lost:
+    // Then issue steps on timeline.
+    let mut device_state = state.borrow_mut();
+    if device_state.lost {
+        drop(device_state);
+        steps(TimelineEventOutcome::DeviceLost);
+        return;
+    }
+    device_state.timeline_listeners.insert(event, steps);
+}
+
+/// Informs the device timeline that a pending timeline event completed with
+/// `data`, issuing its listener's steps if it has not been completed already.
+fn complete_timeline_event(
+    state: &Rc<RefCell<DeviceState>>,
+    event: RequestId,
+    data: TimelineEventData,
+) {
+    let steps = state.borrow_mut().timeline_listeners.remove(&event);
+    if let Some(steps) = steps {
+        steps(TimelineEventOutcome::Completed(data));
     }
 }
 
@@ -1061,13 +1134,13 @@ fn handle_call(
             device,
             pipeline,
             descriptor,
-        } => handle_create_render_pipeline(client, device, pipeline, descriptor, None),
+        } => handle_create_render_pipeline(client, device, pipeline, descriptor),
         Call::CreateRenderPipelineAsync {
             device,
             pipeline,
             request,
             descriptor,
-        } => handle_create_render_pipeline(client, device, pipeline, descriptor, Some(request)),
+        } => handle_create_render_pipeline_async(client, device, pipeline, request, descriptor),
         Call::WriteTexture {
             queue,
             destination,
@@ -1210,7 +1283,7 @@ fn handle_request_device(
     let consumed = adapter_resource.consumed;
 
     // Step 1 (Device timeline): If any of the following requirements are unmet: The set of values in descriptor.requiredFeatures must be a subset of those in adapter.[[features]]. Then issue the following steps on contentTimeline and return:
-    // Step 1.1 (Device timeline): Reject promise with a TypeError.
+    // Step 1.1 (Content timeline): Reject promise with a TypeError.
     if !adapter_features.contains(descriptor.required_features) {
         client.reply(WebGpuReplyBody::Device {
             request,
@@ -1313,7 +1386,7 @@ fn create_device_state(
         queue,
         limits,
         held: Vec::new(),
-        outstanding_work_done: Vec::new(),
+        timeline_listeners: HashMap::new(),
         error_scopes: Vec::new(),
         uncaptured_errors_rx,
         lost: false,
@@ -1832,9 +1905,13 @@ fn handle_create_shader_module(
         label: Some(descriptor.label.as_str()),
         source: wgpu::ShaderSource::Wgsl(descriptor.code.into()),
     });
-    client
-        .objects
-        .insert(module_id, Resource::ShaderModule(module));
+    client.objects.insert(
+        module_id,
+        Resource::ShaderModule(ShaderModuleResource {
+            device: device_id,
+            module,
+        }),
+    );
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpushadermodule-getcompilationinfo>
@@ -1845,18 +1922,29 @@ fn handle_get_compilation_info(
     module_id: ObjectId,
     request: RequestId,
 ) {
-    let Some(Resource::ShaderModule(module)) = client.objects.get(&module_id) else {
+    let Some(Resource::ShaderModule(module_resource)) = client.objects.get(&module_id) else {
         client.reply(WebGpuReplyBody::CompilationInfo {
             request,
             messages: Vec::new(),
         });
         return;
     };
-    let module = module.clone();
+    let device_id = module_resource.device;
+    let module = module_resource.module.clone();
+    let Some(state) = device_state(client, device_id) else {
+        client.reply(WebGpuReplyBody::CompilationInfo {
+            request,
+            messages: Vec::new(),
+        });
+        return;
+    };
     let client_id = client.client;
+    let reply = client.reply_sender();
+    // Step 1 (Device timeline): Let event occur upon the (successful or unsuccessful) completion of shader module creation for this.
+    // Note: the future worker waits for compilation and sends the completion
+    // through BackendEvent::TimelineEvent.
     let event_tx = event_tx.clone();
     future_pool.spawn(move || {
-        // Step 1 (Device timeline): Let event occur upon the (successful or unsuccessful) completion of shader module creation for this.
         let info = pollster::block_on(module.get_compilation_info());
         let messages = info
             .messages
@@ -1885,17 +1973,32 @@ fn handle_get_compilation_info(
                 }
             })
             .collect();
-        // Step 2 (Device timeline): Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
-        // Note: the content-timeline steps that build GPUCompilationInfo and
-        // resolve the promise run in content from this reply.
-        if let Err(send_error) = event_tx.send(BackendEvent::CompilationInfoReady {
+        if let Err(send_error) = event_tx.send(BackendEvent::TimelineEvent {
             client: client_id,
-            request,
-            messages,
+            device: device_id,
+            event: request,
+            data: TimelineEventData::CompilationInfo(messages),
         }) {
-            error!("[webgpu] failed to deliver compilation info: {send_error}");
+            error!("[webgpu] failed to deliver compilation info event: {send_error}");
         }
     });
+    // Step 2 (Device timeline): Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
+    // Note: the content-timeline steps that build GPUCompilationInfo and
+    // resolve the promise run in content from this reply.
+    listen_for_timeline_event(
+        &state,
+        request,
+        Box::new(move |outcome| {
+            let messages = match outcome {
+                TimelineEventOutcome::Completed(TimelineEventData::CompilationInfo(messages)) => {
+                    messages
+                }
+                TimelineEventOutcome::DeviceLost => Vec::new(),
+                _ => unreachable!("compilation info listener received another timeline event"),
+            };
+            reply.send(WebGpuReplyBody::CompilationInfo { request, messages });
+        }),
+    );
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipeline>
@@ -1916,7 +2019,8 @@ fn handle_create_compute_pipeline(
     // constants raise it (see graphics/README.md), and wgpu validates the
     // pipeline descriptor and reports errors through the device error handler.
     let device = state.borrow().device.clone();
-    let Some(Resource::ShaderModule(module)) = client.objects.get(&descriptor.module) else {
+    let Some(Resource::ShaderModule(module_resource)) = client.objects.get(&descriptor.module)
+    else {
         dispatch_one_error(
             client,
             device_id,
@@ -1929,6 +2033,7 @@ fn handle_create_compute_pipeline(
         client.objects.insert(pipeline_id, Resource::Invalid);
         return;
     };
+    let module = &module_resource.module;
     let layout = match descriptor.layout {
         Some(layout_id) => match client.objects.get(&layout_id) {
             Some(Resource::PipelineLayout(layout)) => Some(layout.clone()),
@@ -1974,66 +2079,39 @@ fn handle_create_compute_pipeline(
         .insert(pipeline_id, Resource::ComputePipeline(pipeline));
 }
 
-/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
-fn handle_create_compute_pipeline_async(
-    client: &mut ClientState,
-    device_id: ObjectId,
-    pipeline_id: ObjectId,
-    request: RequestId,
-    descriptor: ComputePipelineDescriptor,
-) {
-    let Some(state) = device_state(client, device_id) else {
-        client.reply(WebGpuReplyBody::ComputePipeline {
-            request,
-            result: ComputePipelineResult::Lost,
-        });
-        client.objects.insert(pipeline_id, Resource::Invalid);
-        return;
-    };
+/// Creates the wgpu compute pipeline for device-timeline step 1 of
+/// GPUDevice.createComputePipelineAsync, capturing validation errors instead of
+/// dispatching them to the device.
+fn create_compute_pipeline_capturing_error(
+    client: &ClientState,
+    state: &Rc<RefCell<DeviceState>>,
+    descriptor: &ComputePipelineDescriptor,
+) -> Result<wgpu::ComputePipeline, ComputePipelineResult> {
     if state.borrow().lost {
-        client.reply(WebGpuReplyBody::ComputePipeline {
-            request,
-            result: ComputePipelineResult::Lost,
-        });
-        client.objects.insert(pipeline_id, Resource::Invalid);
-        return;
+        return Err(ComputePipelineResult::Lost);
     }
     let device = state.borrow().device.clone();
     let module = match client.objects.get(&descriptor.module) {
-        Some(Resource::ShaderModule(module)) => module.clone(),
+        Some(Resource::ShaderModule(module_resource)) => module_resource.module.clone(),
         _ => {
-            let error = GpuErrorData {
+            return Err(ComputePipelineResult::ValidationError(GpuErrorData {
                 kind: GpuErrorKind::Validation,
                 message: String::from("pipeline shader module is invalid"),
-            };
-            client.reply(WebGpuReplyBody::ComputePipeline {
-                request,
-                result: ComputePipelineResult::ValidationError(error),
-            });
-            client.objects.insert(pipeline_id, Resource::Invalid);
-            return;
+            }));
         }
     };
     let layout = match descriptor.layout {
         Some(layout_id) => match client.objects.get(&layout_id) {
             Some(Resource::PipelineLayout(layout)) => Some(layout.clone()),
             _ => {
-                let error = GpuErrorData {
+                return Err(ComputePipelineResult::ValidationError(GpuErrorData {
                     kind: GpuErrorKind::Validation,
                     message: String::from("pipeline layout is invalid"),
-                };
-                client.objects.insert(pipeline_id, Resource::Invalid);
-                client.reply(WebGpuReplyBody::ComputePipeline {
-                    request,
-                    result: ComputePipelineResult::ValidationError(error),
-                });
-                return;
+                }));
             }
         },
         None => None,
     };
-    // Step 1 (Device timeline): Let pipeline be a new GPUComputePipeline created as if this.createComputePipeline() was called with descriptor, except capturing any errors as error, rather than dispatching them to the device.
-    // Step 2 (Device timeline): Let event occur upon the (successful or unsuccessful) completion of pipeline creation for pipeline.
     let constants: Vec<(&str, f64)> = descriptor
         .constants
         .iter()
@@ -2050,34 +2128,58 @@ fn handle_create_compute_pipeline_async(
         },
         cache: None,
     });
-    let errors = drain_wgpu_errors(&state);
+    let errors = drain_wgpu_errors(state);
     if let Some(first) = errors.into_iter().next() {
-        // Step 3.1 (Device timeline): Reject promise with a GPUPipelineError with reason "validation".
-        // Note: the content timeline rejection runs when it receives the
-        // ValidationError result; pipeline creation ran synchronously here
-        // instead of on a separate event. An internal error (step 2.1) is
-        // also reported as ValidationError.
-        let error = describe_wgpu_error(first);
-        client.objects.insert(pipeline_id, Resource::Invalid);
+        return Err(ComputePipelineResult::ValidationError(describe_wgpu_error(
+            first,
+        )));
+    }
+    Ok(pipeline)
+}
+
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
+fn handle_create_compute_pipeline_async(
+    client: &mut ClientState,
+    device_id: ObjectId,
+    pipeline_id: ObjectId,
+    request: RequestId,
+    descriptor: ComputePipelineDescriptor,
+) {
+    let Some(state) = device_state(client, device_id) else {
         client.reply(WebGpuReplyBody::ComputePipeline {
             request,
-            result: ComputePipelineResult::ValidationError(error),
+            result: ComputePipelineResult::Lost,
         });
+        client.objects.insert(pipeline_id, Resource::Invalid);
         return;
-    }
+    };
+    // Step 1 (Device timeline): Let pipeline be a new GPUComputePipeline created as if this.createComputePipeline() was called with descriptor, except capturing any errors as error, rather than dispatching them to the device.
+    let creation = create_compute_pipeline_capturing_error(client, &state, &descriptor);
+    let (resource, result) = match creation {
+        Ok(pipeline) => (
+            Resource::ComputePipeline(pipeline),
+            ComputePipelineResult::Created,
+        ),
+        Err(result) => (Resource::Invalid, result),
+    };
+    // Step 2 (Device timeline): Let event occur upon the (successful or unsuccessful) completion of pipeline creation for pipeline.
     // Step 3 (Device timeline): Listen for timeline event event on this.[[device]], handled by the subsequent steps on the device timeline of this.
-    // Step 1 (Device timeline): If pipeline is valid or this is lost: Issue the following steps on contentTimeline: Resolve promise with pipeline. Return.
-    // Step 1.1.1 (Device timeline): Resolve promise with pipeline.
+    // Note: wgpu pipeline creation completes synchronously on this device
+    // timeline, so the event is already complete and the subsequent device
+    // timeline steps run now.
+    client.objects.insert(pipeline_id, resource);
+    // Step 1 (Device timeline): If pipeline is valid or this is lost:
+    // Step 1.1 (Device timeline): Issue the following steps on contentTimeline:
+    // Step 1.1.1 (Content timeline): Resolve promise with pipeline.
     // Step 1.2 (Device timeline): Return.
-    // Note: the content timeline resolution runs when it receives the Created
-    // result.
-    client
-        .objects
-        .insert(pipeline_id, Resource::ComputePipeline(pipeline));
-    client.reply(WebGpuReplyBody::ComputePipeline {
-        request,
-        result: ComputePipelineResult::Created,
-    });
+    // Step 2 (Device timeline): If pipeline is invalid and error is an internal error, issue the following steps on contentTimeline, and return.
+    // Step 2.1 (Content timeline): Reject promise with a GPUPipelineError with reason "internal".
+    // Step 3 (Device timeline): If pipeline is invalid and error is a validation error, issue the following steps on contentTimeline, and return.
+    // Step 3.1 (Content timeline): Reject promise with a GPUPipelineError with reason "validation".
+    // Note: content selects the promise outcome from the result; Lost resolves
+    // with the pipeline object and ValidationError carries the error kind that
+    // selects the GPUPipelineError reason.
+    client.reply(WebGpuReplyBody::ComputePipeline { request, result });
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinebase-getbindgrouplayout>
@@ -2723,68 +2825,32 @@ fn handle_create_pipeline_layout(
         .insert(layout_id, Resource::PipelineLayout(layout));
 }
 
-/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipeline>
-fn handle_create_render_pipeline(
-    client: &mut ClientState,
-    device_id: ObjectId,
-    pipeline_id: ObjectId,
-    descriptor: Box<RenderPipelineDescriptor>,
-    request: Option<RequestId>,
-) {
-    let reply_result = |client: &ClientState, result: RenderPipelineResult| {
-        if let Some(request) = request {
-            client.reply(WebGpuReplyBody::RenderPipeline { request, result });
-        }
-    };
-    let Some(state) = device_state(client, device_id) else {
-        reply_result(client, RenderPipelineResult::Lost);
-        client.objects.insert(pipeline_id, Resource::Invalid);
-        return;
-    };
-    if state.borrow().lost {
-        reply_result(client, RenderPipelineResult::Lost);
-        client.objects.insert(pipeline_id, Resource::Invalid);
-        return;
-    }
-    // Step 1 (Device timeline): Let layout be a new default pipeline layout for pipeline if descriptor.layout is "auto", and descriptor.layout otherwise.
-    // Step 2 (Device timeline): All of the requirements in the following steps must be met. If any are unmet, generate a validation error, invalidate pipeline, and return.
-    // Note: the module and layout validity checks above cover part of step 2;
-    // step 2.4 (bind groups + vertex buffers ≤ maxBindGroupsPlusVertexBuffers)
-    // is not checked here, and wgpu validates the pipeline descriptor and
-    // reports errors through the device error handler (or is drained below for
-    // async creation).
-    let device = state.borrow().device.clone();
+/// Builds the wgpu render pipeline for device-timeline steps 1-2 of
+/// GPUDevice.createRenderPipeline and device-timeline step 1 of
+/// GPUDevice.createRenderPipelineAsync, returning validation errors instead of
+/// dispatching them.
+fn build_render_pipeline(
+    client: &ClientState,
+    device: &wgpu::Device,
+    descriptor: &RenderPipelineDescriptor,
+) -> Result<wgpu::RenderPipeline, GpuErrorData> {
     let module = match client.objects.get(&descriptor.vertex.module) {
-        Some(Resource::ShaderModule(module)) => module.clone(),
+        Some(Resource::ShaderModule(module_resource)) => module_resource.module.clone(),
         _ => {
-            let error = GpuErrorData {
+            return Err(GpuErrorData {
                 kind: GpuErrorKind::Validation,
                 message: String::from("vertex shader module is invalid"),
-            };
-            if request.is_some() {
-                reply_result(client, RenderPipelineResult::ValidationError(error));
-            } else {
-                dispatch_one_error(client, device_id, &state, error);
-            }
-            client.objects.insert(pipeline_id, Resource::Invalid);
-            return;
+            });
         }
     };
     let fragment_module = match &descriptor.fragment {
         Some(fragment) => match client.objects.get(&fragment.module) {
-            Some(Resource::ShaderModule(module)) => Some(module.clone()),
+            Some(Resource::ShaderModule(module_resource)) => Some(module_resource.module.clone()),
             _ => {
-                let error = GpuErrorData {
+                return Err(GpuErrorData {
                     kind: GpuErrorKind::Validation,
                     message: String::from("fragment shader module is invalid"),
-                };
-                if request.is_some() {
-                    reply_result(client, RenderPipelineResult::ValidationError(error));
-                } else {
-                    dispatch_one_error(client, device_id, &state, error);
-                }
-                client.objects.insert(pipeline_id, Resource::Invalid);
-                return;
+                });
             }
         },
         None => None,
@@ -2793,17 +2859,10 @@ fn handle_create_render_pipeline(
         Some(layout_id) => match client.objects.get(&layout_id) {
             Some(Resource::PipelineLayout(layout)) => Some(layout.clone()),
             _ => {
-                let error = GpuErrorData {
+                return Err(GpuErrorData {
                     kind: GpuErrorKind::Validation,
                     message: String::from("pipeline layout is invalid"),
-                };
-                if request.is_some() {
-                    reply_result(client, RenderPipelineResult::ValidationError(error));
-                } else {
-                    dispatch_one_error(client, device_id, &state, error);
-                }
-                client.objects.insert(pipeline_id, Resource::Invalid);
-                return;
+                });
             }
         },
         None => None,
@@ -2849,25 +2908,55 @@ fn handle_create_render_pipeline(
             },
             targets: &fragment.targets,
         });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(descriptor.label.as_str()),
-        layout: layout.as_ref(),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: descriptor.vertex.entry_point.as_deref(),
-            compilation_options: PipelineCompilationOptions {
-                constants: &vertex_constants,
-                zero_initialize_workgroup_memory: true,
+    Ok(
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(descriptor.label.as_str()),
+            layout: layout.as_ref(),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: descriptor.vertex.entry_point.as_deref(),
+                compilation_options: PipelineCompilationOptions {
+                    constants: &vertex_constants,
+                    zero_initialize_workgroup_memory: true,
+                },
+                buffers: &vertex_buffers,
             },
-            buffers: &vertex_buffers,
-        },
-        primitive: descriptor.primitive,
-        depth_stencil: descriptor.depth_stencil.clone(),
-        multisample: descriptor.multisample,
-        fragment,
-        multiview_mask: None,
-        cache: None,
-    });
+            primitive: descriptor.primitive,
+            depth_stencil: descriptor.depth_stencil.clone(),
+            multisample: descriptor.multisample,
+            fragment,
+            multiview_mask: None,
+            cache: None,
+        }),
+    )
+}
+
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipeline>
+fn handle_create_render_pipeline(
+    client: &mut ClientState,
+    device_id: ObjectId,
+    pipeline_id: ObjectId,
+    descriptor: Box<RenderPipelineDescriptor>,
+) {
+    let Some(state) = device_state(client, device_id) else {
+        client.objects.insert(pipeline_id, Resource::Invalid);
+        return;
+    };
+    // Step 1 (Device timeline): Let layout be a new default pipeline layout for pipeline if descriptor.layout is "auto", and descriptor.layout otherwise.
+    // Step 2 (Device timeline): All of the requirements in the following steps must be met. If any are unmet, generate a validation error, invalidate pipeline, and return.
+    // Note: the module and layout validity checks below cover part of step 2;
+    // step 2.4 (bind groups + vertex buffers ≤ maxBindGroupsPlusVertexBuffers)
+    // is not checked here, and wgpu validates the pipeline descriptor and
+    // reports errors through the device error handler.
+    let device = state.borrow().device.clone();
+    let pipeline = match build_render_pipeline(client, &device, &descriptor) {
+        Ok(pipeline) => pipeline,
+        Err(error) => {
+            dispatch_one_error(client, device_id, &state, error);
+            client.objects.insert(pipeline_id, Resource::Invalid);
+            return;
+        }
+    };
     // Step 3 (Device timeline): If any pipeline-creation uncategorized errors result from the implementation of pipeline creation, generate an internal error, invalidate pipeline and return.
     // Step 4 (Device timeline): Set pipeline.[[descriptor]] to descriptor.
     // Step 5 (Device timeline): Set pipeline.[[writesDepth]] to false.
@@ -2876,23 +2965,71 @@ fn handle_create_render_pipeline(
     // Step 8 (Device timeline): If depthStencil is not null: ... Set pipeline.[[writesDepth]] ... Set pipeline.[[writesStencil]] ...
     // Step 9 (Device timeline): Set pipeline.[[layout]] to layout.
     // Note: writesDepth, writesStencil and [[descriptor]] are held by the wgpu
-    // pipeline; the async error drain reports any captured error as a
-    // validation error even when its kind is internal.
-    if request.is_some() {
-        let errors = drain_wgpu_errors(&state);
-        if let Some(first) = errors.into_iter().next() {
-            let error = describe_wgpu_error(first);
-            client.objects.insert(pipeline_id, Resource::Invalid);
-            reply_result(client, RenderPipelineResult::ValidationError(error));
-            return;
-        }
-    }
+    // pipeline.
     client
         .objects
         .insert(pipeline_id, Resource::RenderPipeline(pipeline));
-    if request.is_some() {
-        reply_result(client, RenderPipelineResult::Created);
-    }
+}
+
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
+fn handle_create_render_pipeline_async(
+    client: &mut ClientState,
+    device_id: ObjectId,
+    pipeline_id: ObjectId,
+    request: RequestId,
+    descriptor: Box<RenderPipelineDescriptor>,
+) {
+    let Some(state) = device_state(client, device_id) else {
+        client.reply(WebGpuReplyBody::RenderPipeline {
+            request,
+            result: RenderPipelineResult::Lost,
+        });
+        client.objects.insert(pipeline_id, Resource::Invalid);
+        return;
+    };
+    // Step 1 (Device timeline): Let pipeline be a new GPURenderPipeline created as if this.createRenderPipeline() was called with descriptor, except capturing any errors as error, rather than dispatching them to the device.
+    let creation = if state.borrow().lost {
+        Err(RenderPipelineResult::Lost)
+    } else {
+        let device = state.borrow().device.clone();
+        match build_render_pipeline(client, &device, &descriptor) {
+            Ok(pipeline) => {
+                let errors = drain_wgpu_errors(&state);
+                match errors.into_iter().next() {
+                    Some(first) => Err(RenderPipelineResult::ValidationError(
+                        describe_wgpu_error(first),
+                    )),
+                    None => Ok(pipeline),
+                }
+            }
+            Err(error) => Err(RenderPipelineResult::ValidationError(error)),
+        }
+    };
+    let (resource, result) = match creation {
+        Ok(pipeline) => (
+            Resource::RenderPipeline(pipeline),
+            RenderPipelineResult::Created,
+        ),
+        Err(result) => (Resource::Invalid, result),
+    };
+    // Step 2 (Device timeline): Let event occur upon the (successful or unsuccessful) completion of pipeline creation for pipeline.
+    // Step 3 (Device timeline): Listen for timeline event event on this.[[device]], handled by the subsequent steps on the device timeline of this.
+    // Note: wgpu pipeline creation completes synchronously on this device
+    // timeline, so the event is already complete and the subsequent device
+    // timeline steps run now.
+    client.objects.insert(pipeline_id, resource);
+    // Step 1 (Device timeline): If pipeline is valid or this is lost:
+    // Step 1.1 (Device timeline): Issue the following steps on contentTimeline:
+    // Step 1.1.1 (Content timeline): Resolve promise with pipeline.
+    // Step 1.2 (Device timeline): Return.
+    // Step 2 (Device timeline): If pipeline is invalid and error is an internal error, issue the following steps on contentTimeline, and return.
+    // Step 2.1 (Content timeline): Reject promise with a GPUPipelineError with reason "internal".
+    // Step 3 (Device timeline): If pipeline is invalid and error is a validation error, issue the following steps on contentTimeline, and return.
+    // Step 3.1 (Content timeline): Reject promise with a GPUPipelineError with reason "validation".
+    // Note: content selects the promise outcome from the result; Lost resolves
+    // with the pipeline object and ValidationError carries the error kind that
+    // selects the GPUPipelineError reason.
+    client.reply(WebGpuReplyBody::RenderPipeline { request, result });
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createqueryset>
@@ -4512,27 +4649,43 @@ fn handle_on_submitted_work_done(
         return;
     };
     flush_device(&state);
-    if state.borrow().lost {
-        client.reply(WebGpuReplyBody::WorkDone { request });
-        return;
-    }
+    let client_id = client.client;
+    let reply = client.reply_sender();
     // Step 1 (Device timeline): Let event occur upon the completion of all currently-enqueued operations.
-    let queue = state.borrow().queue.clone();
-    let callback_tx = event_tx.clone();
-    let callback_client = client.client;
-    queue.on_submitted_work_done(move || {
-        // Step 2 (Device timeline): Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
-        // Note: content resolves the promise (content-timeline step 1) when it
-        // receives WorkDone.
-        if let Err(send_error) = callback_tx.send(BackendEvent::WorkDone {
-            client: callback_client,
-            request,
-        }) {
-            error!("[webgpu] failed to report submitted work done: {send_error}");
-        }
-    });
-    state.borrow_mut().outstanding_work_done.push(request);
-    send_poll_request(&state, event_tx);
+    // Note: on a lost device the listener's lost condition completes the
+    // event without waiting on the queue.
+    if !state.borrow().lost {
+        let queue = state.borrow().queue.clone();
+        let callback_tx = event_tx.clone();
+        queue.on_submitted_work_done(move || {
+            if let Err(send_error) = callback_tx.send(BackendEvent::TimelineEvent {
+                client: client_id,
+                device: device_id,
+                event: request,
+                data: TimelineEventData::WorkDone,
+            }) {
+                error!("[webgpu] failed to report submitted work done event: {send_error}");
+            }
+        });
+    }
+    // Step 2 (Device timeline): Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
+    // Note: content resolves the promise (content-timeline step 1) when it
+    // receives the WorkDone reply.
+    listen_for_timeline_event(
+        &state,
+        request,
+        Box::new(move |outcome| {
+            match outcome {
+                TimelineEventOutcome::Completed(TimelineEventData::WorkDone)
+                | TimelineEventOutcome::DeviceLost => {}
+                _ => unreachable!("work done listener received another timeline event"),
+            }
+            reply.send(WebGpuReplyBody::WorkDone { request });
+        }),
+    );
+    if !state.borrow().lost {
+        send_poll_request(&state, event_tx);
+    }
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
@@ -4561,7 +4714,7 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
     };
     flush_device(&state);
     // Step 1 (Device timeline): If this is lost:
-    // Step 1.1.1 (Device timeline): Resolve promise with null.
+    // Step 1.1.1 (Content timeline): Resolve promise with null.
     // Note: content resolves the promise with null when it receives Error(None).
     if state.borrow().lost {
         client.reply(WebGpuReplyBody::ErrorScope {
@@ -4571,7 +4724,7 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
         return;
     }
     // Step 2 (Device timeline): If any of the following requirements are unmet: this.[[errorScopeStack]].size must be > 0. Then issue the following steps on contentTimeline and return:
-    // Step 2.1 (Device timeline): Reject promise with an OperationError.
+    // Step 2.1 (Content timeline): Reject promise with an OperationError.
     // Step 3 (Device timeline): Let scope be the result of popping an item off of this.[[errorScopeStack]].
     let popped = state.borrow_mut().error_scopes.pop();
     let Some(scope) = popped else {
@@ -4623,17 +4776,17 @@ fn lose_device(
         return;
     };
     // Step 1 (Device timeline): Invalidate device.
-    let outstanding = {
+    let listeners = {
         let mut state = state.borrow_mut();
         if state.lost {
             return;
         }
         state.lost = true;
         state.held.clear();
-        std::mem::take(&mut state.outstanding_work_done)
+        std::mem::take(&mut state.timeline_listeners)
     };
     // Step 2 (Device timeline): Issue the following steps on the content timeline of device.[[content device]]:
-    // Step 2.1 (Device timeline): Resolve device.lost with a new GPUDeviceLostInfo with reason set to reason and message set to an implementation-defined value.
+    // Step 2.1 (Content timeline): Resolve device.lost with a new GPUDeviceLostInfo with reason set to reason and message set to an implementation-defined value.
     // Note: content resolves device.lost from this DeviceLost reply.
     client.reply(WebGpuReplyBody::DeviceLost {
         device: device_id,
@@ -4641,10 +4794,10 @@ fn lose_device(
         message,
     });
     // Step 3 (Device timeline): Complete any outstanding steps that are waiting until device becomes lost.
-    // Note: outstanding onSubmittedWorkDone promises are completed with a
-    // WorkDone reply.
-    for request in outstanding {
-        client.reply(WebGpuReplyBody::WorkDone { request });
+    // Note: each pending timeline-event listener issues its steps with the
+    // device-lost outcome.
+    for listener in listeners.into_values() {
+        listener(TimelineEventOutcome::DeviceLost);
     }
 }
 

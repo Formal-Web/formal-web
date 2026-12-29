@@ -108,28 +108,64 @@ export function renderAlgorithmContainer($, $algorithm, links) {
   let output = `Algorithm: ${algorithmName}`;
 
   if (algorithmTag === "div") {
-    // div[data-algorithm] — child <p> for header, child <ol> for steps
-    const $paragraph = $algorithm.children("p").first();
-    const $orderedList = $algorithm.children("ol").first();
-    const header = $paragraph.length ? $paragraph.text().trim() : "";
-    if (header) output += `\n${header}`;
+    // div[data-algorithm] — direct <p> headers/prose, <ol> steps, <ul>
+    // condition bullets, and WebGPU <div data-timeline> step blocks, all
+    // rendered in document order.
     const ownTimeline = $algorithm.attr("data-timeline");
-    if ($orderedList.length) {
-      if (ownTimeline) output += `\n${timelineLabel(ownTimeline)} steps:`;
-      const steps = renderAlgorithmSteps($, $orderedList, "", links);
-      if (steps.length) output += `\n${steps.join("\n")}`;
-    }
-    // WebGPU splits an algorithm's steps across timeline blocks, each with
-    // its own <ol> whose numbering restarts at 1.
-    $algorithm.children("div[data-timeline]").each((_index, block) => {
-      const $block = $(block);
-      const timeline = $block.attr("data-timeline");
-      const $blockList = $block.children("ol").first();
-      if (!$blockList.length) return;
-      output += `\n${timelineLabel(timeline)} steps:`;
-      const steps = renderAlgorithmSteps($, $blockList, "", links);
-      if (steps.length) output += `\n${steps.join("\n")}`;
+    const blockTags = new Set([
+      "p",
+      "ol",
+      "ul",
+      "div",
+      "dl",
+      "table",
+      "pre",
+      "blockquote",
+    ]);
+    let inlineText = "";
+    const flushInline = () => {
+      const text = inlineText.replace(/\s+/g, " ").trim();
+      if (text) output += `\n${text}`;
+      inlineText = "";
+    };
+    $algorithm.contents().each((_index, child) => {
+      if (child.type === "text") {
+        inlineText += $(child).text();
+        return;
+      }
+      const $child = $(child);
+      const tag = ($child.prop("tagName") || "").toLowerCase();
+      if (!blockTags.has(tag)) {
+        inlineText += $child.text();
+        return;
+      }
+      flushInline();
+      if (tag === "p") {
+        const text = $child.text().replace(/\s+/g, " ").trim();
+        if (text) output += `\n${text}`;
+      } else if (tag === "ol") {
+        mergeLinks(links, collectLinks($, $child));
+        if (ownTimeline) output += `\n${timelineLabel(ownTimeline)} steps:`;
+        const steps = renderAlgorithmSteps($, $child, "", links);
+        if (steps.length) output += `\n${steps.join("\n")}`;
+      } else if (tag === "ul") {
+        mergeLinks(links, collectLinks($, $child));
+        const bullets = $child
+          .children("li")
+          .map((_index, item) => `- ${$(item).text().replace(/\s+/g, " ").trim()}`)
+          .get();
+        if (bullets.length) output += `\n${bullets.join("\n")}`;
+      } else if (tag === "div" && $child.attr("data-timeline") !== undefined) {
+        const timeline = $child.attr("data-timeline");
+        const $blockList = $child.children("ol").first();
+        if (!$blockList.length) return;
+        mergeLinks(links, collectLinks($, $child));
+        output += `\n${timelineLabel(timeline)} steps:`;
+        const steps = renderAlgorithmSteps($, $blockList, "", links);
+        if (steps.length) output += `\n${steps.join("\n")}`;
+      }
     });
+    flushInline();
   } else {
     // ol.algorithm — the list itself contains the steps
     const steps = renderAlgorithmSteps($, $algorithm, "", links);

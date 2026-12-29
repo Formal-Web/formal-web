@@ -2330,10 +2330,11 @@ impl GlobalScope {
         Some(self.webgpu_pending.remove(position, ec))
     }
 
-    pub(crate) fn take_webgpu_pending_for_device(
+    pub(crate) fn take_webgpu_pending_for_device_matching(
         &self,
         device: ObjectId,
         ec: &mut dyn ExecutionContext<Types>,
+        matches: impl Fn(&WebGpuPending) -> bool,
     ) -> Vec<WebGpuPending> {
         let mut taken = Vec::new();
         loop {
@@ -2341,7 +2342,7 @@ impl GlobalScope {
                 let pending = self.webgpu_pending.borrow(ec);
                 pending
                     .iter()
-                    .position(|entry| entry.device_id() == Some(device))
+                    .position(|entry| entry.device_id() == Some(device) && matches(entry))
             };
             let Some(position) = position else {
                 break;

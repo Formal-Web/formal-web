@@ -72,9 +72,14 @@ steps in its own `div[data-timeline]` block, and each block's `<ol>` numbers
 from 1. A step comment names the timeline as `// Step N (Device timeline): …`
 (the labels are Content timeline, Device timeline, Queue timeline); `verify`
 matches it against that block's list, while an unqualified `// Step N:` checks
-any block. `lookup` renders every timeline block under its label, and reads
-algorithms from WebGPU's Bikeshed `dt`/`dd` definition layout (the method's
-`<dfn>` in the `<dt>`, the algorithm container in the following `<dd>`).
+any block. A `div[data-timeline]` nested inside a step keeps the outer dotted
+step number and switches to the nested timeline for its own steps. `lookup`
+renders every timeline block under its label, and reads algorithms from
+WebGPU's Bikeshed `dt`/`dd` definition layout (the method's `<dfn>` in the
+`<dt>`, the algorithm container in the following `<dd>`). A prose algorithm
+container can hold its definition as direct text with a `<ul>` of conditions
+and a trailing `<p>`; `lookup` and `verify` read that wording with the bullets
+(see `#abstract-opdef-listen-for-timeline-event`).
 
 ## Annotation conventions
 

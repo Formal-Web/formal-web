@@ -399,6 +399,15 @@ schedules a poll by sending the device and any presentation completion back
 to the main graphics loop (`WebGpuRuntime::poll_request_receiver`), which
 forwards the request to that thread; a `DeviceState` owns no poll thread.
 
+Asynchronous timeline events (`getCompilationInfo`, `onSubmittedWorkDone`)
+register their subsequent steps through `listen_for_timeline_event` in
+`src/webgpu/mod.rs`, keyed by the request id the event completes with.
+`lose_device` issues every still pending listener with the device-lost
+outcome, and normal completion arrives through `BackendEvent::TimelineEvent`.
+An operation that completes synchronously on the WebGPU thread (pipeline
+creation in `createComputePipelineAsync` and `createRenderPipelineAsync`)
+issues its subsequent steps directly without registering a listener.
+
 ## Open risks and questions
 
 - **WebGPU destroyed buffers and textures keep their wgpu resource until release.**

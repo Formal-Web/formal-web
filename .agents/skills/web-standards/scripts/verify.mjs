@@ -701,7 +701,14 @@ function collectAlgorithmSteps($, $orderedList, parentNumber, map, timeline = nu
       .find("ol")
       .filter((_, nested) => $(nested).parent().closest("ol").is($orderedList));
     if ($nestedList.length) {
-      collectAlgorithmSteps($, $nestedList, fullNumber, map, timeline);
+      // A nested <div data-timeline> block switches the timeline of its
+      // steps while keeping their full dotted number (WebGPU's "Issue the
+      // following steps on contentTimeline" branches).
+      const $nestedTimeline = $nestedList.closest("div[data-timeline]");
+      const nestedTimeline = $nestedTimeline.length
+        ? normalizeTimeline($nestedTimeline.attr("data-timeline"))
+        : timeline;
+      collectAlgorithmSteps($, $nestedList, fullNumber, map, nestedTimeline);
     }
   });
 }
@@ -902,6 +909,12 @@ function proseDefinitionForRecord($, record) {
 function definitionBlockFor($, $element) {
   const $item = $element.closest("dd, dt");
   let $block = $item.length ? $item : $element.closest("p");
+  if (!$block.length) {
+    // A prose algorithm can sit directly in its algorithm container with no
+    // wrapping <p> (WebGPU's "To listen for timeline event ...").
+    const $algorithm = $element.closest("div[data-algorithm]");
+    if ($algorithm.length) $block = $algorithm;
+  }
   if (!$block.length) return null;
   if (($block.prop("tagName") || "").toLowerCase() === "dt") {
     const $definition = $block.next("dd");

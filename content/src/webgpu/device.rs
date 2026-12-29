@@ -763,46 +763,35 @@ impl GpuDevice {
             resolvers.resolve(Types::value_from_object(object), ec)?;
         }
         // Step 3: Complete any outstanding steps that are waiting until device becomes lost.
-        let pending = global_scope.take_webgpu_pending_for_device(device, ec);
+        // Note: the other operations waiting on a timeline event complete in
+        // the graphics process through `listen_for_timeline_event`, which sends
+        // their content-timeline replies after this device-lost reply.
+        let pending = global_scope.take_webgpu_pending_for_device_matching(device, ec, |pending| {
+            matches!(pending, WebGpuPending::Map { .. })
+        });
         for entry in &pending {
-            match entry {
-                WebGpuPending::Map {
-                    state,
-                    resolvers,
-                    request,
-                    ..
-                } => {
-                    let current = {
-                        let state = state.borrow();
-                        state.pending_map == Some(*request)
-                    };
-                    let resolvers = resolvers.clone();
-                    if current {
-                        let mut state = state.borrow_mut();
-                        state.pending_map = None;
-                        state.map_state = MapState::Unmapped;
-                        state.mapping = None;
-                    }
-                    let abort = abort_error(ec);
-                    resolvers.reject(abort, ec)?;
-                }
-                WebGpuPending::WorkDone { resolvers, .. } => {
-                    let resolvers = resolvers.clone();
-                    resolvers.resolve(ec.value_undefined(), ec)?;
-                }
-                WebGpuPending::ErrorScope { resolvers, .. } => {
-                    let resolvers = resolvers.clone();
-                    resolvers.resolve(ec.value_null(), ec)?;
-                }
-                WebGpuPending::ComputePipeline { resolvers, .. }
-                | WebGpuPending::RenderPipeline { resolvers, .. } => {
-                    let abort = abort_error(ec);
-                    resolvers.clone().reject(abort, ec)?;
-                }
-                WebGpuPending::Adapter { .. }
-                | WebGpuPending::Device { .. }
-                | WebGpuPending::CompilationInfo { .. } => {}
+            let WebGpuPending::Map {
+                state,
+                resolvers,
+                request,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let current = {
+                let state = state.borrow();
+                state.pending_map == Some(*request)
+            };
+            let resolvers = resolvers.clone();
+            if current {
+                let mut state = state.borrow_mut();
+                state.pending_map = None;
+                state.map_state = MapState::Unmapped;
+                state.mapping = None;
             }
+            let abort = abort_error(ec);
+            resolvers.reject(abort, ec)?;
         }
         Ok(())
     }

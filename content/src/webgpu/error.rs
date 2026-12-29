@@ -40,40 +40,40 @@ pub(crate) struct GpuInternalError {
 }
 
 impl GpuError {
-    /// <https://www.w3.org/TR/webgpu/#dom-gpuvalidationerror-message>
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuerror-message>
     pub(crate) fn message(&self) -> String {
         self.message.clone()
     }
 }
 
 impl GpuValidationError {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuvalidationerror-gpuvalidationerror>
     pub(crate) fn new(message: String) -> Self {
         Self { message }
     }
 
-    /// <https://www.w3.org/TR/webgpu/#dom-gpuvalidationerror-message>
     pub(crate) fn message(&self) -> String {
         self.message.clone()
     }
 }
 
 impl GpuOutOfMemoryError {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuoutofmemoryerror-gpuoutofmemoryerror>
     pub(crate) fn new(message: String) -> Self {
         Self { message }
     }
 
-    /// <https://www.w3.org/TR/webgpu/#dom-gpuoutofmemoryerror-message>
     pub(crate) fn message(&self) -> String {
         self.message.clone()
     }
 }
 
 impl GpuInternalError {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuinternalerror-gpuinternalerror>
     pub(crate) fn new(message: String) -> Self {
         Self { message }
     }
 
-    /// <https://www.w3.org/TR/webgpu/#dom-gpuinternalerror-message>
     pub(crate) fn message(&self) -> String {
         self.message.clone()
     }
@@ -97,6 +97,7 @@ impl HasEvent for GpuUncapturedErrorEvent {
 }
 
 impl GpuUncapturedErrorEvent {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuuncapturederrorevent-gpuuncapturederrorevent>
     pub(crate) fn new(
         error: JsObject,
         time_millis: f64,
@@ -122,7 +123,6 @@ impl GpuUncapturedErrorEvent {
     }
 }
 
-/// Create the platform object for a GPU error reported by the backend.
 pub(crate) fn create_gpu_error_object(
     data: &GpuErrorData,
     ec: &mut dyn ExecutionContext<Types>,
@@ -165,22 +165,32 @@ pub(crate) struct GpuPipelineError {
 }
 
 impl GpuPipelineError {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpupipelineerror-constructor>
     pub(crate) fn new(message: String, reason: String) -> Self {
+        // Step 1: Set this.name to "GPUPipelineError".
+        let name = String::from("GPUPipelineError");
+        // Step 2: Set this.message to message.
+        // Step 3: Set this.reason to options.reason.
         Self {
             message,
-            name: String::from("GPUPipelineError"),
+            name,
             reason,
         }
     }
 
+    /// <https://webidl.spec.whatwg.org/#dom-domexception-name>
     pub(crate) fn name(&self) -> String {
+        // The name getter steps are to return this’s name.
         self.name.clone()
     }
 
+    /// <https://webidl.spec.whatwg.org/#dom-domexception-message>
     pub(crate) fn message(&self) -> String {
+        // The message getter steps are to return this’s message.
         self.message.clone()
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpupipelineerror-reason>
     pub(crate) fn reason(&self) -> String {
         self.reason.clone()
     }

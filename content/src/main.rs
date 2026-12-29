@@ -19,6 +19,7 @@ pub mod dom;
 pub mod encoding;
 #[cfg(test)]
 mod generic_js_test;
+pub mod hr_time;
 pub mod html;
 pub mod indexeddb;
 pub mod storage;
@@ -1407,8 +1408,12 @@ impl ContentProcess {
         Ok(())
     }
 
-    /// <https://html.spec.whatwg.org/#execute-the-script-block>
+    /// <https://html.spec.whatwg.org/#run-a-module-script>
     fn run_module_script(&mut self, document_id: DocumentId, script_id: u64, key: &str) {
+        // To run a module script given script (a module script) and
+        // preventErrorReporting (a boolean) with default false:
+        // Note: the module script record is compiled and evaluated by the engine;
+        // error reporting and preventErrorReporting are not modeled.
         let Some(content_document) = self.documents.get_mut(&document_id) else {
             return;
         };
@@ -1428,7 +1433,9 @@ impl ContentProcess {
         }
     }
 
-    /// <https://html.spec.whatwg.org/#fetching-scripts>
+    /// <https://html.spec.whatwg.org/#fetch-a-module-script-tree>
+    // Note: this root also serves fetch an inline module script graph when the
+    // source is present; graph nodes use fetch a single module script.
     fn start_module_script(
         &mut self,
         document_id: DocumentId,
@@ -1522,7 +1529,9 @@ impl ContentProcess {
         self.maybe_complete_module_graph(document_id);
     }
 
-    /// <https://html.spec.whatwg.org/#fetching-scripts>
+    /// <https://html.spec.whatwg.org/#fetch-a-single-module-script>
+    // Note: the response fetch is started by the caller; this compiles the
+    // fetched source and starts the fetches for its requested modules.
     fn compile_module_node(
         &mut self,
         document_id: DocumentId,

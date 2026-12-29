@@ -384,6 +384,15 @@ bounded by the fonts a webview draws, not by the documents that painted.
 A counter that ratchets up across navigations and never returns is retained; a
 counter that falls back to the same floor after each navigation is not.
 
+## WebGPU backend
+
+WebGPU device-timeline futures (`requestAdapter`, `requestDevice`,
+`getCompilationInfo`) must not block the WebGPU thread: submit the future to
+`FuturePool` in `src/webgpu/mod.rs` and deliver its completion as a
+`BackendEvent`; the WebGPU thread then updates the client's object table and
+replies to content. Each `handle_*` device-timeline handler carries its WebGPU
+spec anchor and the steps of the algorithm it implements.
+
 ## Open risks and questions
 
 - **WebGPU destroyed buffers and textures keep their wgpu resource until release.**

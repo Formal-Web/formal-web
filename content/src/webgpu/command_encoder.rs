@@ -2,12 +2,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::webgpu::{
-    Call, ClientId, ComputeOp, EncoderOp, ObjectId, QueryType, RenderLoadOp, RenderOp,
-    RenderPassDescriptorData, RenderStoreOp, TexelCopyBufferInfoData, TexelCopyTextureInfoData,
+    Call, ClientId, ComputeOp, EncoderOp, ObjectId, RenderLoadOp, RenderOp,
+    RenderPassDescriptorData, RenderStoreOp,
 };
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
-use wgpu_types::{Extent3d, IndexFormat};
+use wgpu_types::{Extent3d, IndexFormat, QueryType, TexelCopyBufferInfo, TexelCopyTextureInfo};
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
@@ -19,6 +19,7 @@ use crate::webgpu::query_set::GpuQuerySet;
 use crate::webgpu::send_call;
 use crate::webgpu::texture::GpuTextureView;
 use crate::webgpu::{bind_group::GpuBindGroup, buffer::GpuBuffer};
+use crate::webidl::bindings::create_interface_instance;
 
 type JsObject = <Types as JsTypes>::JsObject;
 
@@ -140,7 +141,7 @@ impl GpuCommandEncoder {
         let query_set = &timestamp_writes.query_set;
         if query_set.device() != device
             || !query_set.is_valid()
-            || query_set.ty() != QueryType::Timestamp
+            || !matches!(query_set.ty(), QueryType::Timestamp)
         {
             return false;
         }
@@ -206,7 +207,7 @@ impl GpuCommandEncoder {
             device,
             label: Rc::new(RefCell::new(label)),
         };
-        crate::webidl::bindings::create_interface_instance::<Types, GpuComputePassEncoder>(pass, ec)
+        create_interface_instance::<Types, GpuComputePassEncoder>(pass, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-beginrenderpass>
@@ -245,7 +246,7 @@ impl GpuCommandEncoder {
             device,
             label: Rc::new(RefCell::new(label)),
         };
-        crate::webidl::bindings::create_interface_instance::<Types, GpuRenderPassEncoder>(pass, ec)
+        create_interface_instance::<Types, GpuRenderPassEncoder>(pass, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copybuffertobuffer>
@@ -274,8 +275,8 @@ impl GpuCommandEncoder {
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copybuffertotexture>
     pub(crate) fn copy_buffer_to_texture(
         &self,
-        source: TexelCopyBufferInfoData,
-        destination: TexelCopyTextureInfoData,
+        source: TexelCopyBufferInfo<ObjectId>,
+        destination: TexelCopyTextureInfo<ObjectId>,
         copy_size: Extent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
@@ -291,8 +292,8 @@ impl GpuCommandEncoder {
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copytexturetobuffer>
     pub(crate) fn copy_texture_to_buffer(
         &self,
-        source: TexelCopyTextureInfoData,
-        destination: TexelCopyBufferInfoData,
+        source: TexelCopyTextureInfo<ObjectId>,
+        destination: TexelCopyBufferInfo<ObjectId>,
         copy_size: Extent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
@@ -308,8 +309,8 @@ impl GpuCommandEncoder {
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copytexturetotexture>
     pub(crate) fn copy_texture_to_texture(
         &self,
-        source: TexelCopyTextureInfoData,
-        destination: TexelCopyTextureInfoData,
+        source: TexelCopyTextureInfo<ObjectId>,
+        destination: TexelCopyTextureInfo<ObjectId>,
         copy_size: Extent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
@@ -480,10 +481,7 @@ impl GpuCommandEncoder {
             handle,
             label: Rc::new(RefCell::new(String::new())),
         };
-        let object = crate::webidl::bindings::create_interface_instance::<Types, GpuCommandBuffer>(
-            command_buffer,
-            ec,
-        )?;
+        let object = create_interface_instance::<Types, GpuCommandBuffer>(command_buffer, ec)?;
         if validation_succeeded {
             send_call(
                 ec,

@@ -1,13 +1,16 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use ipc_messages::webgpu::{AdapterOptions, Call, ClientId, ObjectId, RequestId};
+use ipc_messages::graphics::GraphicsCommand;
+use ipc_messages::webgpu::{
+    AdapterOptions, AdapterReply, Call, ClientId, ObjectId, RequestId, WebGpuCommand,
+};
 use js_engine::gc_struct;
-use js_engine::{Completion, ExecutionContext, JsTypes};
+use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers};
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
-use crate::webgpu::adapter::WgslLanguageFeatures;
+use crate::webgpu::adapter::{GpuAdapter, WgslLanguageFeatures};
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::{add_pending, send_call};
 use crate::webidl::bindings::create_interface_instance;
@@ -32,6 +35,18 @@ impl Gpu {
             client,
             next_object: Rc::new(Cell::new(1)),
             next_request: Rc::new(Cell::new(1)),
+        }
+    }
+
+    pub(crate) fn from_shared(
+        client: ClientId,
+        next_object: Rc<Cell<usize>>,
+        next_request: Rc<Cell<usize>>,
+    ) -> Self {
+        Self {
+            client,
+            next_object,
+            next_request,
         }
     }
 
@@ -83,6 +98,37 @@ impl Gpu {
         Ok(promise)
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_request_adapter(
+        &self,
+        adapter_id: ObjectId,
+        adapter: Option<AdapterReply>,
+        resolvers: PromiseResolvers<Types>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        // Content timeline resolution steps:
+        // If adapter is not null:
+        //   Resolve promise with a new GPUAdapter encapsulating adapter.
+        // Otherwise:
+        //   Resolve promise with null.
+        let value = if let Some(reply) = adapter {
+            let adapter = GpuAdapter::new(
+                self.client,
+                adapter_id,
+                Rc::clone(&self.next_object),
+                Rc::clone(&self.next_request),
+                reply,
+                ec,
+            );
+            let object = create_interface_instance::<Types, GpuAdapter>(adapter, ec)?;
+            Types::value_from_object(object)
+        } else {
+            ec.value_null()
+        };
+        resolvers.resolve(value, ec).map(|_| ())
+    }
+
     /// <https://www.w3.org/TR/webgpu/#dom-gpu-getpreferredcanvasformat>
     pub(crate) fn get_preferred_canvas_format(&self) -> String {
         // Return either "rgba8unorm" or "bgra8unorm", depending on which
@@ -103,7 +149,7 @@ impl Gpu {
     }
 }
 
-/// Return the realm's [SameObject] `navigator.gpu`, creating it on first use.
+/// <https://www.w3.org/TR/webgpu/#dom-navigatorgpu-gpu>
 pub(crate) fn gpu_object(ec: &mut dyn ExecutionContext<Types>) -> Completion<JsObject, Types> {
     with_global_scope(ec, |global_scope, ec| {
         if let Some(object) = global_scope.webgpu_gpu_object(ec) {
@@ -122,12 +168,10 @@ pub(crate) fn gpu_object(ec: &mut dyn ExecutionContext<Types>) -> Completion<JsO
         let gpu = Gpu::new(client);
         let object = create_interface_instance::<Types, Gpu>(gpu, ec)?;
         global_scope.set_webgpu_gpu_object(object.clone(), client, ec);
-        let command = ipc_messages::graphics::GraphicsCommand::WebGpu(
-            ipc_messages::webgpu::WebGpuCommand::RegisterClient {
-                client,
-                reply: reply_sender,
-            },
-        );
+        let command = GraphicsCommand::WebGpu(WebGpuCommand::RegisterClient {
+            client,
+            reply: reply_sender,
+        });
         if let Some(graphics_sender) = global_scope.graphics_sender()
             && let Err(send_error) = graphics_sender.send(command)
         {

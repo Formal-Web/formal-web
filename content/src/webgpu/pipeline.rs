@@ -1,15 +1,19 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ipc_messages::webgpu::{Call, ClientId, ObjectId};
+use ipc_messages::webgpu::{
+    Call, ClientId, ComputePipelineResult, GpuErrorData, GpuErrorKind, ObjectId,
+};
 use js_engine::gc_struct;
-use js_engine::{Completion, ExecutionContext, JsTypes};
+use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers};
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::common::GpuObjectBase;
+use crate::webgpu::error::{GpuPipelineError, abort_error};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::send_call;
+use crate::webidl::bindings::create_interface_instance;
 
 type JsObject = <Types as JsTypes>::JsObject;
 
@@ -128,7 +132,7 @@ impl GpuRenderPipeline {
             },
         )?;
         let layout = GpuBindGroupLayout::new(handle);
-        crate::webidl::bindings::create_interface_instance::<Types, GpuBindGroupLayout>(layout, ec)
+        create_interface_instance::<Types, GpuBindGroupLayout>(layout, ec)
     }
 }
 
@@ -192,6 +196,105 @@ impl GpuComputePipeline {
             },
         )?;
         let layout = GpuBindGroupLayout::new(handle);
-        crate::webidl::bindings::create_interface_instance::<Types, GpuBindGroupLayout>(layout, ec)
+        create_interface_instance::<Types, GpuBindGroupLayout>(layout, ec)
+    }
+}
+
+fn pipeline_error_from_data(
+    error: GpuErrorData,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsObject, Types> {
+    let reason = if error.kind == GpuErrorKind::Validation {
+        String::from("validation")
+    } else {
+        String::from("internal")
+    };
+    create_interface_instance::<Types, GpuPipelineError>(
+        GpuPipelineError::new(error.message, reason),
+        ec,
+    )
+}
+
+impl GpuComputePipeline {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_create_compute_pipeline(
+        client: ClientId,
+        device: ObjectId,
+        pipeline: ObjectId,
+        next_object: Rc<Cell<usize>>,
+        label: String,
+        result: ComputePipelineResult,
+        resolvers: PromiseResolvers<Types>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        // Content timeline resolution steps:
+        // Resolve promise with a new GPUComputePipeline.
+        // Or reject promise with a GPUPipelineError with reason "validation" /
+        // reason "internal"; when the device is lost, reject with AbortError.
+        match result {
+            ComputePipelineResult::Created => {
+                let handle = with_global_scope(ec, |global_scope, _ec| {
+                    Ok(global_scope.webgpu_object_handle(pipeline))
+                })?;
+                let domain = GpuComputePipeline::new(client, device, next_object, handle, label);
+                let object = create_interface_instance::<Types, GpuComputePipeline>(domain, ec)?;
+                resolvers
+                    .resolve(Types::value_from_object(object), ec)
+                    .map(|_| ())
+            }
+            ComputePipelineResult::ValidationError(error) => {
+                let object = pipeline_error_from_data(error, ec)?;
+                resolvers
+                    .reject(Types::value_from_object(object), ec)
+                    .map(|_| ())
+            }
+            ComputePipelineResult::Lost => {
+                let reason = abort_error(ec);
+                resolvers.reject(reason, ec).map(|_| ())
+            }
+        }
+    }
+}
+
+impl GpuRenderPipeline {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_create_render_pipeline(
+        client: ClientId,
+        device: ObjectId,
+        pipeline: ObjectId,
+        next_object: Rc<Cell<usize>>,
+        label: String,
+        result: ComputePipelineResult,
+        resolvers: PromiseResolvers<Types>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        // Content timeline resolution steps:
+        // Resolve promise with a new GPURenderPipeline.
+        // Or reject promise with a GPUPipelineError with reason "validation" /
+        // reason "internal"; when the device is lost, reject with AbortError.
+        match result {
+            ComputePipelineResult::Created => {
+                let handle = with_global_scope(ec, |global_scope, _ec| {
+                    Ok(global_scope.webgpu_object_handle(pipeline))
+                })?;
+                let domain = GpuRenderPipeline::new(client, device, next_object, handle, label);
+                let object = create_interface_instance::<Types, GpuRenderPipeline>(domain, ec)?;
+                resolvers
+                    .resolve(Types::value_from_object(object), ec)
+                    .map(|_| ())
+            }
+            ComputePipelineResult::ValidationError(error) => {
+                let object = pipeline_error_from_data(error, ec)?;
+                resolvers
+                    .reject(Types::value_from_object(object), ec)
+                    .map(|_| ())
+            }
+            ComputePipelineResult::Lost => {
+                let reason = abort_error(ec);
+                resolvers.reject(reason, ec).map(|_| ())
+            }
+        }
     }
 }

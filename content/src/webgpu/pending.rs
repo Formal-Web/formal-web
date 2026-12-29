@@ -4,6 +4,7 @@ use std::rc::Rc;
 use ipc_messages::webgpu::{AdapterReply, ObjectId, RequestId};
 use js_engine::PromiseResolvers;
 use js_engine::gc_struct;
+use wgpu_types::Features;
 
 use crate::js::Types;
 use crate::webgpu::buffer::BufferState;
@@ -30,7 +31,7 @@ pub(crate) enum WebGpuPending {
         #[ignore_trace]
         adapter_reply: AdapterReply,
         #[ignore_trace]
-        features: wgpu_types::Features,
+        features: Features,
         #[ignore_trace]
         label: String,
         #[ignore_trace]

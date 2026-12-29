@@ -8,13 +8,11 @@ pub(crate) mod console_generic;
 pub(crate) mod css_generic;
 /// Generic platform-object downcast helpers.
 pub(crate) mod downcast;
-pub(crate) mod performance_generic;
 /// Generic platform-object resolution helpers.
 pub(crate) mod platform_objects;
 
 pub(crate) use console_generic::install_console_namespace;
 pub(crate) use css_generic::install_css_namespace;
-pub(crate) use performance_generic::install_performance_namespace;
 
 pub(crate) use bindings::install_document_property;
 pub(crate) use builtin_fn::create_builtin_fn_with_traced_captures;

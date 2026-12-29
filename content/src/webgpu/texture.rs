@@ -1,20 +1,29 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ipc_messages::webgpu::{
-    Call, ClientId, ObjectId, TextureDescriptorData, TextureViewDescriptorData,
-};
+use ipc_messages::webgpu::{Call, ClientId, ObjectId};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
-use wgpu_types::{Extent3d, TextureAspect, TextureDimension, TextureFormat, TextureUsages};
+use wgpu_types::{
+    Extent3d, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    TextureViewDescriptor,
+};
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::send_call;
+use crate::webidl::bindings::create_interface_instance;
 
 type JsObject = <Types as JsTypes>::JsObject;
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gputexturedescriptor>
+pub(crate) struct GpuTextureDescriptor {
+    pub(crate) descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
+    // Note: carries the device-timeline `usage` validation result to the backend.
+    pub(crate) invalid_usage: bool,
+}
 
 /// <https://www.w3.org/TR/webgpu/#gputextureview>
 #[gc_struct]
@@ -81,7 +90,7 @@ impl GpuTexture {
         device: ObjectId,
         next_object: Rc<Cell<usize>>,
         handle: ObjectHandle,
-        descriptor: &TextureDescriptorData,
+        descriptor: &TextureDescriptor<String, Vec<TextureFormat>>,
     ) -> Self {
         Self {
             client,
@@ -150,7 +159,7 @@ impl GpuTexture {
     /// <https://www.w3.org/TR/webgpu/#dom-gputexture-createview>
     pub(crate) fn create_view(
         &self,
-        descriptor: TextureViewDescriptorData,
+        descriptor: TextureViewDescriptor<String>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsObject, Types> {
         // Step 1: Let view be ! create a new WebGPU object(this.[[device]], GPUTextureView, descriptor).
@@ -173,7 +182,7 @@ impl GpuTexture {
         )?;
         // Step 3: Return view.
         let view = GpuTextureView::new(handle, label);
-        crate::webidl::bindings::create_interface_instance::<Types, GpuTextureView>(view, ec)
+        create_interface_instance::<Types, GpuTextureView>(view, ec)
     }
 
     pub(crate) fn default_view_id(
@@ -182,7 +191,7 @@ impl GpuTexture {
     ) -> Completion<ObjectId, Types> {
         let view_id = ObjectId(self.next_object.get());
         self.next_object.set(view_id.0 + 1);
-        let descriptor = TextureViewDescriptorData {
+        let descriptor = TextureViewDescriptor {
             label: String::new(),
             format: None,
             dimension: None,

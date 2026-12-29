@@ -14,6 +14,7 @@ use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pipeline::GpuRenderPipeline;
 use crate::webgpu::send_call;
+use crate::webidl::bindings::create_interface_instance;
 
 type JsObject = <Types as JsTypes>::JsObject;
 
@@ -350,6 +351,6 @@ impl GpuRenderBundleEncoder {
             },
         )?;
         let bundle = GpuRenderBundle::new(handle, label);
-        crate::webidl::bindings::create_interface_instance::<Types, GpuRenderBundle>(bundle, ec)
+        create_interface_instance::<Types, GpuRenderBundle>(bundle, ec)
     }
 }

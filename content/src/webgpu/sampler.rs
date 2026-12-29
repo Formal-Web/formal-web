@@ -1,15 +1,17 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ipc_messages::webgpu::{Call, ClientId, ObjectId, SamplerDescriptorData};
+use ipc_messages::webgpu::{Call, ClientId, ObjectId};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
+use wgpu_types::SamplerDescriptor;
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::send_call;
+use crate::webidl::bindings::create_interface_instance;
 
 type JsObject = <Types as JsTypes>::JsObject;
 
@@ -33,7 +35,7 @@ impl GpuSampler {
         client: ClientId,
         device: ObjectId,
         next_object: &Rc<std::cell::Cell<usize>>,
-        descriptor: SamplerDescriptorData,
+        descriptor: SamplerDescriptor<String>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsObject, Types> {
         let sampler_id = ObjectId(next_object.get());
@@ -54,6 +56,6 @@ impl GpuSampler {
             handle,
             label: Rc::new(RefCell::new(descriptor.label)),
         };
-        crate::webidl::bindings::create_interface_instance::<Types, GpuSampler>(sampler, ec)
+        create_interface_instance::<Types, GpuSampler>(sampler, ec)
     }
 }

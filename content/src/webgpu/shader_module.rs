@@ -1,15 +1,18 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ipc_messages::webgpu::{Call, ClientId, CompilationMessageData, RequestId};
+use ipc_messages::webgpu::{
+    Call, ClientId, CompilationMessageData, CompilationMessageKind, RequestId,
+};
 use js_engine::gc_struct;
-use js_engine::{Completion, ExecutionContext, JsTypes};
+use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers};
 
 use crate::js::Types;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::{add_pending, send_call};
+use crate::webidl::bindings::create_interface_instance;
 
 type JsObject = <Types as JsTypes>::JsObject;
 type JsValue = <Types as JsTypes>::JsValue;
@@ -36,9 +39,9 @@ impl GpuCompilationMessage {
         Self {
             message: data.message,
             message_type: match data.kind {
-                ipc_messages::webgpu::CompilationMessageKind::Error => String::from("error"),
-                ipc_messages::webgpu::CompilationMessageKind::Warning => String::from("warning"),
-                ipc_messages::webgpu::CompilationMessageKind::Info => String::from("info"),
+                CompilationMessageKind::Error => String::from("error"),
+                CompilationMessageKind::Warning => String::from("warning"),
+                CompilationMessageKind::Info => String::from("info"),
             },
             line_num: data.line_num,
             line_pos: data.line_pos,
@@ -47,26 +50,32 @@ impl GpuCompilationMessage {
         }
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-message>
     pub(crate) fn message(&self) -> String {
         self.message.clone()
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-type>
     pub(crate) fn message_type(&self) -> String {
         self.message_type.clone()
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-linenum>
     pub(crate) fn line_num(&self) -> u64 {
         self.line_num
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-linepos>
     pub(crate) fn line_pos(&self) -> u64 {
         self.line_pos
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-offset>
     pub(crate) fn offset(&self) -> u64 {
         self.offset
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-length>
     pub(crate) fn length(&self) -> u64 {
         self.length
     }
@@ -85,6 +94,7 @@ impl GpuCompilationInfo {
         }
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationinfo-messages>
     pub(crate) fn messages(&self) -> Vec<GpuCompilationMessage> {
         self.messages.clone()
     }
@@ -147,14 +157,25 @@ impl GpuShaderModule {
         // Step 4: Return promise.
         Ok(promise)
     }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpushadermodule-getcompilationinfo>
+    pub(crate) fn resolve_get_compilation_info(
+        messages: Vec<CompilationMessageData>,
+        resolvers: PromiseResolvers<Types>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        // Content timeline resolution steps:
+        // Resolve promise with a new GPUCompilationInfo.
+        let info = create_compilation_info_object(messages, ec)?;
+        resolvers
+            .resolve(Types::value_from_object(info), ec)
+            .map(|_| ())
+    }
 }
 
 pub(crate) fn create_compilation_info_object(
     messages: Vec<CompilationMessageData>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsObject, Types> {
-    crate::webidl::bindings::create_interface_instance::<Types, GpuCompilationInfo>(
-        GpuCompilationInfo::new(messages),
-        ec,
-    )
+    create_interface_instance::<Types, GpuCompilationInfo>(GpuCompilationInfo::new(messages), ec)
 }

@@ -1200,10 +1200,13 @@ pub struct HostHooks<T: JsTypesWithRealm> {
     /// <https://html.spec.whatwg.org/#hostloadimportedmodule>
     pub load_imported_module: Option<LoadImportedModuleHook<T>>,
 
-    /// <https://html.spec.whatwg.org/#resolve-a-module-specifier>
+    /// Callback that runs resolve a module specifier for a static import's
+    /// referrer and specifier, called from HostLoadImportedModule step 8.
     pub resolve_module_specifier: Option<ResolveModuleSpecifierHook>,
 
-    /// <https://html.spec.whatwg.org/#hostloadimportedmodule>
+    /// Callback that queues a HostLoadImportedModule invocation for a dynamic
+    /// `import()` call (loadState undefined) and completes it later through
+    /// FinishLoadingImportedModule.
     pub import_module_dynamically: Option<ImportModuleDynamicallyHook>,
 }
 

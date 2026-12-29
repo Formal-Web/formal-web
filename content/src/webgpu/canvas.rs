@@ -1,19 +1,21 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ipc_messages::content::{CanvasId, DocumentId};
+use ipc_messages::content::{CanvasId, DocumentId, Event as ContentEvent};
+use ipc_messages::graphics::GraphicsCommand;
 use ipc_messages::webgpu::{
-    Call, CanvasAlphaMode, CanvasPresentationData, ClientId, ObjectId, TextureDescriptorData,
+    Call, CanvasAlphaMode, CanvasPresentationData, ClientId, ObjectId, WebGpuCommand,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
-use wgpu_types::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use wgpu_types::{Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages};
 
 use crate::html::{GlobalScopeKind, HTMLElement, OffscreenCanvas, canvas_dimensions_from_element};
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{resolve_element_object, with_global_scope};
 use crate::webgpu::send_call;
 use crate::webgpu::texture::GpuTexture;
+use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::dom_exception::invalid_state_error_value;
 
 type JsObject = <Types as JsTypes>::JsObject;
@@ -25,16 +27,21 @@ pub(crate) enum CanvasOwner {
     Offscreen(OffscreenCanvas),
 }
 
-/// The configuration a canvas context needs to create its textures.
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpucanvasconfiguration>
 #[derive(Clone)]
 pub(crate) struct CanvasConfiguration {
     pub label: String,
     pub client: ClientId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucanvasconfiguration-device>
     pub device: ObjectId,
     pub next_object: Rc<Cell<usize>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucanvasconfiguration-format>
     pub format: TextureFormat,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucanvasconfiguration-alphamode>
     pub alpha_mode: CanvasAlphaMode,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucanvasconfiguration-usage>
     pub usage: TextureUsages,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucanvasconfiguration-viewformats>
     pub view_formats: Vec<TextureFormat>,
 }
 
@@ -201,7 +208,7 @@ impl GpuCanvasContext {
         let texture_id = ObjectId(configuration.next_object.get());
         configuration.next_object.set(texture_id.0 + 1);
         let (width, height) = (dimensions.0.max(1), dimensions.1.max(1));
-        let descriptor = TextureDescriptorData {
+        let descriptor = TextureDescriptor {
             label: String::from("canvas texture"),
             size: Extent3d {
                 width,
@@ -214,7 +221,6 @@ impl GpuCanvasContext {
             format: configuration.format,
             usage: configuration.usage,
             view_formats: configuration.view_formats.clone(),
-            invalid_usage: false,
         };
         let (presentation, generation) = {
             let mut state = self.state.borrow_mut();
@@ -231,7 +237,7 @@ impl GpuCanvasContext {
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(texture_id))
         })?;
-        let texture_descriptor = TextureDescriptorData {
+        let texture_descriptor = TextureDescriptor {
             usage: descriptor.usage
                 | TextureUsages::RENDER_ATTACHMENT
                 | TextureUsages::TEXTURE_BINDING
@@ -257,8 +263,7 @@ impl GpuCanvasContext {
             handle,
             &descriptor,
         );
-        let object =
-            crate::webidl::bindings::create_interface_instance::<Types, GpuTexture>(texture, ec)?;
+        let object = create_interface_instance::<Types, GpuTexture>(texture, ec)?;
         self.current_texture_object.set(Some(object.clone()), ec);
         *self.current_texture_id.borrow_mut() = Some(texture_id);
         let _ = presentation;
@@ -295,9 +300,7 @@ fn request_rendering_update(ec: &mut dyn ExecutionContext<Types>) -> Completion<
         if matches!(global_scope.kind, GlobalScopeKind::Window)
             && let Some(event_sender) = global_scope.event_sender()
             && let Some(navigable_id) = global_scope.source_navigable_id()
-            && let Err(error) = event_sender.send(ipc_messages::content::Event::NoteUiStateUpdate(
-                navigable_id,
-            ))
+            && let Err(error) = event_sender.send(ContentEvent::NoteUiStateUpdate(navigable_id))
         {
             log::error!("failed to request a WebGPU rendering update: {error}");
         }
@@ -337,12 +340,10 @@ pub(crate) fn take_presentations(
             && let Some(client) = global_scope.webgpu_client_id()
             && let Some(graphics_sender) = global_scope.graphics_sender()
         {
-            let command = ipc_messages::graphics::GraphicsCommand::WebGpu(
-                ipc_messages::webgpu::WebGpuCommand::Call {
-                    client,
-                    call: Call::Present { presentations },
-                },
-            );
+            let command = GraphicsCommand::WebGpu(WebGpuCommand::Call {
+                client,
+                call: Call::Present { presentations },
+            });
             if let Err(error) = graphics_sender.send(command) {
                 log::error!("failed to send WebGPU Present command: {error}");
             }
@@ -391,10 +392,7 @@ pub(crate) fn canvas_object(
 ) -> Completion<Option<JsObject>, Types> {
     match owner {
         CanvasOwner::Html(element) => {
-            let object = crate::js::platform_objects::resolve_element_object(
-                element.element.node.node_id,
-                ec,
-            )?;
+            let object = resolve_element_object(element.element.node.node_id, ec)?;
             Ok(Some(object))
         }
         CanvasOwner::Offscreen(canvas) => Ok(canvas.reflector.clone()),

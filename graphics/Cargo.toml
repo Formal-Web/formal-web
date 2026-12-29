@@ -50,6 +50,7 @@ env_logger = "0.11"
 crossbeam-channel = "0.5"
 wgpu_context = { git = "https://github.com/DioxusLabs/anyrender", rev = "f749ad59226ddf0529eca739ad67c842a4f3bcb5" }
 wgpu = "30"
+wgpu-types = { version = "30", features = ["serde"] }
 vello = "0.12"
 pollster = "0.4"
 

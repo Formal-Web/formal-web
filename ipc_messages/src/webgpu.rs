@@ -6,10 +6,11 @@ use ipc::{IpcSender, SharedBytes};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wgpu_types::{
-    AddressMode, BindGroupLayoutEntry, BufferUsages, ColorTargetState, CompareFunction,
-    DepthStencilState, Extent3d, Features, FilterMode, IndexFormat, Limits, MipmapFilterMode,
-    MultisampleState, PrimitiveState, SamplerBorderColor, TextureAspect, TextureDimension,
-    TextureFormat, TextureUsages, TextureViewDimension, VertexAttribute, VertexStepMode,
+    AdapterInfo, AddressMode, BindGroupLayoutEntry, BufferDescriptor, ColorTargetState,
+    CompareFunction, DepthStencilState, DeviceDescriptor as WgpuDeviceDescriptor, Extent3d,
+    Features, FilterMode, IndexFormat, Limits, MipmapFilterMode, MultisampleState, PrimitiveState,
+    QuerySetDescriptor, SamplerDescriptor, TexelCopyBufferInfo, TexelCopyTextureInfo,
+    TextureDescriptor, TextureFormat, TextureViewDescriptor, VertexAttribute, VertexStepMode,
 };
 
 /// <https://www.w3.org/TR/webgpu/#gpu-interface>
@@ -35,334 +36,30 @@ pub enum PowerPreference {
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpurequestadapteroptions>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterOptions {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurequestadapteroptions-featurelevel>
     pub feature_level: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurequestadapteroptions-powerpreference>
     pub power_preference: Option<PowerPreference>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurequestadapteroptions-forcefallbackadapter>
     pub force_fallback_adapter: bool,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurequestadapteroptions-xrcompatible>
     pub xr_compatible: bool,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpuadapterinfo>
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdapterInfoData {
-    pub vendor: String,
-    pub architecture: String,
-    pub device: String,
-    pub description: String,
-    pub subgroup_min_size: u32,
-    pub subgroup_max_size: u32,
-    pub is_fallback_adapter: bool,
-}
-
-/// <https://www.w3.org/TR/webgpu/#gpuadapter>
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterReply {
     pub features: Features,
-    pub limits: SupportedLimits,
-    pub info: AdapterInfoData,
+    pub limits: Limits,
+    pub info: AdapterInfo,
     pub is_fallback_adapter: bool,
 }
-
-/// <https://www.w3.org/TR/webgpu/#supported-limits>
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SupportedLimits {
-    pub limits: Limits,
-    pub max_storage_buffers_in_vertex_stage: u32,
-    pub max_storage_buffers_in_fragment_stage: u32,
-    pub max_storage_textures_in_vertex_stage: u32,
-    pub max_storage_textures_in_fragment_stage: u32,
-}
-
-impl SupportedLimits {
-    pub fn defaults() -> Self {
-        let limits = Limits::defaults();
-        Self {
-            max_storage_buffers_in_vertex_stage: limits.max_storage_buffers_per_shader_stage,
-            max_storage_buffers_in_fragment_stage: limits.max_storage_buffers_per_shader_stage,
-            max_storage_textures_in_vertex_stage: limits.max_storage_textures_per_shader_stage,
-            max_storage_textures_in_fragment_stage: limits.max_storage_textures_per_shader_stage,
-            limits,
-        }
-    }
-
-    pub fn from_adapter_limits(limits: Limits) -> Self {
-        Self {
-            max_storage_buffers_in_vertex_stage: limits.max_storage_buffers_per_shader_stage,
-            max_storage_buffers_in_fragment_stage: limits.max_storage_buffers_per_shader_stage,
-            max_storage_textures_in_vertex_stage: limits.max_storage_textures_per_shader_stage,
-            max_storage_textures_in_fragment_stage: limits.max_storage_textures_per_shader_stage,
-            limits,
-        }
-    }
-
-    pub fn is_alignment_limit(name: &str) -> bool {
-        matches!(
-            name,
-            "minUniformBufferOffsetAlignment" | "minStorageBufferOffsetAlignment"
-        )
-    }
-
-    pub fn value(&self, name: &str) -> Option<u64> {
-        let value = match name {
-            "maxTextureDimension1D" => self.limits.max_texture_dimension_1d as u64,
-            "maxTextureDimension2D" => self.limits.max_texture_dimension_2d as u64,
-            "maxTextureDimension3D" => self.limits.max_texture_dimension_3d as u64,
-            "maxTextureArrayLayers" => self.limits.max_texture_array_layers as u64,
-            "maxBindGroups" => self.limits.max_bind_groups as u64,
-            "maxBindGroupsPlusVertexBuffers" => {
-                self.limits.max_bind_groups_plus_vertex_buffers as u64
-            }
-            "maxBindingsPerBindGroup" => self.limits.max_bindings_per_bind_group as u64,
-            "maxDynamicUniformBuffersPerPipelineLayout" => {
-                self.limits.max_dynamic_uniform_buffers_per_pipeline_layout as u64
-            }
-            "maxDynamicStorageBuffersPerPipelineLayout" => {
-                self.limits.max_dynamic_storage_buffers_per_pipeline_layout as u64
-            }
-            "maxSampledTexturesPerShaderStage" => {
-                self.limits.max_sampled_textures_per_shader_stage as u64
-            }
-            "maxSamplersPerShaderStage" => self.limits.max_samplers_per_shader_stage as u64,
-            "maxStorageBuffersPerShaderStage" => {
-                self.limits.max_storage_buffers_per_shader_stage as u64
-            }
-            "maxStorageBuffersInVertexStage" => self.max_storage_buffers_in_vertex_stage as u64,
-            "maxStorageBuffersInFragmentStage" => self.max_storage_buffers_in_fragment_stage as u64,
-            "maxStorageTexturesPerShaderStage" => {
-                self.limits.max_storage_textures_per_shader_stage as u64
-            }
-            "maxStorageTexturesInVertexStage" => self.max_storage_textures_in_vertex_stage as u64,
-            "maxStorageTexturesInFragmentStage" => {
-                self.max_storage_textures_in_fragment_stage as u64
-            }
-            "maxUniformBuffersPerShaderStage" => {
-                self.limits.max_uniform_buffers_per_shader_stage as u64
-            }
-            "maxUniformBufferBindingSize" => self.limits.max_uniform_buffer_binding_size,
-            "maxStorageBufferBindingSize" => self.limits.max_storage_buffer_binding_size,
-            "minUniformBufferOffsetAlignment" => {
-                self.limits.min_uniform_buffer_offset_alignment as u64
-            }
-            "minStorageBufferOffsetAlignment" => {
-                self.limits.min_storage_buffer_offset_alignment as u64
-            }
-            "maxVertexBuffers" => self.limits.max_vertex_buffers as u64,
-            "maxBufferSize" => self.limits.max_buffer_size,
-            "maxVertexAttributes" => self.limits.max_vertex_attributes as u64,
-            "maxVertexBufferArrayStride" => self.limits.max_vertex_buffer_array_stride as u64,
-            "maxInterStageShaderVariables" => self.limits.max_inter_stage_shader_variables as u64,
-            "maxColorAttachments" => self.limits.max_color_attachments as u64,
-            "maxColorAttachmentBytesPerSample" => {
-                self.limits.max_color_attachment_bytes_per_sample as u64
-            }
-            "maxComputeWorkgroupStorageSize" => {
-                self.limits.max_compute_workgroup_storage_size as u64
-            }
-            "maxComputeInvocationsPerWorkgroup" => {
-                self.limits.max_compute_invocations_per_workgroup as u64
-            }
-            "maxComputeWorkgroupSizeX" => self.limits.max_compute_workgroup_size_x as u64,
-            "maxComputeWorkgroupSizeY" => self.limits.max_compute_workgroup_size_y as u64,
-            "maxComputeWorkgroupSizeZ" => self.limits.max_compute_workgroup_size_z as u64,
-            "maxComputeWorkgroupsPerDimension" => {
-                self.limits.max_compute_workgroups_per_dimension as u64
-            }
-            _ => return None,
-        };
-        Some(value)
-    }
-
-    pub fn set_value(&mut self, name: &str, value: u64) -> bool {
-        match name {
-            "maxTextureDimension1D" => self.limits.max_texture_dimension_1d = value as u32,
-            "maxTextureDimension2D" => self.limits.max_texture_dimension_2d = value as u32,
-            "maxTextureDimension3D" => self.limits.max_texture_dimension_3d = value as u32,
-            "maxTextureArrayLayers" => self.limits.max_texture_array_layers = value as u32,
-            "maxBindGroups" => self.limits.max_bind_groups = value as u32,
-            "maxBindGroupsPlusVertexBuffers" => {
-                self.limits.max_bind_groups_plus_vertex_buffers = value as u32
-            }
-            "maxBindingsPerBindGroup" => self.limits.max_bindings_per_bind_group = value as u32,
-            "maxDynamicUniformBuffersPerPipelineLayout" => {
-                self.limits.max_dynamic_uniform_buffers_per_pipeline_layout = value as u32
-            }
-            "maxDynamicStorageBuffersPerPipelineLayout" => {
-                self.limits.max_dynamic_storage_buffers_per_pipeline_layout = value as u32
-            }
-            "maxSampledTexturesPerShaderStage" => {
-                self.limits.max_sampled_textures_per_shader_stage = value as u32
-            }
-            "maxSamplersPerShaderStage" => self.limits.max_samplers_per_shader_stage = value as u32,
-            "maxStorageBuffersPerShaderStage" => {
-                self.limits.max_storage_buffers_per_shader_stage = value as u32
-            }
-            "maxStorageBuffersInVertexStage" => {
-                self.max_storage_buffers_in_vertex_stage = value as u32
-            }
-            "maxStorageBuffersInFragmentStage" => {
-                self.max_storage_buffers_in_fragment_stage = value as u32
-            }
-            "maxStorageTexturesPerShaderStage" => {
-                self.limits.max_storage_textures_per_shader_stage = value as u32
-            }
-            "maxStorageTexturesInVertexStage" => {
-                self.max_storage_textures_in_vertex_stage = value as u32
-            }
-            "maxStorageTexturesInFragmentStage" => {
-                self.max_storage_textures_in_fragment_stage = value as u32
-            }
-            "maxUniformBuffersPerShaderStage" => {
-                self.limits.max_uniform_buffers_per_shader_stage = value as u32
-            }
-            "maxUniformBufferBindingSize" => self.limits.max_uniform_buffer_binding_size = value,
-            "maxStorageBufferBindingSize" => self.limits.max_storage_buffer_binding_size = value,
-            "minUniformBufferOffsetAlignment" => {
-                self.limits.min_uniform_buffer_offset_alignment = value as u32
-            }
-            "minStorageBufferOffsetAlignment" => {
-                self.limits.min_storage_buffer_offset_alignment = value as u32
-            }
-            "maxVertexBuffers" => self.limits.max_vertex_buffers = value as u32,
-            "maxBufferSize" => self.limits.max_buffer_size = value,
-            "maxVertexAttributes" => self.limits.max_vertex_attributes = value as u32,
-            "maxVertexBufferArrayStride" => {
-                self.limits.max_vertex_buffer_array_stride = value as u32
-            }
-            "maxInterStageShaderVariables" => {
-                self.limits.max_inter_stage_shader_variables = value as u32
-            }
-            "maxColorAttachments" => self.limits.max_color_attachments = value as u32,
-            "maxColorAttachmentBytesPerSample" => {
-                self.limits.max_color_attachment_bytes_per_sample = value as u32
-            }
-            "maxComputeWorkgroupStorageSize" => {
-                self.limits.max_compute_workgroup_storage_size = value as u32
-            }
-            "maxComputeInvocationsPerWorkgroup" => {
-                self.limits.max_compute_invocations_per_workgroup = value as u32
-            }
-            "maxComputeWorkgroupSizeX" => self.limits.max_compute_workgroup_size_x = value as u32,
-            "maxComputeWorkgroupSizeY" => self.limits.max_compute_workgroup_size_y = value as u32,
-            "maxComputeWorkgroupSizeZ" => self.limits.max_compute_workgroup_size_z = value as u32,
-            "maxComputeWorkgroupsPerDimension" => {
-                self.limits.max_compute_workgroups_per_dimension = value as u32
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    pub fn apply_requested_limit(&mut self, name: &str, value: u64) -> bool {
-        let Some(current) = self.value(name) else {
-            return false;
-        };
-        let better = if Self::is_alignment_limit(name) {
-            value < current
-        } else {
-            value > current
-        };
-        if better && !self.set_value(name, value) {
-            return false;
-        }
-        true
-    }
-
-    pub fn normalize_stage_limits(&mut self, core_features: bool) {
-        self.limits.max_storage_buffers_per_shader_stage = self
-            .limits
-            .max_storage_buffers_per_shader_stage
-            .max(self.max_storage_buffers_in_vertex_stage)
-            .max(self.max_storage_buffers_in_fragment_stage);
-        self.limits.max_storage_textures_per_shader_stage = self
-            .limits
-            .max_storage_textures_per_shader_stage
-            .max(self.max_storage_textures_in_vertex_stage)
-            .max(self.max_storage_textures_in_fragment_stage);
-        if core_features {
-            self.max_storage_buffers_in_vertex_stage =
-                self.limits.max_storage_buffers_per_shader_stage;
-            self.max_storage_buffers_in_fragment_stage =
-                self.limits.max_storage_buffers_per_shader_stage;
-            self.max_storage_textures_in_vertex_stage =
-                self.limits.max_storage_textures_per_shader_stage;
-            self.max_storage_textures_in_fragment_stage =
-                self.limits.max_storage_textures_per_shader_stage;
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RequestedLimit {
-    pub name: String,
-    pub value: u64,
-}
-
-/// <https://www.w3.org/TR/webgpu/#dictdef-gpudevicedescriptor>
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeviceDescriptor {
-    pub label: String,
-    pub required_features: Features,
-    pub required_limits: Vec<RequestedLimit>,
-}
-
-/// <https://www.w3.org/TR/webgpu/#dictdef-gpubufferdescriptor>
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BufferDescriptor {
-    pub label: String,
-    pub size: u64,
-    pub usage: BufferUsages,
-    pub mapped_at_creation: bool,
-    pub invalid_usage: bool,
-}
-
-/// <https://www.w3.org/TR/webgpu/#dictdef-gputexturedescriptor>
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TextureDescriptorData {
-    pub label: String,
-    pub size: Extent3d,
-    pub mip_level_count: u32,
-    pub sample_count: u32,
-    pub dimension: TextureDimension,
-    pub format: TextureFormat,
-    pub usage: TextureUsages,
-    pub view_formats: Vec<TextureFormat>,
-    pub invalid_usage: bool,
-}
-
-/// <https://www.w3.org/TR/webgpu/#dictdef-gputextureviewdescriptor>
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TextureViewDescriptorData {
-    pub label: String,
-    pub format: Option<TextureFormat>,
-    pub dimension: Option<TextureViewDimension>,
-    pub usage: Option<TextureUsages>,
-    pub aspect: TextureAspect,
-    pub base_mip_level: u32,
-    pub mip_level_count: Option<u32>,
-    pub base_array_layer: u32,
-    pub array_layer_count: Option<u32>,
-}
-
-/// <https://www.w3.org/TR/webgpu/#dictdef-gpusamplerdescriptor>
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SamplerDescriptorData {
-    pub label: String,
-    pub address_mode_u: AddressMode,
-    pub address_mode_v: AddressMode,
-    pub address_mode_w: AddressMode,
-    pub mag_filter: FilterMode,
-    pub min_filter: FilterMode,
-    pub mipmap_filter: MipmapFilterMode,
-    pub lod_min_clamp: f32,
-    pub lod_max_clamp: f32,
-    pub compare: Option<CompareFunction>,
-    pub max_anisotropy: u16,
-    pub border_color: Option<SamplerBorderColor>,
-}
-
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpubindgrouplayoutdescriptor>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BindGroupLayoutDescriptor {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
     pub label: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubindgrouplayoutdescriptor-entries>
     pub entries: Vec<BindGroupLayoutEntry>,
     pub validation_error: Option<String>,
 }
@@ -370,64 +67,90 @@ pub struct BindGroupLayoutDescriptor {
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpupipelinelayoutdescriptor>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineLayoutDescriptor {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
     pub label: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinelayoutdescriptor-bindgrouplayouts>
     pub bind_group_layouts: Vec<Option<ObjectId>>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpushadermoduledescriptor>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShaderModuleDescriptor {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
     pub label: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpushadermoduledescriptor-code>
     pub code: String,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpucomputepipelinedescriptor>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputePipelineDescriptor {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
     pub label: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinedescriptorbase-layout>
     pub layout: Option<ObjectId>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuprogrammablestage-module>
     pub module: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuprogrammablestage-entrypoint>
     pub entry_point: Option<String>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuprogrammablestage-constants>
     pub constants: Vec<(String, f64)>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpuvertexbufferlayout>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VertexBufferLayoutData {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuvertexbufferlayout-arraystride>
     pub array_stride: u64,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuvertexbufferlayout-stepmode>
     pub step_mode: VertexStepMode,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuvertexbufferlayout-attributes>
     pub attributes: Vec<VertexAttribute>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpuvertexstate>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VertexStateData {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuprogrammablestage-module>
     pub module: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuprogrammablestage-entrypoint>
     pub entry_point: Option<String>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuprogrammablestage-constants>
     pub constants: Vec<(String, f64)>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuvertexstate-buffers>
     pub buffers: Vec<VertexBufferLayoutData>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpufragmentstate>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FragmentStateData {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuprogrammablestage-module>
     pub module: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuprogrammablestage-entrypoint>
     pub entry_point: Option<String>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuprogrammablestage-constants>
     pub constants: Vec<(String, f64)>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpufragmentstate-targets>
     pub targets: Vec<Option<ColorTargetState>>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpipelinedescriptor>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderPipelineDescriptor {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
     pub label: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinedescriptorbase-layout>
     pub layout: Option<ObjectId>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpipelinedescriptor-vertex>
     pub vertex: VertexStateData,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpipelinedescriptor-fragment>
     pub fragment: Option<FragmentStateData>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpipelinedescriptor-primitive>
     pub primitive: PrimitiveState,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpipelinedescriptor-depthstencil>
     pub depth_stencil: Option<DepthStencilState>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpipelinedescriptor-multisample>
     pub multisample: MultisampleState,
-    pub multiview: Option<u32>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpubindgroupentry>
@@ -445,19 +168,24 @@ pub enum BindGroupResourceDescriptor {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BindGroupEntryDescriptor {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubindgroupentry-binding>
     pub binding: u32,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubindgroupentry-resource>
     pub resource: BindGroupResourceDescriptor,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpubindgroupdescriptor>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BindGroupDescriptor {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
     pub label: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubindgroupdescriptor-layout>
     pub layout: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubindgroupdescriptor-entries>
     pub entries: Vec<BindGroupEntryDescriptor>,
 }
 
-/// <https://www.w3.org/TR/webgpu/#enumdef-gpubuffermapmode>
+/// Wire encoding of the GPUMapMode flags for a mapped buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BufferMapMode {
     Read,
@@ -498,58 +226,65 @@ pub enum RenderStoreOp {
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpasscolorattachment>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColorAttachmentData {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasscolorattachment-view>
     pub view: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasscolorattachment-resolvetarget>
     pub resolve_target: Option<ObjectId>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasscolorattachment-depthslice>
     pub depth_slice: Option<u32>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasscolorattachment-clearvalue>
     pub clear_value: [f64; 4],
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasscolorattachment-loadop>
     pub load_op: RenderLoadOp,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasscolorattachment-storeop>
     pub store_op: RenderStoreOp,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpassdepthstencilattachment>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DepthStencilAttachmentData {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-view>
     pub view: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-depthclearvalue>
     pub depth_clear_value: f32,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-depthloadop>
     pub depth_load_op: Option<RenderLoadOp>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-depthstoreop>
     pub depth_store_op: Option<RenderStoreOp>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-stencilclearvalue>
     pub stencil_clear_value: u32,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-stencilloadop>
     pub stencil_load_op: Option<RenderLoadOp>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-stencilstoreop>
     pub stencil_store_op: Option<RenderStoreOp>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-depthreadonly>
     pub depth_read_only: bool,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdepthstencilattachment-stencilreadonly>
     pub stencil_read_only: bool,
 }
-
-/// <https://www.w3.org/TR/webgpu/#enumdef-gpuquerytype>
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum QueryType {
-    Occlusion,
-    Timestamp,
-}
-
-/// <https://www.w3.org/TR/webgpu/#dictdef-gpuquerysetdescriptor>
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuerySetDescriptorData {
-    pub label: String,
-    pub ty: QueryType,
-    pub count: u32,
-}
-
 /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdescriptor-timestampwrites>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderPassTimestampWritesData {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasstimestampwrites-queryset>
     pub query_set: ObjectId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasstimestampwrites-beginningofpasswriteindex>
     pub beginning_of_pass_write_index: Option<u32>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasstimestampwrites-endofpasswriteindex>
     pub end_of_pass_write_index: Option<u32>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpassdescriptor>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderPassDescriptorData {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
     pub label: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdescriptor-colorattachments>
     pub color_attachments: Vec<Option<ColorAttachmentData>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdescriptor-depthstencilattachment>
     pub depth_stencil_attachment: Option<DepthStencilAttachmentData>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdescriptor-occlusionqueryset>
     pub occlusion_query_set: Option<ObjectId>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdescriptor-timestampwrites>
     pub timestamp_writes: Option<RenderPassTimestampWritesData>,
 }
 
@@ -614,23 +349,6 @@ pub enum RenderOp {
     EndOcclusionQuery,
     ExecuteBundle(ObjectId),
 }
-
-/// <https://www.w3.org/TR/webgpu/#gpuimagecopybuffer>
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TexelCopyBufferInfoData {
-    pub buffer: ObjectId,
-    pub layout: wgpu_types::TexelCopyBufferLayout,
-}
-
-/// <https://www.w3.org/TR/webgpu/#gpuimagecopytexture>
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TexelCopyTextureInfoData {
-    pub texture: ObjectId,
-    pub mip_level: u32,
-    pub origin: wgpu_types::Origin3d,
-    pub aspect: TextureAspect,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EncoderOp {
     ComputePass(Vec<ComputeOp>),
@@ -646,18 +364,18 @@ pub enum EncoderOp {
         size: u64,
     },
     CopyBufferToTexture {
-        source: TexelCopyBufferInfoData,
-        destination: TexelCopyTextureInfoData,
+        source: TexelCopyBufferInfo<ObjectId>,
+        destination: TexelCopyTextureInfo<ObjectId>,
         copy_size: Extent3d,
     },
     CopyTextureToBuffer {
-        source: TexelCopyTextureInfoData,
-        destination: TexelCopyBufferInfoData,
+        source: TexelCopyTextureInfo<ObjectId>,
+        destination: TexelCopyBufferInfo<ObjectId>,
         copy_size: Extent3d,
     },
     CopyTextureToTexture {
-        source: TexelCopyTextureInfoData,
-        destination: TexelCopyTextureInfoData,
+        source: TexelCopyTextureInfo<ObjectId>,
+        destination: TexelCopyTextureInfo<ObjectId>,
         copy_size: Extent3d,
     },
     ClearBuffer {
@@ -698,7 +416,7 @@ pub enum ErrorFilter {
     Internal,
 }
 
-/// <https://www.w3.org/TR/webgpu/#gpuvalidationerror>
+/// Wire classification of the GPUError subtype a backend error becomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GpuErrorKind {
     Validation,
@@ -706,14 +424,14 @@ pub enum GpuErrorKind {
     Internal,
 }
 
-/// <https://www.w3.org/TR/webgpu/#gpu-error>
+/// <https://www.w3.org/TR/webgpu/#gpuerror>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuErrorData {
     pub kind: GpuErrorKind,
     pub message: String,
 }
 
-/// <https://www.w3.org/TR/webgpu/#enumdef-gpudevice-lost-reason>
+/// <https://www.w3.org/TR/webgpu/#enumdef-gpudevicelostreason>
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceLostReason {
     Unknown,
@@ -723,11 +441,17 @@ pub enum DeviceLostReason {
 /// <https://www.w3.org/TR/webgpu/#gpucompilationinfo>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompilationMessageData {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-message>
     pub message: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-type>
     pub kind: CompilationMessageKind,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-linenum>
     pub line_num: u64,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-linepos>
     pub line_pos: u64,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-offset>
     pub offset: u64,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpucompilationmessage-length>
     pub length: u64,
 }
 
@@ -750,12 +474,13 @@ pub enum Call {
         adapter: ObjectId,
         device: ObjectId,
         queue: ObjectId,
-        descriptor: Box<DeviceDescriptor>,
+        descriptor: Box<WgpuDeviceDescriptor<String>>,
     },
     CreateBuffer {
         device: ObjectId,
         buffer: ObjectId,
-        descriptor: BufferDescriptor,
+        descriptor: BufferDescriptor<String>,
+        invalid_usage: bool,
     },
     DestroyBuffer {
         buffer: ObjectId,
@@ -841,7 +566,8 @@ pub enum Call {
     CreateTexture {
         device: ObjectId,
         texture: ObjectId,
-        descriptor: TextureDescriptorData,
+        descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
+        invalid_usage: bool,
     },
     DestroyTexture {
         texture: ObjectId,
@@ -850,12 +576,12 @@ pub enum Call {
         device: ObjectId,
         texture: ObjectId,
         view: ObjectId,
-        descriptor: TextureViewDescriptorData,
+        descriptor: TextureViewDescriptor<String>,
     },
     CreateSampler {
         device: ObjectId,
         sampler: ObjectId,
-        descriptor: SamplerDescriptorData,
+        descriptor: SamplerDescriptor<String>,
     },
     CreateBindGroupLayout {
         device: ObjectId,
@@ -880,7 +606,7 @@ pub enum Call {
     },
     WriteTexture {
         queue: ObjectId,
-        destination: TexelCopyTextureInfoData,
+        destination: TexelCopyTextureInfo<ObjectId>,
         data_shmem_key: usize,
         data_len: usize,
         layout: wgpu_types::TexelCopyBufferLayout,
@@ -890,7 +616,7 @@ pub enum Call {
         device: ObjectId,
         texture: ObjectId,
         canvas_id: crate::content::CanvasId,
-        descriptor: TextureDescriptorData,
+        descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
         alpha_mode: CanvasAlphaMode,
     },
     Present {
@@ -899,7 +625,7 @@ pub enum Call {
     CreateQuerySet {
         device: ObjectId,
         query_set: ObjectId,
-        descriptor: QuerySetDescriptorData,
+        descriptor: QuerySetDescriptor<String>,
     },
     DestroyQuerySet {
         query_set: ObjectId,
@@ -974,7 +700,7 @@ pub enum WebGpuReplyBody {
         request: RequestId,
         device: ObjectId,
         queue: ObjectId,
-        result: Result<Box<SupportedLimits>, DeviceRequestError>,
+        result: Result<Box<Limits>, DeviceRequestError>,
     },
     DeviceLost {
         device: ObjectId,
@@ -1107,10 +833,5 @@ pub fn filter_mode_by_name(name: &str) -> Option<FilterMode> {
 
 /// Parse a WebGPU `GPUMipmapFilterMode` spelling.
 pub fn mipmap_filter_mode_by_name(name: &str) -> Option<MipmapFilterMode> {
-    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
-}
-
-/// Parse a WebGPU `GPUSamplerBorderColor` spelling.
-pub fn sampler_border_color_by_name(name: &str) -> Option<SamplerBorderColor> {
     serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
 }

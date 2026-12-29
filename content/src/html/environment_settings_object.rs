@@ -11,14 +11,15 @@ pub use ipc_messages::origin::Origin;
 use url_crate::Url;
 
 use crate::html::event_loop::EventLoopTaskSources;
+use crate::html::module_script::resolve_a_module_specifier;
 use crate::html::{SandboxingFlagSet, TimerHandler, Window};
 use crate::indexeddb::cleanup_indexed_db_transactions;
 use crate::js::bindings::dom::document::create_document_platform_object;
+use crate::js::bindings::hr_time::install_performance_object;
 use crate::js::build_context::{build_context, build_realm};
 use crate::js::platform_objects::{with_global_scope, with_worker_global_scope};
 use crate::js::{
     Engine, Types, install_console_namespace, install_css_namespace, install_document_property,
-    install_performance_namespace,
 };
 use crate::webidl::bindings::get_registry_prototype;
 use js_engine::{Completion, EcmascriptHost, ExecutionContext, JsTypes};
@@ -120,19 +121,37 @@ fn is_secure_context(origin: &Origin, url: &Url) -> bool {
     }
 }
 
+/// One dynamic `import()` request handed from the engine's
+/// [HostLoadImportedModule](https://html.spec.whatwg.org/#hostloadimportedmodule)
+/// hook to the content task loop.
+///
+/// The engine holds the promise's resolve and reject functions under `id`; the
+/// content loop later resolves it with the module namespace object or rejects
+/// it through
+/// [FinishLoadingImportedModule](https://tc39.es/ecma262/#sec-FinishLoadingImportedModule).
 pub(crate) struct DynamicImportRequest {
+    /// Identifies the pending promise created for the dynamic import call.
     pub(crate) id: u64,
+    /// The referring script's base URL (or the current settings object's API
+    /// base URL when there is no referring script), used by resolve a module
+    /// specifier.
     pub(crate) referrer_base_url: String,
+    /// The `moduleRequest.[[Specifier]]` of the HostLoadImportedModule call.
     pub(crate) specifier: String,
 }
 
+/// Install the HTML host hooks the engine calls for module resolution:
+/// `resolve_module_specifier` runs
+/// [resolve a module specifier](https://html.spec.whatwg.org/#resolve-a-module-specifier)
+/// for static imports, and `import_module_dynamically` captures a dynamic
+/// `import()` HostLoadImportedModule invocation for the content task loop.
 fn install_module_host_hooks(
     engine: &mut Engine,
     dynamic_import_requests: Rc<RefCell<Vec<DynamicImportRequest>>>,
 ) {
     let mut hooks = js_engine::HostHooks::empty();
     hooks.resolve_module_specifier = Some(Rc::new(|referrer_base_url, specifier| {
-        crate::html::module_script::resolve_a_module_specifier(referrer_base_url, specifier)
+        resolve_a_module_specifier(referrer_base_url, specifier)
     }));
     hooks.import_module_dynamically = Some(Rc::new(move |id, referrer_base_url, specifier| {
         dynamic_import_requests
@@ -287,7 +306,7 @@ impl EnvironmentSettingsObject {
             })?;
 
         let time_origin = Instant::now();
-        install_performance_namespace(&mut engine, time_origin).map_err(|error| {
+        install_performance_object(&mut engine, time_origin).map_err(|error| {
             engine
                 .to_rust_string(error)
                 .unwrap_or_else(|_| "failed to install performance".to_string())
@@ -407,7 +426,7 @@ impl EnvironmentSettingsObject {
         })?;
 
         let time_origin = Instant::now();
-        install_performance_namespace(&mut engine, time_origin).map_err(|error| {
+        install_performance_object(&mut engine, time_origin).map_err(|error| {
             engine
                 .to_rust_string(error)
                 .unwrap_or_else(|_| "failed to install performance".to_string())

@@ -143,6 +143,7 @@ fn setup_realm(
         FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemHandle,
         FileSystemWritableFileStream,
     };
+    use crate::hr_time::Performance;
     #[cfg(not(boa_backend))]
     use crate::html::GlobalScope;
     use crate::html::{
@@ -325,6 +326,7 @@ fn setup_realm(
     reg!(IdbRecord);
     reg!(Navigator);
     reg!(StorageManager);
+    reg!(Performance);
     reg!(Gpu);
     reg!(GpuAdapter);
     reg!(GpuSupportedFeatures);
@@ -751,6 +753,7 @@ fn setup_worker_realm(
         FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemHandle,
         FileSystemSyncAccessHandle, FileSystemWritableFileStream,
     };
+    use crate::hr_time::Performance;
     #[cfg(not(boa_backend))]
     use crate::html::GlobalScope;
     use crate::html::{
@@ -936,6 +939,7 @@ fn setup_worker_realm(
     reg!(IdbCursorWithValue);
     reg!(IdbRecord);
     reg!(StorageManager);
+    reg!(Performance);
     reg!(Gpu);
     reg!(GpuAdapter);
     reg!(GpuSupportedFeatures);

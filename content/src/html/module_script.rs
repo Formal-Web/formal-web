@@ -5,22 +5,13 @@ pub(crate) fn resolve_a_module_specifier(
     referrer_base_url: &str,
     specifier: &str,
 ) -> Option<String> {
-    // Step 1: Let settingsObject and baseURL be null.
+    // Note: steps 1–3 run in the caller, which passes the referring script's
+    // base URL (or, with no referring script, the current settings object's
+    // API base URL) as `referrer_base_url`. Import maps are not implemented.
     let base_url = Url::parse(referrer_base_url).ok();
-    // Step 2: If referringScript is not null:
-    // Note: the caller supplies the referring script's base URL directly; the
-    // settings object is only used below for import maps, which are not
-    // implemented.
-    // Step 2.1: Set settingsObject to referringScript's settings object.
-    // Step 2.2: Set baseURL to referringScript's base URL.
-    // Step 3: Otherwise:
-    // Note: the caller always supplies a referring base URL.
-    // Step 3.1: Assert: there is a current settings object.
-    // Step 3.2: Set settingsObject to the current settings object.
-    // Step 3.3: Set baseURL to settingsObject's API base URL.
     // Step 4: Let importMap be an empty import map.
     // Step 5: If settingsObject's global object implements Window, then set importMap to settingsObject's global object's import map.
-    // Note: import maps are not implemented, so the empty import map from step 4 is used.
+    // Note: the import map is the empty map from step 4.
     // Step 6: Let serializedBaseURL be baseURL, serialized.
     // Step 7: Let asURL be the result of resolving a URL-like module specifier given specifier and baseURL.
     let as_url = base_url.map(|base_url| resolve_a_url_like_module_specifier(specifier, &base_url));
@@ -52,7 +43,7 @@ pub(crate) fn resolve_a_module_specifier(
     None
 }
 
-/// <https://html.spec.whatwg.org/#resolve-a-url-like-module-specifier>
+/// <https://html.spec.whatwg.org/#resolving-a-url-like-module-specifier>
 fn resolve_a_url_like_module_specifier(specifier: &str, base_url: &Url) -> Option<Url> {
     // Step 1: If specifier starts with "/", "./", or "../":
     if specifier.starts_with('/') || specifier.starts_with("./") || specifier.starts_with("../") {

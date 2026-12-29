@@ -12,16 +12,14 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use ipc::{IpcSender, IpcSharedRegion, SharedBytes};
 use ipc_messages::content::CanvasId;
 use ipc_messages::webgpu::{
-    AdapterInfoData, AdapterOptions, AdapterReply, BindGroupDescriptor, BindGroupLayoutDescriptor,
-    BindGroupResourceDescriptor, BufferDescriptor, BufferMapMode, Call, CanvasAlphaMode,
-    CanvasPresentationData, ClientId, CompilationMessageData, CompilationMessageKind, ComputeOp,
-    ComputePipelineDescriptor, ComputePipelineResult, DeviceDescriptor, DeviceLostReason,
-    DeviceRequestError, EncoderOp, ErrorFilter, ErrorScopeResult, GpuErrorData, GpuErrorKind,
-    MapResult, ObjectId, PipelineLayoutDescriptor, PowerPreference, QuerySetDescriptorData,
-    QueryType, RenderLoadOp, RenderOp, RenderPassDescriptorData, RenderPipelineDescriptor,
-    RenderPipelineResult, RenderStoreOp, RequestId, SamplerDescriptorData, ShaderModuleDescriptor,
-    SupportedLimits, TexelCopyTextureInfoData, TextureDescriptorData, TextureViewDescriptorData,
-    WebGpuCommand, WebGpuReply, WebGpuReplyBody,
+    AdapterOptions, AdapterReply, BindGroupDescriptor, BindGroupLayoutDescriptor,
+    BindGroupResourceDescriptor, BufferMapMode, Call, CanvasAlphaMode, CanvasPresentationData,
+    ClientId, CompilationMessageData, CompilationMessageKind, ComputeOp, ComputePipelineDescriptor,
+    ComputePipelineResult, DeviceLostReason, DeviceRequestError, EncoderOp, ErrorFilter,
+    ErrorScopeResult, GpuErrorData, GpuErrorKind, MapResult, ObjectId, PipelineLayoutDescriptor,
+    PowerPreference, RenderLoadOp, RenderOp, RenderPassDescriptorData, RenderPipelineDescriptor,
+    RenderPipelineResult, RenderStoreOp, RequestId, ShaderModuleDescriptor, WebGpuCommand,
+    WebGpuReply, WebGpuReplyBody,
 };
 use log::{error, info};
 use wgpu::{
@@ -30,6 +28,10 @@ use wgpu::{
     Instance, InstanceDescriptor, InstanceFlags, MapMode, PipelineCompilationOptions, PollType,
     PowerPreference as WgpuPowerPreference, RequestAdapterOptions, TextureAspect, TextureDimension,
     TextureFormat, TextureUsages, TextureViewDimension,
+};
+use wgpu_types::{
+    BufferDescriptor, DeviceDescriptor as WgpuDeviceDescriptor, Limits, QuerySetDescriptor,
+    SamplerDescriptor, TexelCopyTextureInfo, TextureDescriptor, TextureViewDescriptor,
 };
 
 pub struct WebGpuIncoming {
@@ -90,6 +92,27 @@ enum BackendEvent {
     Errors {
         client: ClientId,
     },
+    AdapterReady {
+        client: ClientId,
+        request: RequestId,
+        adapter_id: ObjectId,
+        force_fallback_adapter: bool,
+        result: Option<wgpu::Adapter>,
+    },
+    DeviceReady {
+        client: ClientId,
+        request: RequestId,
+        adapter_id: ObjectId,
+        device_id: ObjectId,
+        queue_id: ObjectId,
+        limits: Box<Limits>,
+        result: Result<Box<(wgpu::Device, wgpu::Queue)>, String>,
+    },
+    CompilationInfoReady {
+        client: ClientId,
+        request: RequestId,
+        messages: Vec<CompilationMessageData>,
+    },
     PresentationDone(DevicePollDone),
     #[cfg(any(not(target_os = "macos"), feature = "cpu_readback"))]
     PresentationPixels {
@@ -104,6 +127,62 @@ enum BackendEvent {
         canvas_id: CanvasId,
         presentation: u64,
     },
+}
+
+struct FuturePool {
+    sender: Option<Sender<Box<dyn FnOnce() + Send>>>,
+    joins: Vec<JoinHandle<()>>,
+}
+
+impl FuturePool {
+    fn new(worker_count: usize) -> Self {
+        let (sender, receiver) = unbounded::<Box<dyn FnOnce() + Send>>();
+        let mut joins = Vec::new();
+        for index in 0..worker_count {
+            let receiver = receiver.clone();
+            match std::thread::Builder::new()
+                .name(format!("formal-web:webgpu-future-{index}"))
+                .spawn(move || {
+                    while let Ok(job) = receiver.recv() {
+                        let outcome = catch_unwind(AssertUnwindSafe(job));
+                        if let Err(panic_payload) = outcome {
+                            error!(
+                                "[webgpu] future worker panicked: {}",
+                                panic_message(&panic_payload)
+                            );
+                        }
+                    }
+                }) {
+                Ok(join) => joins.push(join),
+                Err(spawn_error) => {
+                    error!("[webgpu] failed to spawn future worker: {spawn_error}");
+                }
+            }
+        }
+        Self {
+            sender: if joins.is_empty() { None } else { Some(sender) },
+            joins,
+        }
+    }
+
+    fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        if let Some(sender) = &self.sender
+            && let Err(send_error) = sender.send(Box::new(job))
+        {
+            error!("[webgpu] failed to queue future job: {send_error}");
+        }
+    }
+}
+
+impl Drop for FuturePool {
+    fn drop(&mut self) {
+        self.sender.take();
+        for join in self.joins.drain(..) {
+            if let Err(join_error) = join.join() {
+                error!("[webgpu] future worker panicked on shutdown: {join_error:?}");
+            }
+        }
+    }
 }
 
 pub struct WebGpuRuntime {
@@ -213,7 +292,7 @@ enum Resource {
 struct TextureResource {
     device: ObjectId,
     texture: wgpu::Texture,
-    descriptor: TextureDescriptorData,
+    descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
     destroyed: bool,
     canvas: Option<(CanvasId, CanvasAlphaMode)>,
 }
@@ -265,7 +344,6 @@ struct AdapterResource {
     adapter: wgpu::Adapter,
     consumed: bool,
     features: Features,
-    limits: SupportedLimits,
 }
 
 struct BufferResource {
@@ -289,7 +367,7 @@ struct BackendErrorScope {
 struct DeviceState {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    limits: SupportedLimits,
+    limits: Limits,
     held: Vec<wgpu::CommandBuffer>,
     outstanding_work_done: Vec<RequestId>,
     error_scopes: Vec<BackendErrorScope>,
@@ -322,6 +400,7 @@ fn run_webgpu_thread(
         ..InstanceDescriptor::new_without_display_handle()
     });
     let (event_tx, event_rx) = unbounded::<BackendEvent>();
+    let future_pool = FuturePool::new(2);
     let mut clients: HashMap<ClientId, ClientState> = HashMap::new();
 
     loop {
@@ -330,7 +409,14 @@ fn run_webgpu_thread(
                 let Ok(incoming) = incoming else { break };
                 let client_id = command_client_id(&incoming.command);
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    handle_incoming(&instance, &event_tx, &presentation_tx, &mut clients, incoming);
+                    handle_incoming(
+                        &instance,
+                        &event_tx,
+                        &future_pool,
+                        &presentation_tx,
+                        &mut clients,
+                        incoming,
+                    );
                 }));
                 if let Err(panic_payload) = result {
                     let message = panic_message(&panic_payload);
@@ -355,11 +441,12 @@ fn run_webgpu_thread(
             }
             recv(event_rx) -> event => {
                 let Ok(event) = event else { break };
-                handle_backend_event(&mut clients, event, &presentation_tx);
+                handle_backend_event(&event_tx, &mut clients, event, &presentation_tx);
             }
         }
     }
 
+    drop(future_pool);
     for client in clients.values() {
         dispatch_all_errors(client);
     }
@@ -389,6 +476,7 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 fn handle_incoming(
     instance: &Instance,
     event_tx: &Sender<BackendEvent>,
+    future_pool: &FuturePool,
     presentation_tx: &Sender<WebGpuPresentationEvent>,
     clients: &mut HashMap<ClientId, ClientState>,
     incoming: WebGpuIncoming,
@@ -459,6 +547,7 @@ fn handle_incoming(
             handle_call(
                 instance,
                 event_tx,
+                future_pool,
                 presentation_tx,
                 client_state,
                 call,
@@ -470,6 +559,7 @@ fn handle_incoming(
 }
 
 fn handle_backend_event(
+    event_tx: &Sender<BackendEvent>,
     clients: &mut HashMap<ClientId, ClientState>,
     event: BackendEvent,
     presentation_tx: &Sender<WebGpuPresentationEvent>,
@@ -503,6 +593,106 @@ fn handle_backend_event(
         BackendEvent::Errors { client } => {
             if let Some(client_state) = clients.get(&client) {
                 dispatch_all_errors(client_state);
+            }
+        }
+        BackendEvent::AdapterReady {
+            client,
+            request,
+            adapter_id,
+            force_fallback_adapter,
+            result,
+        } => {
+            if let Some(client_state) = clients.get_mut(&client) {
+                let Some(adapter) = result else {
+                    client_state.reply(WebGpuReplyBody::Adapter {
+                        request,
+                        adapter: None,
+                    });
+                    return;
+                };
+                let features = adapter.features() & Features::all_webgpu_mask();
+                let limits = adapter.limits();
+                let info = adapter.get_info();
+                let is_fallback_adapter =
+                    info.device_type == wgpu::DeviceType::Cpu || force_fallback_adapter;
+                let reply = AdapterReply {
+                    features,
+                    limits,
+                    info,
+                    is_fallback_adapter,
+                };
+                client_state.objects.insert(
+                    adapter_id,
+                    Resource::Adapter(AdapterResource {
+                        adapter,
+                        consumed: false,
+                        features,
+                    }),
+                );
+                client_state.reply(WebGpuReplyBody::Adapter {
+                    request,
+                    adapter: Some(Box::new(reply)),
+                });
+            }
+        }
+        BackendEvent::DeviceReady {
+            client,
+            request,
+            adapter_id,
+            device_id,
+            queue_id,
+            limits,
+            result,
+        } => {
+            if let Some(client_state) = clients.get_mut(&client) {
+                let limits = *limits;
+                match result {
+                    Ok(device_and_queue) => {
+                        let (device, queue) = *device_and_queue;
+                        if let Some(Resource::Adapter(adapter_resource)) =
+                            client_state.objects.get_mut(&adapter_id)
+                        {
+                            adapter_resource.consumed = true;
+                        }
+                        let state = create_device_state(
+                            event_tx,
+                            client,
+                            device_id,
+                            device,
+                            queue,
+                            limits.clone(),
+                        );
+                        client_state
+                            .objects
+                            .insert(device_id, Resource::Device(Rc::new(RefCell::new(state))));
+                        client_state
+                            .objects
+                            .insert(queue_id, Resource::Queue { device: device_id });
+                        client_state.reply(WebGpuReplyBody::Device {
+                            request,
+                            device: device_id,
+                            queue: queue_id,
+                            result: Ok(Box::new(limits)),
+                        });
+                    }
+                    Err(message) => {
+                        client_state.reply(WebGpuReplyBody::Device {
+                            request,
+                            device: device_id,
+                            queue: queue_id,
+                            result: Err(DeviceRequestError::OperationError(message)),
+                        });
+                    }
+                }
+            }
+        }
+        BackendEvent::CompilationInfoReady {
+            client,
+            request,
+            messages,
+        } => {
+            if let Some(client_state) = clients.get_mut(&client) {
+                client_state.reply(WebGpuReplyBody::CompilationInfo { request, messages });
             }
         }
         BackendEvent::PresentationDone(done) => {
@@ -555,6 +745,7 @@ fn handle_backend_event(
 fn handle_call(
     instance: &Instance,
     event_tx: &Sender<BackendEvent>,
+    future_pool: &FuturePool,
     presentation_tx: &Sender<WebGpuPresentationEvent>,
     client: &mut ClientState,
     call: Call,
@@ -565,7 +756,15 @@ fn handle_call(
             request,
             adapter,
             options,
-        } => handle_request_adapter(instance, client, request, adapter, options),
+        } => handle_request_adapter(
+            instance,
+            event_tx,
+            future_pool,
+            client,
+            request,
+            adapter,
+            options,
+        ),
         Call::RequestDevice {
             request,
             adapter,
@@ -574,6 +773,7 @@ fn handle_call(
             descriptor,
         } => handle_request_device(
             event_tx,
+            future_pool,
             client,
             request,
             adapter,
@@ -585,7 +785,8 @@ fn handle_call(
             device,
             buffer,
             descriptor,
-        } => handle_create_buffer(client, device, buffer, descriptor),
+            invalid_usage,
+        } => handle_create_buffer(client, device, buffer, descriptor, invalid_usage),
         Call::DestroyBuffer { buffer } => handle_destroy_buffer(client, buffer),
         Call::MapAsync {
             buffer,
@@ -620,7 +821,7 @@ fn handle_call(
             descriptor,
         } => handle_create_shader_module(client, device, module, descriptor),
         Call::GetCompilationInfo { module, request } => {
-            handle_get_compilation_info(client, module, request)
+            handle_get_compilation_info(event_tx, future_pool, client, module, request)
         }
         Call::CreateComputePipeline {
             device,
@@ -682,7 +883,8 @@ fn handle_call(
             device,
             texture,
             descriptor,
-        } => handle_create_texture(client, device, texture, descriptor, None),
+            invalid_usage,
+        } => handle_create_texture(client, device, texture, descriptor, invalid_usage, None),
         Call::DestroyTexture { texture } => handle_destroy_texture(client, texture),
         Call::CreateTextureView {
             device,
@@ -744,6 +946,7 @@ fn handle_call(
             device,
             texture,
             descriptor,
+            false,
             Some((canvas_id, alpha_mode)),
         ),
         Call::Present { presentations } => {
@@ -775,13 +978,19 @@ fn handle_call(
     }
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
 fn handle_request_adapter(
     instance: &Instance,
+    event_tx: &Sender<BackendEvent>,
+    future_pool: &FuturePool,
     client: &mut ClientState,
     request: RequestId,
     adapter_id: ObjectId,
     options: AdapterOptions,
 ) {
+    // Device timeline initialization steps:
+    // options.featureLevel must be a feature level string; otherwise adapter
+    // is null and the resolution steps run with null.
     if options.feature_level != "core" && options.feature_level != "compatibility" {
         client.reply(WebGpuReplyBody::Adapter {
             request,
@@ -800,56 +1009,37 @@ fn handle_request_adapter(
         compatible_surface: None,
         apply_limit_buckets: true,
     };
-    let Some(adapter) = pollster::block_on(instance.request_adapter(&adapter_options)).ok() else {
-        client.reply(WebGpuReplyBody::Adapter {
+    let client_id = client.client;
+    let force_fallback_adapter = options.force_fallback_adapter;
+    let instance = instance.clone();
+    let event_tx = event_tx.clone();
+    future_pool.spawn(move || {
+        // Device timeline initialization step: set adapter to a new adapter
+        // object chosen according to the adapter selection rules (or null).
+        let adapter = pollster::block_on(instance.request_adapter(&adapter_options)).ok();
+        if let Err(send_error) = event_tx.send(BackendEvent::AdapterReady {
+            client: client_id,
             request,
-            adapter: None,
-        });
-        return;
-    };
-    let features = adapter.features() & Features::all_webgpu_mask();
-    let limits = SupportedLimits::from_adapter_limits(adapter.limits());
-    let info = adapter.get_info();
-    let is_fallback_adapter =
-        info.device_type == wgpu::DeviceType::Cpu || options.force_fallback_adapter;
-    let adapter_info = AdapterInfoData {
-        vendor: info.vendor.to_string(),
-        architecture: String::new(),
-        device: info.device.to_string(),
-        description: info.name,
-        subgroup_min_size: info.subgroup_min_size,
-        subgroup_max_size: info.subgroup_max_size,
-        is_fallback_adapter,
-    };
-    let reply = AdapterReply {
-        features,
-        limits: limits.clone(),
-        info: adapter_info.clone(),
-        is_fallback_adapter,
-    };
-    client.objects.insert(
-        adapter_id,
-        Resource::Adapter(AdapterResource {
-            adapter,
-            consumed: false,
-            features,
-            limits,
-        }),
-    );
-    client.reply(WebGpuReplyBody::Adapter {
-        request,
-        adapter: Some(Box::new(reply)),
+            adapter_id,
+            force_fallback_adapter,
+            result: adapter,
+        }) {
+            error!("[webgpu] failed to deliver adapter result: {send_error}");
+        }
     });
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
+#[allow(clippy::too_many_arguments)]
 fn handle_request_device(
     event_tx: &Sender<BackendEvent>,
+    future_pool: &FuturePool,
     client: &mut ClientState,
     request: RequestId,
     adapter_id: ObjectId,
     device_id: ObjectId,
     queue_id: ObjectId,
-    descriptor: &DeviceDescriptor,
+    descriptor: &WgpuDeviceDescriptor<String>,
 ) {
     let Some(Resource::Adapter(adapter_resource)) = client.objects.get(&adapter_id) else {
         client.reply(WebGpuReplyBody::Device {
@@ -864,9 +1054,11 @@ fn handle_request_device(
     };
     let adapter = adapter_resource.adapter.clone();
     let adapter_features = adapter_resource.features;
-    let adapter_limits = adapter_resource.limits.clone();
     let consumed = adapter_resource.consumed;
 
+    // Device timeline initialization steps: requiredFeatures must be a subset
+    // of adapter.[[features]]; requiredLimits validation runs in content
+    // against adapter.[[limits]] before the request reaches the backend.
     if !adapter_features.contains(descriptor.required_features) {
         client.reply(WebGpuReplyBody::Device {
             request,
@@ -889,118 +1081,40 @@ fn handle_request_device(
         });
         return;
     }
-    for requested in &descriptor.required_limits {
-        let Some(adapter_value) = adapter_limits.value(&requested.name) else {
-            client.reply(WebGpuReplyBody::Device {
-                request,
-                device: device_id,
-                queue: queue_id,
-                result: Err(DeviceRequestError::OperationError(String::from(
-                    "requiredLimits contains an unknown or invalid limit",
-                ))),
-            });
-            return;
-        };
-        let alignment = SupportedLimits::is_alignment_limit(&requested.name);
-        if alignment
-            && (requested.value == 0
-                || requested.value >= (1u64 << 32)
-                || !requested.value.is_power_of_two())
-        {
-            client.reply(WebGpuReplyBody::Device {
-                request,
-                device: device_id,
-                queue: queue_id,
-                result: Err(DeviceRequestError::OperationError(String::from(
-                    "requiredLimits contains an unknown or invalid limit",
-                ))),
-            });
-            return;
-        }
-        let better = if alignment {
-            requested.value < adapter_value
-        } else {
-            requested.value > adapter_value
-        };
-        if better {
-            client.reply(WebGpuReplyBody::Device {
-                request,
-                device: device_id,
-                queue: queue_id,
-                result: Err(DeviceRequestError::OperationError(format!(
-                    "required limit {} is better than the adapter limitation",
-                    requested.name
-                ))),
-            });
-            return;
-        }
-    }
-
-    let mut device_limits = SupportedLimits::defaults();
-    for requested in &descriptor.required_limits {
-        if !device_limits.apply_requested_limit(&requested.name, requested.value) {
-            client.reply(WebGpuReplyBody::Device {
-                request,
-                device: device_id,
-                queue: queue_id,
-                result: Err(DeviceRequestError::OperationError(String::from(
-                    "requiredLimits contains an unknown or invalid limit",
-                ))),
-            });
-            return;
-        }
-    }
-    // Note: this implementation only supports the core default feature level.
-    device_limits.normalize_stage_limits(true);
 
     let external_texture_feature = if adapter.features().contains(Features::EXTERNAL_TEXTURE) {
         Features::EXTERNAL_TEXTURE
     } else {
         Features::empty()
     };
-    let device_descriptor = wgpu::DeviceDescriptor {
-        label: Some(descriptor.label.as_str()),
-        required_features: descriptor.required_features | external_texture_feature,
-        required_limits: device_limits.limits.clone(),
-        ..Default::default()
-    };
-    let device_result = pollster::block_on(adapter.request_device(&device_descriptor));
-    let (device, queue) = match device_result {
-        Ok(pair) => pair,
-        Err(device_error) => {
-            client.reply(WebGpuReplyBody::Device {
-                request,
-                device: device_id,
-                queue: queue_id,
-                result: Err(DeviceRequestError::OperationError(format!(
-                    "requestDevice failed: {device_error}"
-                ))),
-            });
-            return;
+    let device_limits = descriptor.required_limits.clone();
+    let label = descriptor.label.clone();
+    let required_features = descriptor.required_features | external_texture_feature;
+    let client_id = client.client;
+    let event_tx = event_tx.clone();
+    future_pool.spawn(move || {
+        // Device timeline initialization step: creating a new device from
+        // adapter with descriptor.
+        let device_descriptor = wgpu::DeviceDescriptor {
+            label: Some(label.as_str()),
+            required_features,
+            required_limits: device_limits.clone(),
+            ..Default::default()
+        };
+        let result = pollster::block_on(adapter.request_device(&device_descriptor))
+            .map(Box::new)
+            .map_err(|device_error| format!("requestDevice failed: {device_error}"));
+        if let Err(send_error) = event_tx.send(BackendEvent::DeviceReady {
+            client: client_id,
+            request,
+            adapter_id,
+            device_id,
+            queue_id,
+            limits: Box::new(device_limits),
+            result,
+        }) {
+            error!("[webgpu] failed to deliver device result: {send_error}");
         }
-    };
-    if let Some(Resource::Adapter(adapter_resource)) = client.objects.get_mut(&adapter_id) {
-        adapter_resource.consumed = true;
-    }
-    let state = create_device_state(
-        event_tx,
-        client.client,
-        device_id,
-        device,
-        queue,
-        device_limits.clone(),
-    );
-    client
-        .objects
-        .insert(device_id, Resource::Device(Rc::new(RefCell::new(state))));
-    client
-        .objects
-        .insert(queue_id, Resource::Queue { device: device_id });
-    client.reply(WebGpuReplyBody::Device {
-        request,
-        device: device_id,
-        queue: queue_id,
-        result: Ok(Box::new(device_limits)),
     });
 }
 
@@ -1010,7 +1124,7 @@ fn create_device_state(
     device_id: ObjectId,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    limits: SupportedLimits,
+    limits: Limits,
 ) -> DeviceState {
     let raised = Arc::new(Mutex::new(Vec::new()));
     let raised_for_errors = Arc::clone(&raised);
@@ -1098,17 +1212,19 @@ fn queue_device(client: &ClientState, queue_id: ObjectId) -> Option<Rc<RefCell<D
     }
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbuffer>
 fn handle_create_buffer(
     client: &mut ClientState,
     device_id: ObjectId,
     buffer_id: ObjectId,
-    descriptor: BufferDescriptor,
+    descriptor: BufferDescriptor<String>,
+    invalid_usage: bool,
 ) {
     let Some(state) = device_state(client, device_id) else {
         client.objects.insert(buffer_id, Resource::Invalid);
         return;
     };
-    if descriptor.invalid_usage {
+    if invalid_usage {
         dispatch_one_error(
             client,
             device_id,
@@ -1147,6 +1263,7 @@ fn handle_create_buffer(
     );
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-destroy>
 fn handle_destroy_buffer(client: &mut ClientState, buffer_id: ObjectId) {
     let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
         return;
@@ -1168,6 +1285,7 @@ fn handle_destroy_buffer(client: &mut ClientState, buffer_id: ObjectId) {
     }
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
 fn handle_map_async(
     event_tx: &Sender<BackendEvent>,
     client: &mut ClientState,
@@ -1288,6 +1406,7 @@ fn map_mode_to_wgpu(mode: BufferMapMode) -> MapMode {
     }
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
 fn handle_map_callback(
     client: &mut ClientState,
     buffer_id: ObjectId,
@@ -1376,6 +1495,7 @@ fn handle_map_callback(
     });
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-unmap>
 fn handle_unmap(
     client: &mut ClientState,
     buffer_id: ObjectId,
@@ -1442,6 +1562,7 @@ fn handle_unmap(
     }
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
 fn handle_write_buffer(
     client: &mut ClientState,
     queue_id: ObjectId,
@@ -1529,6 +1650,7 @@ fn handle_write_buffer(
         .write_buffer(&buffer_handle, offset, &bytes[..data_len]);
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createshadermodule>
 fn handle_create_shader_module(
     client: &mut ClientState,
     device_id: ObjectId,
@@ -1549,7 +1671,14 @@ fn handle_create_shader_module(
         .insert(module_id, Resource::ShaderModule(module));
 }
 
-fn handle_get_compilation_info(client: &mut ClientState, module_id: ObjectId, request: RequestId) {
+/// <https://www.w3.org/TR/webgpu/#dom-gpushadermodule-getcompilationinfo>
+fn handle_get_compilation_info(
+    event_tx: &Sender<BackendEvent>,
+    future_pool: &FuturePool,
+    client: &mut ClientState,
+    module_id: ObjectId,
+    request: RequestId,
+) {
     let Some(Resource::ShaderModule(module)) = client.objects.get(&module_id) else {
         client.reply(WebGpuReplyBody::CompilationInfo {
             request,
@@ -1557,37 +1686,51 @@ fn handle_get_compilation_info(client: &mut ClientState, module_id: ObjectId, re
         });
         return;
     };
-    let info = pollster::block_on(module.get_compilation_info());
-    let messages = info
-        .messages
-        .into_iter()
-        .map(|message| {
-            let (line_num, line_pos, offset, length) = match message.location {
-                Some(location) => (
-                    location.line_number as u64,
-                    location.line_position as u64,
-                    location.offset as u64,
-                    location.length as u64,
-                ),
-                None => (0, 0, 0, 0),
-            };
-            CompilationMessageData {
-                message: message.message,
-                kind: match message.message_type {
-                    wgpu::CompilationMessageType::Error => CompilationMessageKind::Error,
-                    wgpu::CompilationMessageType::Warning => CompilationMessageKind::Warning,
-                    wgpu::CompilationMessageType::Info => CompilationMessageKind::Info,
-                },
-                line_num,
-                line_pos,
-                offset,
-                length,
-            }
-        })
-        .collect();
-    client.reply(WebGpuReplyBody::CompilationInfo { request, messages });
+    let module = module.clone();
+    let client_id = client.client;
+    let event_tx = event_tx.clone();
+    future_pool.spawn(move || {
+        // Device timeline initialization steps: resolve the compilation info
+        // from the shader module.
+        let info = pollster::block_on(module.get_compilation_info());
+        let messages = info
+            .messages
+            .into_iter()
+            .map(|message| {
+                let (line_num, line_pos, offset, length) = match message.location {
+                    Some(location) => (
+                        location.line_number as u64,
+                        location.line_position as u64,
+                        location.offset as u64,
+                        location.length as u64,
+                    ),
+                    None => (0, 0, 0, 0),
+                };
+                CompilationMessageData {
+                    message: message.message,
+                    kind: match message.message_type {
+                        wgpu::CompilationMessageType::Error => CompilationMessageKind::Error,
+                        wgpu::CompilationMessageType::Warning => CompilationMessageKind::Warning,
+                        wgpu::CompilationMessageType::Info => CompilationMessageKind::Info,
+                    },
+                    line_num,
+                    line_pos,
+                    offset,
+                    length,
+                }
+            })
+            .collect();
+        if let Err(send_error) = event_tx.send(BackendEvent::CompilationInfoReady {
+            client: client_id,
+            request,
+            messages,
+        }) {
+            error!("[webgpu] failed to deliver compilation info: {send_error}");
+        }
+    });
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipeline>
 fn handle_create_compute_pipeline(
     client: &mut ClientState,
     device_id: ObjectId,
@@ -1653,6 +1796,7 @@ fn handle_create_compute_pipeline(
         .insert(pipeline_id, Resource::ComputePipeline(pipeline));
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
 fn handle_create_compute_pipeline_async(
     client: &mut ClientState,
     device_id: ObjectId,
@@ -1745,6 +1889,7 @@ fn handle_create_compute_pipeline_async(
     });
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpupipelinebase-getbindgrouplayout>
 fn handle_get_bind_group_layout(
     client: &mut ClientState,
     device_id: ObjectId,
@@ -1829,6 +1974,7 @@ fn create_external_texture(device: &wgpu::Device, view: &TextureViewResource) ->
     device.create_external_texture(&descriptor, &[&view.view])
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbindgroup>
 fn handle_create_bind_group(
     client: &mut ClientState,
     device_id: ObjectId,
@@ -2023,18 +2169,20 @@ fn handle_create_bind_group(
         .insert(group_id, Resource::BindGroup(group, external_textures));
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createtexture>
 fn handle_create_texture(
     client: &mut ClientState,
     device_id: ObjectId,
     texture_id: ObjectId,
-    descriptor: TextureDescriptorData,
+    descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
+    invalid_usage: bool,
     canvas: Option<(CanvasId, CanvasAlphaMode)>,
 ) {
     let Some(state) = device_state(client, device_id) else {
         client.objects.insert(texture_id, Resource::Invalid);
         return;
     };
-    if descriptor.invalid_usage {
+    if invalid_usage {
         dispatch_one_error(
             client,
             device_id,
@@ -2070,6 +2218,7 @@ fn handle_create_texture(
     );
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gputexture-destroy>
 fn handle_destroy_texture(client: &mut ClientState, texture_id: ObjectId) {
     let Some(Resource::Texture(texture)) = client.objects.get_mut(&texture_id) else {
         return;
@@ -2083,12 +2232,13 @@ fn handle_destroy_texture(client: &mut ClientState, texture_id: ObjectId) {
     }
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gputexture-createview>
 fn handle_create_texture_view(
     client: &mut ClientState,
     device_id: ObjectId,
     texture_id: ObjectId,
     view_id: ObjectId,
-    descriptor: TextureViewDescriptorData,
+    descriptor: TextureViewDescriptor<String>,
 ) {
     let Some(state) = device_state(client, device_id) else {
         client.objects.insert(view_id, Resource::Invalid);
@@ -2180,11 +2330,12 @@ fn handle_create_texture_view(
         .insert(view_id, Resource::TextureView(view_resource));
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createsampler>
 fn handle_create_sampler(
     client: &mut ClientState,
     device_id: ObjectId,
     sampler_id: ObjectId,
-    descriptor: SamplerDescriptorData,
+    descriptor: SamplerDescriptor<String>,
 ) {
     let Some(state) = device_state(client, device_id) else {
         client.objects.insert(sampler_id, Resource::Invalid);
@@ -2202,14 +2353,15 @@ fn handle_create_sampler(
         lod_min_clamp: descriptor.lod_min_clamp,
         lod_max_clamp: descriptor.lod_max_clamp,
         compare: descriptor.compare,
-        anisotropy_clamp: descriptor.max_anisotropy,
-        border_color: descriptor.border_color,
+        anisotropy_clamp: descriptor.anisotropy_clamp,
+        border_color: None,
     });
     client
         .objects
         .insert(sampler_id, Resource::Sampler(sampler));
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbindgrouplayout>
 fn handle_create_bind_group_layout(
     client: &mut ClientState,
     device_id: ObjectId,
@@ -2253,6 +2405,7 @@ fn handle_create_bind_group_layout(
     );
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createpipelinelayout>
 fn handle_create_pipeline_layout(
     client: &mut ClientState,
     device_id: ObjectId,
@@ -2263,7 +2416,7 @@ fn handle_create_pipeline_layout(
         client.objects.insert(layout_id, Resource::Invalid);
         return;
     };
-    let max_bind_groups = state.borrow().limits.limits.max_bind_groups as usize;
+    let max_bind_groups = state.borrow().limits.max_bind_groups as usize;
     if descriptor.bind_group_layouts.len() > max_bind_groups {
         dispatch_one_error(
             client,
@@ -2313,6 +2466,7 @@ fn handle_create_pipeline_layout(
         .insert(layout_id, Resource::PipelineLayout(layout));
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipeline>
 fn handle_create_render_pipeline(
     client: &mut ClientState,
     device_id: ObjectId,
@@ -2447,7 +2601,7 @@ fn handle_create_render_pipeline(
         depth_stencil: descriptor.depth_stencil.clone(),
         multisample: descriptor.multisample,
         fragment,
-        multiview_mask: descriptor.multiview.and_then(std::num::NonZeroU32::new),
+        multiview_mask: None,
         cache: None,
     });
     if request.is_some() {
@@ -2467,11 +2621,12 @@ fn handle_create_render_pipeline(
     }
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createqueryset>
 fn handle_create_query_set(
     client: &mut ClientState,
     device_id: ObjectId,
     query_set_id: ObjectId,
-    descriptor: QuerySetDescriptorData,
+    descriptor: QuerySetDescriptor<String>,
 ) {
     let Some(state) = device_state(client, device_id) else {
         client.objects.insert(query_set_id, Resource::Invalid);
@@ -2480,10 +2635,7 @@ fn handle_create_query_set(
     let device = state.borrow().device.clone();
     let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
         label: Some(descriptor.label.as_str()),
-        ty: match descriptor.ty {
-            QueryType::Occlusion => wgpu::QueryType::Occlusion,
-            QueryType::Timestamp => wgpu::QueryType::Timestamp,
-        },
+        ty: descriptor.ty,
         count: descriptor.count.max(1),
     });
     client
@@ -2492,10 +2644,11 @@ fn handle_create_query_set(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
 fn handle_write_texture(
     client: &mut ClientState,
     queue_id: ObjectId,
-    destination: TexelCopyTextureInfoData,
+    destination: TexelCopyTextureInfo<ObjectId>,
     data_shmem_key: usize,
     data_len: usize,
     layout: wgpu::TexelCopyBufferLayout,
@@ -3052,6 +3205,7 @@ fn handle_present(
     }
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-finish>
 fn handle_finish(
     client: &mut ClientState,
     device_id: ObjectId,
@@ -3953,6 +4107,7 @@ fn buffer_for_indirect(
     Some((buffer_resource.buffer.clone(), offset))
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
 fn handle_submit(client: &mut ClientState, queue_id: ObjectId, command_buffers: Vec<ObjectId>) {
     let Some(device_id) = (match client.objects.get(&queue_id) {
         Some(Resource::Queue { device }) => Some(*device),
@@ -4019,6 +4174,7 @@ fn flush_all_devices(client: &ClientState) {
     }
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
 fn handle_on_submitted_work_done(
     event_tx: &Sender<BackendEvent>,
     client: &mut ClientState,
@@ -4054,6 +4210,7 @@ fn handle_on_submitted_work_done(
     send_poll_request(&state);
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
 fn handle_push_error_scope(client: &mut ClientState, device_id: ObjectId, filter: ErrorFilter) {
     let Some(state) = device_state(client, device_id) else {
         return;
@@ -4065,6 +4222,7 @@ fn handle_push_error_scope(client: &mut ClientState, device_id: ObjectId, filter
     });
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
 fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request: RequestId) {
     let Some(state) = device_state(client, device_id) else {
         client.reply(WebGpuReplyBody::ErrorScope {
@@ -4096,6 +4254,7 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
     });
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-destroy>
 fn handle_destroy_device(client: &mut ClientState, device_id: ObjectId) {
     let Some(state) = device_state(client, device_id) else {
         return;
@@ -4111,6 +4270,7 @@ fn handle_destroy_device(client: &mut ClientState, device_id: ObjectId) {
     device.destroy();
 }
 
+/// <https://www.w3.org/TR/webgpu/#lose-the-device>
 fn lose_device(
     client: &ClientState,
     device_id: ObjectId,

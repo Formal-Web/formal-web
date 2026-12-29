@@ -4,6 +4,7 @@ pub(crate) mod encoding;
 pub(crate) mod fileapi;
 pub(crate) mod filelist;
 pub(crate) mod filesystem;
+pub(crate) mod hr_time;
 pub(crate) mod html;
 pub(crate) mod indexeddb;
 pub(crate) mod initialization;

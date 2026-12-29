@@ -3,10 +3,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use ipc::IpcSharedRegion;
-use ipc_messages::webgpu::{Call, ClientId, ObjectId, RequestId, TexelCopyTextureInfoData};
+use ipc_messages::webgpu::{Call, ClientId, ObjectId, RequestId};
 use js_engine::gc_struct;
-use js_engine::{Completion, ExecutionContext, JsTypes, TypedArrayElementType};
-use wgpu_types::{Extent3d, TexelCopyBufferLayout};
+use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers, TypedArrayElementType};
+use wgpu_types::{Extent3d, TexelCopyBufferLayout, TexelCopyTextureInfo};
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
@@ -118,6 +118,16 @@ impl GpuQueue {
         Ok(promise)
     }
 
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
+    pub(crate) fn resolve_on_submitted_work_done(
+        resolvers: PromiseResolvers<Types>,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<(), Types> {
+        // Content timeline resolution steps:
+        // Resolve promise with undefined.
+        resolvers.resolve(ec.value_undefined(), ec).map(|_| ())
+    }
+
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
     pub(crate) fn write_buffer(
         &self,
@@ -194,7 +204,7 @@ impl GpuQueue {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
     pub(crate) fn write_texture(
         &self,
-        destination: TexelCopyTextureInfoData,
+        destination: TexelCopyTextureInfo<ObjectId>,
         data: AllowSharedBufferSource,
         data_layout: TexelCopyBufferLayout,
         size: Extent3d,

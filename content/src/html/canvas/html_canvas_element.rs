@@ -198,11 +198,14 @@ impl HTMLCanvasElement {
         }
     }
 
+    /// <https://www.w3.org/TR/webgpu/#canvas-getcontext>
     fn create_webgpu_context(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuCanvasContext, Types> {
-        // Step 1: Let context be a new GPUCanvasContext object.
+        // Step 1: Let context be a new GPUCanvasContext.
+        // Note: the context id and document identify the canvas texture to the
+        // graphics process.
         let canvas_id = CanvasId::new();
         let document_id = with_global_scope(ec, |global_scope, ec| {
             global_scope
@@ -216,9 +219,10 @@ impl HTMLCanvasElement {
             .with_object_any(&object)
             .and_then(|data| data.downcast_ref::<GpuCanvasContext>().cloned())
             .ok_or_else(|| ec.new_type_error("GPUCanvasContext object has no platform data"))?;
-        // Step 2: Set context's [[canvas]] to this.
-        // Step 3: Register the canvas's shared bitmap.
+        // Step 2: Set context.canvas to canvas.
+        // Step 3: Replace the drawing buffer of context.
         self.register_canvas_with_graphics(canvas_id, ec)?;
+        // Step 4: Return context.
         Ok(context)
     }
 

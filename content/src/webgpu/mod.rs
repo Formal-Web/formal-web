@@ -8,6 +8,7 @@ pub(crate) mod device;
 pub(crate) mod error;
 pub(crate) mod gpu;
 pub(crate) mod handle;
+pub(crate) mod limits;
 pub(crate) mod pending;
 pub(crate) mod pipeline;
 pub(crate) mod query_set;
@@ -24,19 +25,21 @@ use std::rc::Rc;
 use ipc::IpcSharedRegion;
 use ipc_messages::graphics::GraphicsCommand;
 use ipc_messages::webgpu::{
-    Call, ClientId, DeviceLostReason, DeviceRequestError, ErrorScopeResult, ObjectId, RequestId,
-    WebGpuCommand, WebGpuReply, WebGpuReplyBody,
+    Call, ClientId, ObjectId, RequestId, WebGpuCommand, WebGpuReply, WebGpuReplyBody,
 };
-use js_engine::{Completion, ExecutionContext, JsTypes};
+use js_engine::{Completion, ExecutionContext};
 
-use crate::html::GlobalScope;
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::adapter::GpuAdapter;
-use crate::webgpu::error::create_gpu_error_object;
+use crate::webgpu::buffer::handle_map_reply;
+use crate::webgpu::canvas::has_current_canvas_texture;
+use crate::webgpu::device::{GpuDevice, dispatch_uncaptured_error};
+use crate::webgpu::gpu::Gpu;
 use crate::webgpu::pending::WebGpuPending;
-
-type JsObject = <Types as JsTypes>::JsObject;
+use crate::webgpu::pipeline::{GpuComputePipeline, GpuRenderPipeline};
+use crate::webgpu::queue::GpuQueue;
+use crate::webgpu::shader_module::GpuShaderModule;
 
 pub(crate) fn next_object_id(next: &Rc<Cell<usize>>) -> ObjectId {
     let id = next.get();
@@ -110,28 +113,26 @@ pub(crate) fn handle_webgpu_reply(
     with_global_scope(ec, |global_scope, ec| {
         match body {
             WebGpuReplyBody::Adapter { request, adapter } => {
-                let Some(WebGpuPending::Adapter {
+                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
+                    return Ok(());
+                };
+                let WebGpuPending::Adapter {
                     adapter: adapter_id,
                     next_object,
                     next_request,
                     resolvers,
                     ..
-                }) = global_scope.take_webgpu_pending(request, ec)
+                } = &pending
                 else {
                     return Ok(());
                 };
-                let value = if let Some(reply) = adapter {
-                    let adapter =
-                        GpuAdapter::new(client, adapter_id, next_object, next_request, *reply, ec);
-                    let object = crate::webidl::bindings::create_interface_instance::<
-                        Types,
-                        GpuAdapter,
-                    >(adapter, ec)?;
-                    Types::value_from_object(object)
-                } else {
-                    ec.value_null()
-                };
-                resolvers.resolve(value, ec)?;
+                let gpu = Gpu::from_shared(client, Rc::clone(next_object), Rc::clone(next_request));
+                gpu.resolve_request_adapter(
+                    *adapter_id,
+                    adapter.map(|reply| *reply),
+                    resolvers.clone(),
+                    ec,
+                )?;
             }
             WebGpuReplyBody::Device {
                 request,
@@ -139,7 +140,10 @@ pub(crate) fn handle_webgpu_reply(
                 queue,
                 result,
             } => {
-                let Some(WebGpuPending::Device {
+                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
+                    return Ok(());
+                };
+                let WebGpuPending::Device {
                     adapter_reply,
                     features,
                     label,
@@ -148,280 +152,122 @@ pub(crate) fn handle_webgpu_reply(
                     consumed,
                     resolvers,
                     ..
-                }) = global_scope.take_webgpu_pending(request, ec)
+                } = &pending
                 else {
                     return Ok(());
                 };
-                match result {
-                    Ok(limits) => {
-                        consumed.set(true);
-                        let handle = global_scope.webgpu_object_handle(device);
-                        let domain = crate::webgpu::device::GpuDevice::create(
-                            client,
-                            device,
-                            queue,
-                            next_object,
-                            next_request,
-                            adapter_reply,
-                            *limits,
-                            features,
-                            label,
-                            handle,
-                            ec,
-                        )?;
-                        let object = create_gpu_device_object(domain, ec)?;
-                        crate::webgpu::device::register_device_object(object.clone(), device, ec)?;
-                        resolvers.resolve(Types::value_from_object(object), ec)?;
-                    }
-                    Err(DeviceRequestError::TypeError(message)) => {
-                        let reason = ec.new_type_error(&message);
-                        resolvers.reject(reason, ec)?;
-                    }
-                    Err(DeviceRequestError::OperationError(message)) => {
-                        let reason = crate::webidl::dom_exception::dom_exception_named_value(
-                            "OperationError",
-                            &message,
-                            ec,
-                        );
-                        resolvers.reject(reason, ec)?;
-                    }
-                }
+                GpuAdapter::resolve_request_device(
+                    client,
+                    device,
+                    queue,
+                    Rc::clone(next_object),
+                    Rc::clone(next_request),
+                    adapter_reply.clone(),
+                    *features,
+                    label.clone(),
+                    Rc::clone(consumed),
+                    result.map(|limits| *limits),
+                    resolvers.clone(),
+                    ec,
+                )?;
             }
             WebGpuReplyBody::Map { request, result } => {
                 if let Some(pending) = global_scope.take_webgpu_pending(request, ec) {
-                    crate::webgpu::buffer::handle_map_reply(pending, result, ec)?;
+                    handle_map_reply(&pending, result, ec)?;
                 }
             }
             WebGpuReplyBody::WorkDone { request } => {
-                let Some(WebGpuPending::WorkDone { resolvers, .. }) =
-                    global_scope.take_webgpu_pending(request, ec)
-                else {
+                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
                     return Ok(());
                 };
-                resolvers.resolve(ec.value_undefined(), ec)?;
+                let WebGpuPending::WorkDone { resolvers, .. } = &pending else {
+                    return Ok(());
+                };
+                GpuQueue::resolve_on_submitted_work_done(resolvers.clone(), ec)?;
             }
             WebGpuReplyBody::ErrorScope { request, result } => {
-                let Some(WebGpuPending::ErrorScope { resolvers, .. }) =
-                    global_scope.take_webgpu_pending(request, ec)
-                else {
+                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
                     return Ok(());
                 };
-                match result {
-                    ErrorScopeResult::Error(Some(data)) => {
-                        let error_object = create_gpu_error_object(&data, ec)?;
-                        resolvers.resolve(Types::value_from_object(error_object), ec)?;
-                    }
-                    ErrorScopeResult::Error(None) => {
-                        resolvers.resolve(ec.value_null(), ec)?;
-                    }
-                    ErrorScopeResult::OperationError => {
-                        let reason = crate::webidl::dom_exception::dom_exception_named_value(
-                            "OperationError",
-                            "",
-                            ec,
-                        );
-                        resolvers.reject(reason, ec)?;
-                    }
-                }
+                let WebGpuPending::ErrorScope { resolvers, .. } = &pending else {
+                    return Ok(());
+                };
+                GpuDevice::resolve_pop_error_scope(result, resolvers.clone(), ec)?;
             }
             WebGpuReplyBody::UncapturedError { device, error } => {
-                crate::webgpu::device::dispatch_uncaptured_error(device, error, ec)?;
+                dispatch_uncaptured_error(device, error, ec)?;
             }
             WebGpuReplyBody::CompilationInfo { request, messages } => {
-                let Some(WebGpuPending::CompilationInfo { resolvers, .. }) =
-                    global_scope.take_webgpu_pending(request, ec)
-                else {
+                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
                     return Ok(());
                 };
-                let info =
-                    crate::webgpu::shader_module::create_compilation_info_object(messages, ec)?;
-                resolvers.resolve(Types::value_from_object(info), ec)?;
+                let WebGpuPending::CompilationInfo { resolvers, .. } = &pending else {
+                    return Ok(());
+                };
+                GpuShaderModule::resolve_get_compilation_info(messages, resolvers.clone(), ec)?;
             }
             WebGpuReplyBody::ComputePipeline { request, result } => {
-                let Some(WebGpuPending::ComputePipeline {
+                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
+                    return Ok(());
+                };
+                let WebGpuPending::ComputePipeline {
                     pipeline,
                     device,
                     label,
                     next_object,
                     resolvers,
                     ..
-                }) = global_scope.take_webgpu_pending(request, ec)
+                } = &pending
                 else {
                     return Ok(());
                 };
-                match result {
-                    ipc_messages::webgpu::ComputePipelineResult::Created => {
-                        let handle = global_scope.webgpu_object_handle(pipeline);
-                        let domain = crate::webgpu::pipeline::GpuComputePipeline::new(
-                            client,
-                            device,
-                            next_object,
-                            handle,
-                            label,
-                        );
-                        let object = crate::webidl::bindings::create_interface_instance::<
-                            Types,
-                            crate::webgpu::pipeline::GpuComputePipeline,
-                        >(domain, ec)?;
-                        resolvers.resolve(Types::value_from_object(object), ec)?;
-                    }
-                    ipc_messages::webgpu::ComputePipelineResult::ValidationError(error) => {
-                        let reason = if error.kind == ipc_messages::webgpu::GpuErrorKind::Validation
-                        {
-                            String::from("validation")
-                        } else {
-                            String::from("internal")
-                        };
-                        let pipeline_error = crate::webidl::bindings::create_interface_instance::<
-                            Types,
-                            crate::webgpu::error::GpuPipelineError,
-                        >(
-                            crate::webgpu::error::GpuPipelineError::new(error.message, reason),
-                            ec,
-                        )?;
-                        resolvers.reject(Types::value_from_object(pipeline_error), ec)?;
-                    }
-                    ipc_messages::webgpu::ComputePipelineResult::Lost => {
-                        let reason = crate::webgpu::error::abort_error(ec);
-                        resolvers.reject(reason, ec)?;
-                    }
-                }
+                GpuComputePipeline::resolve_create_compute_pipeline(
+                    client,
+                    *device,
+                    *pipeline,
+                    Rc::clone(next_object),
+                    label.clone(),
+                    result,
+                    resolvers.clone(),
+                    ec,
+                )?;
+            }
+            WebGpuReplyBody::RenderPipeline { request, result } => {
+                let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
+                    return Ok(());
+                };
+                let WebGpuPending::RenderPipeline {
+                    pipeline,
+                    device,
+                    label,
+                    next_object,
+                    resolvers,
+                    ..
+                } = &pending
+                else {
+                    return Ok(());
+                };
+                GpuRenderPipeline::resolve_create_render_pipeline(
+                    client,
+                    *device,
+                    *pipeline,
+                    Rc::clone(next_object),
+                    label.clone(),
+                    result,
+                    resolvers.clone(),
+                    ec,
+                )?;
             }
             WebGpuReplyBody::DeviceLost {
                 device,
                 reason,
                 message,
             } => {
-                settle_lost_device_replies(global_scope, device, reason, message, ec)?;
-            }
-            WebGpuReplyBody::RenderPipeline { request, result } => {
-                let Some(WebGpuPending::RenderPipeline {
-                    pipeline,
-                    device,
-                    label,
-                    next_object,
-                    resolvers,
-                    ..
-                }) = global_scope.take_webgpu_pending(request, ec)
-                else {
-                    return Ok(());
-                };
-                match result {
-                    ipc_messages::webgpu::RenderPipelineResult::Created => {
-                        let handle = global_scope.webgpu_object_handle(pipeline);
-                        let domain = crate::webgpu::pipeline::GpuRenderPipeline::new(
-                            client,
-                            device,
-                            next_object,
-                            handle,
-                            label,
-                        );
-                        let object = crate::webidl::bindings::create_interface_instance::<
-                            Types,
-                            crate::webgpu::pipeline::GpuRenderPipeline,
-                        >(domain, ec)?;
-                        resolvers.resolve(Types::value_from_object(object), ec)?;
-                    }
-                    ipc_messages::webgpu::RenderPipelineResult::ValidationError(error) => {
-                        let reason = if error.kind == ipc_messages::webgpu::GpuErrorKind::Validation
-                        {
-                            String::from("validation")
-                        } else {
-                            String::from("internal")
-                        };
-                        let pipeline_error = crate::webidl::bindings::create_interface_instance::<
-                            Types,
-                            crate::webgpu::error::GpuPipelineError,
-                        >(
-                            crate::webgpu::error::GpuPipelineError::new(error.message, reason),
-                            ec,
-                        )?;
-                        resolvers.reject(Types::value_from_object(pipeline_error), ec)?;
-                    }
-                    ipc_messages::webgpu::RenderPipelineResult::Lost => {
-                        let reason = crate::webgpu::error::abort_error(ec);
-                        resolvers.reject(reason, ec)?;
-                    }
-                }
+                GpuDevice::resolve_lost_device(global_scope, device, reason, message, ec)?;
             }
         }
         Ok(())
     })
-}
-
-fn create_gpu_device_object(
-    domain: crate::webgpu::device::GpuDevice,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<JsObject, Types> {
-    crate::webidl::bindings::create_interface_instance::<Types, crate::webgpu::device::GpuDevice>(
-        domain, ec,
-    )
-}
-
-/// Settle all pending promises for a device when it is lost.
-pub(crate) fn settle_lost_device_replies(
-    global_scope: &GlobalScope,
-    device: ObjectId,
-    reason: DeviceLostReason,
-    message: String,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<(), Types> {
-    let pending = global_scope.take_webgpu_pending_for_device(device, ec);
-    for entry in pending {
-        match entry {
-            WebGpuPending::Map {
-                state,
-                resolvers,
-                request,
-                ..
-            } => {
-                let current = {
-                    let state = state.borrow();
-                    state.pending_map == Some(request)
-                };
-                if current {
-                    let mut state = state.borrow_mut();
-                    state.pending_map = None;
-                    state.map_state = crate::webgpu::buffer::MapState::Unmapped;
-                    state.mapping = None;
-                }
-                let abort = crate::webgpu::error::abort_error(ec);
-                resolvers.reject(abort, ec)?;
-            }
-            WebGpuPending::WorkDone { resolvers, .. } => {
-                resolvers.resolve(ec.value_undefined(), ec)?;
-            }
-            WebGpuPending::ErrorScope { resolvers, .. } => {
-                resolvers.resolve(ec.value_null(), ec)?;
-            }
-            WebGpuPending::ComputePipeline { resolvers, .. }
-            | WebGpuPending::RenderPipeline { resolvers, .. } => {
-                let abort = crate::webgpu::error::abort_error(ec);
-                resolvers.reject(abort, ec)?;
-            }
-            WebGpuPending::Adapter { .. }
-            | WebGpuPending::Device { .. }
-            | WebGpuPending::CompilationInfo { .. } => {}
-        }
-    }
-    if let Some(device_domain) = crate::webgpu::device::device_platform_object(ec, device)
-        && let Some(resolvers) = device_domain.take_lost_resolvers(ec)
-    {
-        let intrinsics = ec.realm_intrinsics(&ec.current_realm());
-        let object = ec.create_plain_object(Some(&intrinsics.object_prototype));
-        let reason_string = match reason {
-            DeviceLostReason::Destroyed => "destroyed",
-            DeviceLostReason::Unknown => "unknown",
-        };
-        let reason_key = ec.property_key_from_str("reason");
-        let reason_value = ec.value_from_string(ec.js_string_from_str(reason_string));
-        ec.create_data_property(object.clone(), reason_key, reason_value)?;
-        let message_key = ec.property_key_from_str("message");
-        let message_value = ec.value_from_string(ec.js_string_from_str(&message));
-        ec.create_data_property(object.clone(), message_key, message_value)?;
-        resolvers.resolve(Types::value_from_object(object), ec)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn drain_collected(ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
@@ -447,7 +293,7 @@ pub(crate) fn drain_collected(ec: &mut dyn ExecutionContext<Types>) -> Completio
 }
 
 pub(crate) fn flush_if_needed(ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
-    if crate::webgpu::canvas::has_current_canvas_texture(ec) {
+    if has_current_canvas_texture(ec) {
         return Ok(());
     }
     with_global_scope(ec, |global_scope, _ec| {

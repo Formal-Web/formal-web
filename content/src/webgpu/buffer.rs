@@ -367,7 +367,7 @@ pub(crate) fn unmap_shared(
         } else {
             None
         };
-        ec.detach_array_buffer(view.array_buffer, key)?;
+        ec.detach_array_buffer(view.array_buffer.clone(), key)?;
     }
     // Step 5: Let bufferUpdate be null. If this.[[mapping]].mode contains WRITE:
     let buffer_update = if mapping.mode_flags & 0x2 != 0 {
@@ -426,11 +426,14 @@ fn reject_pending_map(
     ec: &mut dyn ExecutionContext<Types>,
     request: RequestId,
 ) -> Completion<(), Types> {
-    let Some(WebGpuPending::Map { resolvers, .. }) = take_pending(ec, request)? else {
+    let Some(pending) = take_pending(ec, request)? else {
+        return Ok(());
+    };
+    let WebGpuPending::Map { resolvers, .. } = &pending else {
         return Ok(());
     };
     let reason = abort_error(ec);
-    if let Err(reject_error) = resolvers.reject(reason, ec) {
+    if let Err(reject_error) = resolvers.clone().reject(reason, ec) {
         log::error!(
             "failed to reject cancelled map promise: {}",
             reject_error.display()
@@ -439,10 +442,9 @@ fn reject_pending_map(
     Ok(())
 }
 
-/// Handle the backend's map reply: update the buffer state, settle the map
-/// promise, or drop a stale reply.
+/// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
 pub(crate) fn handle_map_reply(
-    pending: WebGpuPending,
+    pending: &WebGpuPending,
     result: MapResult,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
@@ -458,11 +460,20 @@ pub(crate) fn handle_map_reply(
     else {
         return Ok(());
     };
+    let request = *request;
+    let mode_flags = *mode_flags;
+    let offset = *offset;
+    let size = *size;
+    let state = Rc::clone(state);
+    let resolvers = resolvers.clone();
     let _ = device;
     let current = { state.borrow().pending_map == Some(request) };
     if !current {
         return Ok(());
     }
+    // Content timeline resolution steps: on success update the mapping state
+    // and resolve promise with undefined; on failure reject with AbortError
+    // or OperationError. A stale reply is dropped.
     match result {
         MapResult::Mapped { bytes } => {
             let data = if mode_flags & 0x1 != 0 {

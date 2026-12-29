@@ -1,15 +1,17 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ipc_messages::webgpu::{Call, ClientId, ObjectId, QueryType};
+use ipc_messages::webgpu::{Call, ClientId, ObjectId};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
+use wgpu_types::{QuerySetDescriptor, QueryType};
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::send_call;
+use crate::webidl::bindings::create_interface_instance;
 
 type JsObject = <Types as JsTypes>::JsObject;
 
@@ -45,7 +47,7 @@ impl GpuQuerySet {
         client: ClientId,
         device: ObjectId,
         handle: ObjectHandle,
-        descriptor: &ipc_messages::webgpu::QuerySetDescriptorData,
+        descriptor: &QuerySetDescriptor<String>,
     ) -> Self {
         Self {
             client,
@@ -99,7 +101,7 @@ impl GpuQuerySet {
         client: ClientId,
         device: ObjectId,
         next_object: &Rc<Cell<usize>>,
-        descriptor: ipc_messages::webgpu::QuerySetDescriptorData,
+        descriptor: QuerySetDescriptor<String>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsObject, Types> {
         let id = ObjectId(next_object.get());
@@ -117,6 +119,6 @@ impl GpuQuerySet {
             },
         )?;
         let query_set = GpuQuerySet::new(client, device, handle, &descriptor);
-        crate::webidl::bindings::create_interface_instance::<Types, GpuQuerySet>(query_set, ec)
+        create_interface_instance::<Types, GpuQuerySet>(query_set, ec)
     }
 }

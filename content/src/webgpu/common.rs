@@ -1,8 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// The `GPUObjectBase` mixin shared by WebGPU platform objects.
-///
 /// <https://www.w3.org/TR/webgpu/#gpuobjectbase>
 pub(crate) trait GpuObjectBase {
     fn label(&self) -> &Rc<RefCell<String>>;

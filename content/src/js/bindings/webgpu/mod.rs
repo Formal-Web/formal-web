@@ -6,25 +6,25 @@ use std::num::NonZeroU64;
 
 use ipc_messages::webgpu::{
     AdapterOptions, BindGroupDescriptor, BindGroupEntryDescriptor, BindGroupLayoutDescriptor,
-    BindGroupResourceDescriptor, BufferDescriptor, CanvasAlphaMode, ColorAttachmentData,
-    ComputePipelineDescriptor, DepthStencilAttachmentData, DeviceDescriptor, ErrorFilter,
-    FragmentStateData, ObjectId, PipelineLayoutDescriptor, PowerPreference, QuerySetDescriptorData,
-    QueryType, RenderLoadOp, RenderPassDescriptorData, RenderPipelineDescriptor, RenderStoreOp,
-    RequestedLimit, SamplerDescriptorData, ShaderModuleDescriptor, TexelCopyBufferInfoData,
-    TexelCopyTextureInfoData, TextureDescriptorData, TextureViewDescriptorData,
-    VertexBufferLayoutData, VertexStateData, address_mode_by_name, blend_factor_by_name,
-    blend_operation_by_name, compare_function_by_name, filter_mode_by_name,
-    mipmap_filter_mode_by_name, sampler_border_color_by_name, texture_format_by_name,
-    vertex_format_by_name,
+    BindGroupResourceDescriptor, CanvasAlphaMode, ColorAttachmentData, ComputePipelineDescriptor,
+    DepthStencilAttachmentData, ErrorFilter, FragmentStateData, ObjectId, PipelineLayoutDescriptor,
+    PowerPreference, RenderLoadOp, RenderPassDescriptorData, RenderPassTimestampWritesData,
+    RenderPipelineDescriptor, RenderStoreOp, ShaderModuleDescriptor, VertexBufferLayoutData,
+    VertexStateData, address_mode_by_name, blend_factor_by_name, blend_operation_by_name,
+    compare_function_by_name, feature_by_name, filter_mode_by_name, mipmap_filter_mode_by_name,
+    texture_format_by_name, vertex_format_by_name,
 };
 use js_engine::{Completion, ExecutionContext, JsTypes};
 use wgpu_types::{
-    BindGroupLayoutEntry, BindingType, BlendComponent, BlendState, BufferBindingType, BufferUsages,
-    ColorTargetState, ColorWrites, CompareFunction, DepthBiasState, DepthStencilState, Extent3d,
-    Features, IndexFormat, MultisampleState, PrimitiveState, PrimitiveTopology, SamplerBindingType,
-    ShaderStages, StencilFaceState, StencilState, StorageTextureAccess, TextureAspect,
-    TextureDimension, TextureSampleType, TextureUsages, TextureViewDimension, VertexAttribute,
-    VertexFormat, VertexStepMode,
+    BindGroupLayoutEntry, BindingType, BlendComponent, BlendState, BufferBindingType,
+    BufferDescriptor, BufferUsages, ColorTargetState, ColorWrites, CompareFunction, DepthBiasState,
+    DepthStencilState, Extent3d, Face, Features, FrontFace, IndexFormat, MultisampleState,
+    Origin3d, PolygonMode, PrimitiveState, PrimitiveTopology, QuerySetDescriptor, QueryType,
+    SamplerBindingType, SamplerDescriptor, ShaderStages, StencilFaceState, StencilOperation,
+    StencilState, StorageTextureAccess, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureSampleType,
+    TextureUsages, TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexFormat,
+    VertexStepMode,
 };
 
 use crate::html::event_handler::{
@@ -32,18 +32,22 @@ use crate::html::event_handler::{
 };
 use crate::js::Types;
 use crate::js::downcast::event_target_from_js_object;
+use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::adapter::{
-    GpuAdapter, GpuAdapterInfo, GpuSupportedFeatures, GpuSupportedLimits, WgslLanguageFeatures,
+    DeviceDescriptor, GpuAdapter, GpuAdapterInfo, GpuSupportedFeatures, GpuSupportedLimits,
+    WgslLanguageFeatures,
 };
 use crate::webgpu::bind_group::GpuBindGroup;
 use crate::webgpu::buffer::GpuBuffer;
-use crate::webgpu::canvas::{CanvasConfiguration, GpuCanvasContext, canvas_object};
+use crate::webgpu::canvas::{
+    CanvasConfiguration, GpuCanvasContext, canvas_object, is_supported_canvas_format,
+};
 use crate::webgpu::command_encoder::{
     ComputePassDescriptor, ComputePassTimestampWrites, GpuCommandBuffer, GpuCommandEncoder,
     GpuComputePassEncoder, GpuRenderPassEncoder,
 };
 use crate::webgpu::common::{GpuObjectBase, label_value, set_label_value};
-use crate::webgpu::device::GpuDevice;
+use crate::webgpu::device::{GpuBufferDescriptor, GpuDevice};
 use crate::webgpu::error::{
     GpuError, GpuInternalError, GpuOutOfMemoryError, GpuPipelineError, GpuUncapturedErrorEvent,
     GpuValidationError,
@@ -57,7 +61,7 @@ use crate::webgpu::queue::GpuQueue;
 use crate::webgpu::render_bundle::{GpuRenderBundle, GpuRenderBundleEncoder};
 use crate::webgpu::sampler::GpuSampler;
 use crate::webgpu::shader_module::{GpuCompilationInfo, GpuCompilationMessage, GpuShaderModule};
-use crate::webgpu::texture::{GpuTexture, GpuTextureView};
+use crate::webgpu::texture::{GpuTexture, GpuTextureDescriptor, GpuTextureView};
 use crate::webidl::bindings::{
     AttributeDef, ConstantDef, InterfaceDefinition, OperationDef, WebIdlInterface, WebIdlNamespace,
     create_interface_instance, register_namespace_spec,
@@ -66,9 +70,9 @@ use crate::webidl::dictionary::{DictionaryAccess, convert_js_to_dictionary};
 use crate::webidl::{
     AllowSharedBufferSource, ExceptionBehavior, callback_function_value,
     convert_js_to_allow_shared_buffer_source, convert_js_to_clamped_unsigned_short,
-    convert_js_to_enumeration, convert_js_to_sequence, convert_js_to_unsigned_long_long,
-    convert_js_to_usv_string, enforce_range_unsigned_long, invoke_callback_function,
-    nullable_value,
+    convert_js_to_enumeration, convert_js_to_record, convert_js_to_sequence,
+    convert_js_to_unsigned_long_long, convert_js_to_usv_string, enforce_range_unsigned_long,
+    invoke_callback_function, nullable_value,
 };
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -331,7 +335,7 @@ fn convert_device_descriptor(
             if name == "core-features-and-limits" {
                 continue;
             }
-            let feature = ipc_messages::webgpu::feature_by_name(&name).ok_or_else(|| {
+            let feature = feature_by_name(&name).ok_or_else(|| {
                 ec.new_type_error(&format!("{name} is not a valid GPUFeatureName"))
             })?;
             required_features |= feature;
@@ -339,7 +343,7 @@ fn convert_device_descriptor(
     }
     let mut required_limits = Vec::new();
     if let Some(limits_value) = dict.get_member("requiredLimits", ec)? {
-        let entries = crate::webidl::convert_js_to_record(
+        let entries = convert_js_to_record(
             limits_value,
             ec,
             |key, ec| ec.to_rust_string(key),
@@ -353,7 +357,7 @@ fn convert_device_descriptor(
         )?;
         for (name, value) in entries {
             if let Some(value) = value {
-                required_limits.push(RequestedLimit { name, value });
+                required_limits.push((name, value));
             }
         }
     }
@@ -367,7 +371,7 @@ fn convert_device_descriptor(
 fn convert_buffer_descriptor(
     value: Option<&JsValue>,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<BufferDescriptor, Types> {
+) -> Completion<GpuBufferDescriptor, Types> {
     let dict = dictionary(value, ec)?;
     let label = member_string(&dict, "label", "", ec)?;
     let size = required_u64(&dict, "size", ec)?;
@@ -383,11 +387,13 @@ fn convert_buffer_descriptor(
         || (usage_bits & map_read != 0 && usage_bits & !(copy_dst | map_read) != 0)
         || (usage_bits & map_write != 0 && usage_bits & !(copy_src | map_write) != 0);
     let mapped_at_creation = member_bool(&dict, "mappedAtCreation", false, ec)?;
-    Ok(BufferDescriptor {
-        label,
-        size,
-        usage: BufferUsages::from_bits_truncate(usage_bits),
-        mapped_at_creation,
+    Ok(GpuBufferDescriptor {
+        descriptor: BufferDescriptor {
+            label,
+            size,
+            usage: BufferUsages::from_bits_truncate(usage_bits),
+            mapped_at_creation,
+        },
         invalid_usage,
     })
 }
@@ -410,7 +416,7 @@ fn convert_pipeline_constants(
     let Some(constants_value) = dict.get_member("constants", ec)? else {
         return Ok(Vec::new());
     };
-    crate::webidl::convert_js_to_record(
+    convert_js_to_record(
         constants_value,
         ec,
         |key, ec| ec.to_rust_string(key),
@@ -599,9 +605,9 @@ fn convert_extent3d(
 fn convert_origin3d(
     value: Option<&JsValue>,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<wgpu_types::Origin3d, Types> {
+) -> Completion<Origin3d, Types> {
     let Some(value) = value else {
-        return Ok(wgpu_types::Origin3d::ZERO);
+        return Ok(Origin3d::ZERO);
     };
     if let Some(object) = Types::value_as_object(value) {
         let length_key = ec.property_key_from_str("length");
@@ -610,7 +616,7 @@ fn convert_origin3d(
             let numbers = convert_js_to_sequence(value.clone(), ec, |item, ec| {
                 convert_js_to_unsigned_long(&item, ec)
             })?;
-            return Ok(wgpu_types::Origin3d {
+            return Ok(Origin3d {
                 x: numbers.first().copied().unwrap_or(0),
                 y: numbers.get(1).copied().unwrap_or(0),
                 z: numbers.get(2).copied().unwrap_or(0),
@@ -630,7 +636,7 @@ fn convert_origin3d(
         Some(v) => enforce_range_unsigned_long(&v, ec)?,
         None => 0,
     };
-    Ok(wgpu_types::Origin3d { x, y, z })
+    Ok(Origin3d { x, y, z })
 }
 
 use crate::webidl::enforce_range_unsigned_long as convert_js_to_unsigned_long;
@@ -638,7 +644,7 @@ use crate::webidl::enforce_range_unsigned_long as convert_js_to_unsigned_long;
 fn convert_texture_descriptor(
     value: Option<&JsValue>,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<TextureDescriptorData, Types> {
+) -> Completion<GpuTextureDescriptor, Types> {
     let dict = dictionary(value, ec)?;
     let label = member_string(&dict, "label", "", ec)?;
     let size_value = required_member(&dict, "size", ec)?;
@@ -683,15 +689,17 @@ fn convert_texture_descriptor(
             view_formats.push(format);
         }
     }
-    Ok(TextureDescriptorData {
-        label,
-        size,
-        mip_level_count,
-        sample_count,
-        dimension,
-        format,
-        usage: TextureUsages::from_bits_truncate(usage_bits),
-        view_formats,
+    Ok(GpuTextureDescriptor {
+        descriptor: TextureDescriptor {
+            label,
+            size,
+            mip_level_count,
+            sample_count,
+            dimension,
+            format,
+            usage: TextureUsages::from_bits_truncate(usage_bits),
+            view_formats,
+        },
         invalid_usage,
     })
 }
@@ -699,7 +707,7 @@ fn convert_texture_descriptor(
 fn convert_texture_view_descriptor(
     value: Option<&JsValue>,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<TextureViewDescriptorData, Types> {
+) -> Completion<TextureViewDescriptor<String>, Types> {
     let dict = dictionary(value, ec)?;
     let label = member_string(&dict, "label", "", ec)?;
     let format = match dict.get_member("format", ec)? {
@@ -761,7 +769,7 @@ fn convert_texture_view_descriptor(
         Some(v) => Some(enforce_range_unsigned_long(&v, ec)?),
         None => None,
     };
-    Ok(TextureViewDescriptorData {
+    Ok(TextureViewDescriptor {
         label,
         format,
         dimension,
@@ -789,7 +797,7 @@ fn member_enum_string(
 fn convert_sampler_descriptor(
     value: Option<&JsValue>,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<SamplerDescriptorData, Types> {
+) -> Completion<SamplerDescriptor<String>, Types> {
     let dict = dictionary(value, ec)?;
     let label = member_string(&dict, "label", "", ec)?;
     let parse_address = |name: &str, default: &str, ec: &mut dyn ExecutionContext<Types>| {
@@ -829,23 +837,7 @@ fn convert_sampler_descriptor(
         Some(v) => convert_js_to_clamped_unsigned_short(&v, ec)?,
         None => 1,
     };
-    let border_color = match dict.get_member("borderColor", ec)? {
-        Some(v) => {
-            let name = ec.to_rust_string(v)?;
-            let mapped = match name.as_str() {
-                "transparent-black" => "TransparentBlack",
-                "opaque-black" => "OpaqueBlack",
-                "opaque-white" => "OpaqueWhite",
-                _ => return Err(ec.new_type_error("invalid borderColor")),
-            };
-            Some(
-                sampler_border_color_by_name(mapped)
-                    .ok_or_else(|| ec.new_type_error("invalid borderColor"))?,
-            )
-        }
-        None => None,
-    };
-    Ok(SamplerDescriptorData {
+    Ok(SamplerDescriptor {
         label,
         address_mode_u,
         address_mode_v,
@@ -856,8 +848,8 @@ fn convert_sampler_descriptor(
         lod_min_clamp,
         lod_max_clamp,
         compare,
-        max_anisotropy,
-        border_color,
+        anisotropy_clamp: max_anisotropy,
+        border_color: None,
     })
 }
 
@@ -895,7 +887,7 @@ fn parse_stencil_face(
     let parse_op = |name: &str,
                     default: &str,
                     ec: &mut dyn ExecutionContext<Types>|
-     -> Completion<wgpu_types::StencilOperation, Types> {
+     -> Completion<StencilOperation, Types> {
         let name_value = member_enum_string(&dict, name, default, ec)?;
         let normalized = match name_value.as_str() {
             "keep" => "Keep",
@@ -1263,20 +1255,20 @@ fn convert_render_pipeline_descriptor(
                 Some(v) => {
                     let name = ec.to_rust_string(v)?;
                     match name.as_str() {
-                        "ccw" => wgpu_types::FrontFace::Ccw,
-                        "cw" => wgpu_types::FrontFace::Cw,
+                        "ccw" => FrontFace::Ccw,
+                        "cw" => FrontFace::Cw,
                         _ => return Err(ec.new_type_error("invalid GPUFrontFace")),
                     }
                 }
-                None => wgpu_types::FrontFace::Ccw,
+                None => FrontFace::Ccw,
             };
             let cull_mode = match primitive_dict.get_member("cullMode", ec)? {
                 Some(v) => {
                     let name = ec.to_rust_string(v)?;
                     match name.as_str() {
                         "none" => None,
-                        "front" => Some(wgpu_types::Face::Front),
-                        "back" => Some(wgpu_types::Face::Back),
+                        "front" => Some(Face::Front),
+                        "back" => Some(Face::Back),
                         _ => return Err(ec.new_type_error("invalid GPUCullMode")),
                     }
                 }
@@ -1289,7 +1281,7 @@ fn convert_render_pipeline_descriptor(
                 front_face,
                 cull_mode,
                 unclipped_depth,
-                polygon_mode: wgpu_types::PolygonMode::Fill,
+                polygon_mode: PolygonMode::Fill,
                 conservative: false,
             }
         }
@@ -1382,10 +1374,6 @@ fn convert_render_pipeline_descriptor(
         }
         _ => MultisampleState::default(),
     };
-    let multiview = match dict.get_member("multiview", ec)? {
-        Some(v) if !Types::value_is_undefined(&v) => Some(enforce_range_unsigned_long(&v, ec)?),
-        _ => None,
-    };
     Ok(RenderPipelineDescriptor {
         label,
         layout,
@@ -1399,7 +1387,6 @@ fn convert_render_pipeline_descriptor(
         primitive,
         depth_stencil,
         multisample,
-        multiview,
     })
 }
 
@@ -1603,7 +1590,7 @@ fn convert_render_pass_descriptor(
                 }
                 _ => None,
             };
-            Some(ipc_messages::webgpu::RenderPassTimestampWritesData {
+            Some(RenderPassTimestampWritesData {
                 query_set,
                 beginning_of_pass_write_index: beginning,
                 end_of_pass_write_index: end,
@@ -1623,7 +1610,7 @@ fn convert_render_pass_descriptor(
 fn convert_texel_copy_texture_info(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<TexelCopyTextureInfoData, Types> {
+) -> Completion<TexelCopyTextureInfo<ObjectId>, Types> {
     let dict = convert_js_to_dictionary(value, ec)?;
     let texture_value = required_member(&dict, "texture", ec)?;
     let texture = object_id_of::<GpuTexture>(&texture_value, ec, "GPUTexture", |texture| {
@@ -1644,7 +1631,7 @@ fn convert_texel_copy_texture_info(
         }
         None => TextureAspect::All,
     };
-    Ok(TexelCopyTextureInfoData {
+    Ok(TexelCopyTextureInfo {
         texture,
         mip_level,
         origin,
@@ -1655,7 +1642,7 @@ fn convert_texel_copy_texture_info(
 fn convert_texel_copy_buffer_info(
     value: &JsValue,
     ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<TexelCopyBufferInfoData, Types> {
+) -> Completion<TexelCopyBufferInfo<ObjectId>, Types> {
     let dict = convert_js_to_dictionary(value, ec)?;
     let buffer_value = required_member(&dict, "buffer", ec)?;
     let buffer = buffer_id_from_value(&buffer_value, ec)?;
@@ -1671,9 +1658,9 @@ fn convert_texel_copy_buffer_info(
         Some(v) if !Types::value_is_undefined(&v) => Some(enforce_range_unsigned_long(&v, ec)?),
         _ => None,
     };
-    Ok(TexelCopyBufferInfoData {
+    Ok(TexelCopyBufferInfo {
         buffer,
-        layout: wgpu_types::TexelCopyBufferLayout {
+        layout: TexelCopyBufferLayout {
             offset,
             bytes_per_row,
             rows_per_image,
@@ -2020,14 +2007,14 @@ impl WebIdlInterface<Types> for GpuSupportedLimits {
 }
 
 macro_rules! limit_attribute {
-    ($def:ident, $fn_name:ident, $member:literal) => {
+    ($def:ident, $fn_name:ident, $member:literal, $method:ident) => {
         fn $fn_name(
             this: &JsValue,
             _args: &[JsValue],
             ec: &mut dyn ExecutionContext<Types>,
         ) -> Completion<JsValue, Types> {
             let limits = downcast::<GpuSupportedLimits>(this, ec, "GPUSupportedLimits")?;
-            let value = limits.value($member);
+            let value = limits.$method();
             Ok(ec.value_from_number(value as f64))
         }
         attribute!($def, $member, $fn_name);
@@ -2035,144 +2022,211 @@ macro_rules! limit_attribute {
 }
 
 fn define_limit_attributes(def: &mut InterfaceDefinition<Types>) {
-    limit_attribute!(def, get_max_texture_dimension_1d, "maxTextureDimension1D");
-    limit_attribute!(def, get_max_texture_dimension_2d, "maxTextureDimension2D");
-    limit_attribute!(def, get_max_texture_dimension_3d, "maxTextureDimension3D");
-    limit_attribute!(def, get_max_texture_array_layers, "maxTextureArrayLayers");
-    limit_attribute!(def, get_max_bind_groups, "maxBindGroups");
+    limit_attribute!(
+        def,
+        get_max_texture_dimension_1d,
+        "maxTextureDimension1D",
+        max_texture_dimension_1d
+    );
+    limit_attribute!(
+        def,
+        get_max_texture_dimension_2d,
+        "maxTextureDimension2D",
+        max_texture_dimension_2d
+    );
+    limit_attribute!(
+        def,
+        get_max_texture_dimension_3d,
+        "maxTextureDimension3D",
+        max_texture_dimension_3d
+    );
+    limit_attribute!(
+        def,
+        get_max_texture_array_layers,
+        "maxTextureArrayLayers",
+        max_texture_array_layers
+    );
+    limit_attribute!(def, get_max_bind_groups, "maxBindGroups", max_bind_groups);
     limit_attribute!(
         def,
         get_max_bind_groups_plus_vertex_buffers,
-        "maxBindGroupsPlusVertexBuffers"
+        "maxBindGroupsPlusVertexBuffers",
+        max_bind_groups_plus_vertex_buffers
+    );
+    limit_attribute!(
+        def,
+        get_max_immediate_size,
+        "maxImmediateSize",
+        max_immediate_size
     );
     limit_attribute!(
         def,
         get_max_bindings_per_bind_group,
-        "maxBindingsPerBindGroup"
+        "maxBindingsPerBindGroup",
+        max_bindings_per_bind_group
     );
     limit_attribute!(
         def,
         get_max_dynamic_uniform_buffers_per_pipeline_layout,
-        "maxDynamicUniformBuffersPerPipelineLayout"
+        "maxDynamicUniformBuffersPerPipelineLayout",
+        max_dynamic_uniform_buffers_per_pipeline_layout
     );
     limit_attribute!(
         def,
         get_max_dynamic_storage_buffers_per_pipeline_layout,
-        "maxDynamicStorageBuffersPerPipelineLayout"
+        "maxDynamicStorageBuffersPerPipelineLayout",
+        max_dynamic_storage_buffers_per_pipeline_layout
     );
     limit_attribute!(
         def,
         get_max_sampled_textures_per_shader_stage,
-        "maxSampledTexturesPerShaderStage"
+        "maxSampledTexturesPerShaderStage",
+        max_sampled_textures_per_shader_stage
     );
     limit_attribute!(
         def,
         get_max_samplers_per_shader_stage,
-        "maxSamplersPerShaderStage"
+        "maxSamplersPerShaderStage",
+        max_samplers_per_shader_stage
     );
     limit_attribute!(
         def,
         get_max_storage_buffers_per_shader_stage,
-        "maxStorageBuffersPerShaderStage"
+        "maxStorageBuffersPerShaderStage",
+        max_storage_buffers_per_shader_stage
     );
     limit_attribute!(
         def,
         get_max_storage_buffers_in_vertex_stage,
-        "maxStorageBuffersInVertexStage"
+        "maxStorageBuffersInVertexStage",
+        max_storage_buffers_in_vertex_stage
     );
     limit_attribute!(
         def,
         get_max_storage_buffers_in_fragment_stage,
-        "maxStorageBuffersInFragmentStage"
+        "maxStorageBuffersInFragmentStage",
+        max_storage_buffers_in_fragment_stage
     );
     limit_attribute!(
         def,
         get_max_storage_textures_per_shader_stage,
-        "maxStorageTexturesPerShaderStage"
+        "maxStorageTexturesPerShaderStage",
+        max_storage_textures_per_shader_stage
     );
     limit_attribute!(
         def,
         get_max_storage_textures_in_vertex_stage,
-        "maxStorageTexturesInVertexStage"
+        "maxStorageTexturesInVertexStage",
+        max_storage_textures_in_vertex_stage
     );
     limit_attribute!(
         def,
         get_max_storage_textures_in_fragment_stage,
-        "maxStorageTexturesInFragmentStage"
+        "maxStorageTexturesInFragmentStage",
+        max_storage_textures_in_fragment_stage
     );
     limit_attribute!(
         def,
         get_max_uniform_buffers_per_shader_stage,
-        "maxUniformBuffersPerShaderStage"
+        "maxUniformBuffersPerShaderStage",
+        max_uniform_buffers_per_shader_stage
     );
     limit_attribute!(
         def,
         get_max_uniform_buffer_binding_size,
-        "maxUniformBufferBindingSize"
+        "maxUniformBufferBindingSize",
+        max_uniform_buffer_binding_size
     );
     limit_attribute!(
         def,
         get_max_storage_buffer_binding_size,
-        "maxStorageBufferBindingSize"
+        "maxStorageBufferBindingSize",
+        max_storage_buffer_binding_size
     );
     limit_attribute!(
         def,
         get_min_uniform_buffer_offset_alignment,
-        "minUniformBufferOffsetAlignment"
+        "minUniformBufferOffsetAlignment",
+        min_uniform_buffer_offset_alignment
     );
     limit_attribute!(
         def,
         get_min_storage_buffer_offset_alignment,
-        "minStorageBufferOffsetAlignment"
+        "minStorageBufferOffsetAlignment",
+        min_storage_buffer_offset_alignment
     );
-    limit_attribute!(def, get_max_vertex_buffers, "maxVertexBuffers");
-    limit_attribute!(def, get_max_buffer_size, "maxBufferSize");
-    limit_attribute!(def, get_max_vertex_attributes, "maxVertexAttributes");
+    limit_attribute!(
+        def,
+        get_max_vertex_buffers,
+        "maxVertexBuffers",
+        max_vertex_buffers
+    );
+    limit_attribute!(def, get_max_buffer_size, "maxBufferSize", max_buffer_size);
+    limit_attribute!(
+        def,
+        get_max_vertex_attributes,
+        "maxVertexAttributes",
+        max_vertex_attributes
+    );
     limit_attribute!(
         def,
         get_max_vertex_buffer_array_stride,
-        "maxVertexBufferArrayStride"
+        "maxVertexBufferArrayStride",
+        max_vertex_buffer_array_stride
     );
     limit_attribute!(
         def,
         get_max_inter_stage_shader_variables,
-        "maxInterStageShaderVariables"
+        "maxInterStageShaderVariables",
+        max_inter_stage_shader_variables
     );
-    limit_attribute!(def, get_max_color_attachments, "maxColorAttachments");
+    limit_attribute!(
+        def,
+        get_max_color_attachments,
+        "maxColorAttachments",
+        max_color_attachments
+    );
     limit_attribute!(
         def,
         get_max_color_attachment_bytes_per_sample,
-        "maxColorAttachmentBytesPerSample"
+        "maxColorAttachmentBytesPerSample",
+        max_color_attachment_bytes_per_sample
     );
     limit_attribute!(
         def,
         get_max_compute_workgroup_storage_size,
-        "maxComputeWorkgroupStorageSize"
+        "maxComputeWorkgroupStorageSize",
+        max_compute_workgroup_storage_size
     );
     limit_attribute!(
         def,
         get_max_compute_invocations_per_workgroup,
-        "maxComputeInvocationsPerWorkgroup"
+        "maxComputeInvocationsPerWorkgroup",
+        max_compute_invocations_per_workgroup
     );
     limit_attribute!(
         def,
         get_max_compute_workgroup_size_x,
-        "maxComputeWorkgroupSizeX"
+        "maxComputeWorkgroupSizeX",
+        max_compute_workgroup_size_x
     );
     limit_attribute!(
         def,
         get_max_compute_workgroup_size_y,
-        "maxComputeWorkgroupSizeY"
+        "maxComputeWorkgroupSizeY",
+        max_compute_workgroup_size_y
     );
     limit_attribute!(
         def,
         get_max_compute_workgroup_size_z,
-        "maxComputeWorkgroupSizeZ"
+        "maxComputeWorkgroupSizeZ",
+        max_compute_workgroup_size_z
     );
     limit_attribute!(
         def,
         get_max_compute_workgroups_per_dimension,
-        "maxComputeWorkgroupsPerDimension"
+        "maxComputeWorkgroupsPerDimension",
+        max_compute_workgroups_per_dimension
     );
 }
 
@@ -2494,7 +2548,7 @@ fn device_create_query_set(
     let count_value = required_member(&dict, "count", ec)?;
     let count = enforce_range_unsigned_long(&count_value, ec)?;
     Ok(Types::value_from_object(device.create_query_set(
-        QuerySetDescriptorData { label, ty, count },
+        QuerySetDescriptor { label, ty, count },
         ec,
     )?))
 }
@@ -2623,7 +2677,7 @@ fn get_query_set_type(
     let query_set = downcast::<GpuQuerySet>(this, ec, "GPUQuerySet")?;
     let name = match query_set.ty() {
         QueryType::Occlusion => "occlusion",
-        QueryType::Timestamp => "timestamp",
+        _ => "timestamp",
     };
     Ok(string_value(ec, name))
 }
@@ -3027,7 +3081,7 @@ fn queue_write_texture(
         .cloned()
         .ok_or_else(|| ec.new_type_error("writeTexture requires dataLayout"))?;
     let layout_dict = convert_js_to_dictionary(&layout_value, ec)?;
-    let layout = wgpu_types::TexelCopyBufferLayout {
+    let layout = TexelCopyBufferLayout {
         offset: match layout_dict.get_member("offset", ec)? {
             Some(v) => convert_js_to_unsigned_long_long(&v, ec)?,
             None => 0,
@@ -4145,7 +4199,7 @@ fn canvas_context_configure(
     let format = texture_format_by_name(&format_name).ok_or_else(|| {
         ec.new_type_error(&format!("{format_name} is not a valid GPUTextureFormat"))
     })?;
-    if !crate::webgpu::canvas::is_supported_canvas_format(format) {
+    if !is_supported_canvas_format(format) {
         return Err(ec.new_type_error(&format!("{format_name} is not a supported canvas format")));
     }
     let alpha_mode = match member_enum_string(&dict, "alphaMode", "opaque", ec)?.as_str() {
@@ -4198,7 +4252,7 @@ fn canvas_context_get_configuration(
     let Some(configuration) = context.configuration() else {
         return Ok(ec.value_null());
     };
-    let device_object = crate::js::platform_objects::with_global_scope(ec, |global_scope, ec| {
+    let device_object = with_global_scope(ec, |global_scope, ec| {
         Ok(global_scope.webgpu_device_object(configuration.device, ec))
     })?;
     let dict = ec.create_plain_object(None);
@@ -4523,16 +4577,6 @@ fn bundle_finish(
 
 // ── Errors ────────────────────────────────────────────────────────────────
 
-fn error_message<T: Clone + 'static>(
-    this: &JsValue,
-    ec: &mut dyn ExecutionContext<Types>,
-    _name: &str,
-    message: impl FnOnce(&T) -> String,
-) -> Completion<JsValue, Types> {
-    let error = downcast::<T>(this, ec, "GPUError")?;
-    Ok(string_value(ec, &message(&error)))
-}
-
 impl WebIdlInterface<Types> for GpuError {
     const NAME: &'static str = "GPUError";
     fn secure_context() -> bool {
@@ -4547,11 +4591,28 @@ fn get_gpu_error_message(
     _args: &[JsValue],
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
-    error_message::<GpuError>(this, ec, "GPUError", |error| error.message())
+    let object = Types::value_as_object(this)
+        .ok_or_else(|| ec.new_type_error("GPUError receiver is not an object"))?;
+    let message = ec
+        .with_object_any(&object)
+        .and_then(|data| {
+            if let Some(error) = data.downcast_ref::<GpuError>() {
+                Some(error.message())
+            } else if let Some(error) = data.downcast_ref::<GpuValidationError>() {
+                Some(error.message())
+            } else if let Some(error) = data.downcast_ref::<GpuOutOfMemoryError>() {
+                Some(error.message())
+            } else {
+                data.downcast_ref::<GpuInternalError>()
+                    .map(|error| error.message())
+            }
+        })
+        .ok_or_else(|| ec.new_type_error("receiver is not a GPUError"))?;
+    Ok(string_value(ec, &message))
 }
 
 macro_rules! error_interface {
-    ($ty:ty, $name:literal, $getter:ident) => {
+    ($ty:ty, $name:literal) => {
         impl WebIdlInterface<Types> for $ty {
             const NAME: &'static str = $name;
             fn parent_name() -> Option<&'static str> {
@@ -4574,50 +4635,14 @@ macro_rules! error_interface {
                 };
                 Ok(Self::new(message))
             }
-            fn define_members(def: &mut InterfaceDefinition<Types>) {
-                attribute!(def, "message", $getter);
-            }
+            fn define_members(_def: &mut InterfaceDefinition<Types>) {}
         }
     };
 }
 
-error_interface!(
-    GpuValidationError,
-    "GPUValidationError",
-    get_validation_error_message
-);
-error_interface!(
-    GpuOutOfMemoryError,
-    "GPUOutOfMemoryError",
-    get_out_of_memory_error_message
-);
-error_interface!(
-    GpuInternalError,
-    "GPUInternalError",
-    get_internal_error_message
-);
-
-fn get_validation_error_message(
-    this: &JsValue,
-    _args: &[JsValue],
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<JsValue, Types> {
-    error_message::<GpuValidationError>(this, ec, "GPUValidationError", |error| error.message())
-}
-fn get_out_of_memory_error_message(
-    this: &JsValue,
-    _args: &[JsValue],
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<JsValue, Types> {
-    error_message::<GpuOutOfMemoryError>(this, ec, "GPUOutOfMemoryError", |error| error.message())
-}
-fn get_internal_error_message(
-    this: &JsValue,
-    _args: &[JsValue],
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<JsValue, Types> {
-    error_message::<GpuInternalError>(this, ec, "GPUInternalError", |error| error.message())
-}
+error_interface!(GpuValidationError, "GPUValidationError");
+error_interface!(GpuOutOfMemoryError, "GPUOutOfMemoryError");
+error_interface!(GpuInternalError, "GPUInternalError");
 
 impl WebIdlInterface<Types> for GpuUncapturedErrorEvent {
     const NAME: &'static str = "GPUUncapturedErrorEvent";

@@ -254,22 +254,29 @@ impl OffscreenCanvas {
         }
     }
 
+    /// <https://www.w3.org/TR/webgpu/#canvas-getcontext>
     fn create_offscreen_webgpu_context(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuCanvasContext, Types> {
+        // Step 1: Let context be a new GPUCanvasContext.
+        // Note: the context id and document identify the canvas texture to the
+        // graphics process.
         let document_id = with_global_scope(ec, |global_scope, ec| {
             global_scope
                 .document_id()
                 .ok_or_else(|| ec.new_type_error("OffscreenCanvas has no associated document"))
         })?;
         let domain = GpuCanvasContext::new_offscreen(self.canvas_id, self.clone(), document_id, ec);
+        // Step 2: Set context.canvas to canvas.
         let object = create_interface_instance::<Types, GpuCanvasContext>(domain, ec)?;
         let context = ec
             .with_object_any(&object)
             .and_then(|data| data.downcast_ref::<GpuCanvasContext>().cloned())
             .ok_or_else(|| ec.new_type_error("GPUCanvasContext object has no platform data"))?;
+        // Step 3: Replace the drawing buffer of context.
         self.register_canvas_with_graphics(ec)?;
+        // Step 4: Return context.
         Ok(context)
     }
 

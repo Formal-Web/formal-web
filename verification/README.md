@@ -29,29 +29,36 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 ### WebGPU scope
 
 `WebGPU.tla` states the constraints of
-[asynchrony](https://www.w3.org/TR/webgpu/#asynchrony) and nothing about how
-the implementation meets them. The implementation enforces nothing on behalf of
-the model: trace validation reports whether `wgpu`, the channels and the event
-loop kept each constraint in the recorded run.
+[asynchrony](https://www.w3.org/TR/webgpu/#asynchrony),
+[invalidity](https://www.w3.org/TR/webgpu/#invalidity) and the
+[submit](https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit) resource-availability
+requirement, and nothing about how the implementation meets them. The
+implementation enforces nothing on behalf of the model: trace validation reports
+whether `wgpu`, the channels and the event loop kept each constraint in the
+recorded run.
 
 | Invariant | Constraint |
 |---|---|
 | `WorkDoneInCallOrder` | `onSubmittedWorkDone` promises of one queue settle in call order |
 | `EarlierMapsSettleBeforeWorkDone` | a `mapAsync` promise settles before a later `onSubmittedWorkDone` promise of the same device |
 | `InvalidityContagious` | on a device that is not lost, creating from or submitting an invalid or foreign object generates an error |
+| `ResourceStateCheckedAtSubmit` | on a device that is not lost, submitting a command buffer whose used buffer is unavailable or whose used texture or query set is destroyed generates an error |
 | `SettledOnce`, `AllPromisesSettled` | each traced promise settles exactly once |
 
 Content traces `MapAsync`, `OnSubmittedWorkDone` and `Settle`, the last one
 where it settles the promise, so the recorded order is the order script
-observes. Graphics traces `Create`, `Submit` and `LoseDevice`. A `Create` or
-`Submit` event is `errored` when handling the call generated a `GPUError`.
+observes. Graphics traces `Create`, `Finish`, `Submit`, `State` and
+`LoseDevice`. A `Create`, `Finish` or `Submit` event is `errored` when handling
+the call generated a `GPUError`. `Finish` carries the resources its recorded
+operations use, and `State` records a buffer becoming unavailable or available
+and a resource becoming destroyed.
 
-`Finish` and `CreateRenderBundle` are traced without the objects their recorded
-operations name, so contagion into an encoder is unchecked. Content's separate
-`ReportValidationError` calls are not attributed to a creation call. The trace
-page runs only in a window and exercises `mapAsync` with `WRITE` mode only; a
-dedicated-worker page, `READ` mode, and a submit that writes to the mapped
-buffer remain uncovered.
+`CreateRenderBundle` is traced without the objects its recorded operations
+name, so contagion into a render bundle before it is executed is unchecked.
+Content's separate `ReportValidationError` calls are not attributed to a
+creation call. The trace page runs only in a window and exercises `mapAsync`
+with `WRITE` mode only; a dedicated-worker page, `READ` mode, and a submit that
+writes to the mapped buffer remain uncovered.
 
 
 ### Navigation scope

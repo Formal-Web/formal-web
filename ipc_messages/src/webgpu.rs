@@ -391,7 +391,12 @@ pub enum RenderOp {
 /// A command-encoder operation in the wire command batch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EncoderOp {
-    ComputePass(Vec<ComputeOp>),
+    ComputePass {
+        /// The compute pass operations.
+        operations: Vec<ComputeOp>,
+        /// The timestamp query set written by the pass, if any.
+        timestamp_query_set: Option<ObjectId>,
+    },
     RenderPass {
         /// The descriptor carried by the operation.
         descriptor: RenderPassDescriptorData,

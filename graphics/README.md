@@ -410,21 +410,20 @@ An operation that completes synchronously on the WebGPU thread (pipeline
 creation in `createComputePipelineAsync` and `createRenderPipelineAsync`)
 issues its subsequent steps directly without registering a listener.
 
+Command-buffer validation runs in two stages: `handle_finish` validates the
+recording rules and captures every used buffer, texture and query set in the
+command buffer's `resources`; `handle_submit` rechecks those resources' state
+(buffer available, texture and query set not destroyed) at submit. Never reject
+a destroyed or mapped resource in `handle_finish`.
+
 ## Open risks and questions
 
-- **WebGPU destroyed buffers and textures keep their wgpu resource until release.**
-  `GPUBuffer.destroy()` and `GPUTexture.destroy()` mark the object destroyed but do
-  not call `wgpu::Buffer::destroy`/`wgpu::Texture::destroy`: wgpu rejects bind
+- **WebGPU destroyed buffers, textures and query sets keep their wgpu resource until release.**
+  `GPUBuffer.destroy()`, `GPUTexture.destroy()` and `GPUQuerySet.destroy()` mark the
+  object destroyed but do not call the wgpu destroy method: wgpu rejects bind
   groups and views that reference destroyed resources, while WebGPU keeps them
-  valid to use with the device. The wgpu allocation is freed when the object is
-  released or its client closes.
-- **WebGPU command-buffer resource validation runs at finish, not submit.**
-  `handle_finish` encodes the recorded operations immediately and rejects
-  destroyed resources there, so a destroyed buffer or texture produces a finish
-  error instead of a submit error, and map-state changes or resource destruction
-  between `finish()` and `submit()` are not revalidated. The CTS `buffer_state`,
-  `queue,buffer_mapped`, `queue,destroyed` and `texture,destroy` suites fail on
-  these cases.
+  valid to use with the device and reports their state as a submit error. The
+  wgpu allocation is freed when the object is released or its client closes.
 - **WebGPU workgroup storage limits are not enforced when overridden constants
   raise them.** Pipeline compilation does not check the computed
   `workgroupStorageUsed` against `maxComputeWorkgroupStorageSize` when overrides

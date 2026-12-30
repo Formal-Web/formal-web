@@ -1,9 +1,13 @@
 ---------------------------- MODULE WebGPUTrace ----------------------------
 EXTENDS Naturals, Sequences, WebGPUTraceData
 
-VARIABLES calls, settles, owners, invalid, lost, acceptedInvalid, trace_index
+VARIABLES calls, settles, owners, invalid, lost, acceptedInvalid,
+          dependencies, unusable, destroyed, acceptedUnusable, commandBuffers,
+          trace_index
 
-modelVars == <<calls, settles, owners, invalid, lost, acceptedInvalid>>
+modelVars == <<calls, settles, owners, invalid, lost, acceptedInvalid,
+               dependencies, unusable, destroyed, acceptedUnusable,
+               commandBuffers>>
 
 Base == INSTANCE WebGPU WITH Promises <- {}, Devices <- {}, Objects <- {}
 
@@ -24,6 +28,10 @@ Next ==
     \/ Step("OnSubmittedWorkDone") /\ Base!OnSubmittedWorkDone(Arg(1), Arg(2))
     \/ Step("Settle") /\ Base!Settle(Arg(1))
     \/ Step("Create") /\ Base!Create(Arg(1), Arg(2), Deps(4), Arg(3) = "errored")
+    \/ Step("Finish") /\ Base!Finish(Arg(1), Arg(2), Deps(4), Arg(3) = "errored")
+    \/ Step("State") /\ Arg(2) = "unavailable" /\ Base!SetUnavailable(Arg(1))
+    \/ Step("State") /\ Arg(2) = "available" /\ Base!SetAvailable(Arg(1))
+    \/ Step("State") /\ Arg(2) = "destroyed" /\ Base!DestroyObject(Arg(1))
     \/ Step("Submit") /\ Base!Submit(Arg(1), Deps(3), Arg(2) = "errored")
     \/ Step("LoseDevice") /\ Base!LoseDevice(Arg(1))
 
@@ -31,5 +39,6 @@ SettledOnce == Base!SettledOnce
 WorkDoneInCallOrder == Base!WorkDoneInCallOrder
 EarlierMapsSettleBeforeWorkDone == Base!EarlierMapsSettleBeforeWorkDone
 InvalidityContagious == Base!InvalidityContagious
+ResourceStateCheckedAtSubmit == Base!ResourceStateCheckedAtSubmit
 AllPromisesSettled == trace_index > Len(Trace) => Base!Called \subseteq Base!Settled
 =============================================================================

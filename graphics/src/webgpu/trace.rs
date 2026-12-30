@@ -10,6 +10,12 @@ pub(super) struct TracedOperation {
     dependencies: Vec<ObjectId>,
 }
 
+impl TracedOperation {
+    pub(super) fn set_dependencies(&mut self, dependencies: Vec<ObjectId>) {
+        self.dependencies = dependencies;
+    }
+}
+
 fn create(created: ObjectId, device: ObjectId, dependencies: Vec<ObjectId>) -> TracedOperation {
     TracedOperation {
         event: "Create",
@@ -132,7 +138,12 @@ pub(super) fn traced_operation(
             device,
             command_buffer,
             ..
-        } => create(*command_buffer, *device, Vec::new()),
+        } => TracedOperation {
+            event: "Finish",
+            created: Some(*command_buffer),
+            device: *device,
+            dependencies: Vec::new(),
+        },
         Call::CreateRenderBundle { device, bundle, .. } => create(*bundle, *device, Vec::new()),
         Call::Submit {
             queue,
@@ -185,5 +196,20 @@ pub(super) fn log_lose_device(sender: &TraceSender, client: ClientId, device: Ob
         "formal-web:graphics",
         "LoseDevice",
         vec![trace_id(client, device)],
+    );
+}
+
+pub(super) fn log_resource_state(
+    sender: &TraceSender,
+    client: ClientId,
+    resource: ObjectId,
+    state: &str,
+) {
+    log_event(
+        sender,
+        "WebGPU",
+        "formal-web:graphics",
+        "State",
+        vec![trace_id(client, resource), state.to_owned()],
     );
 }

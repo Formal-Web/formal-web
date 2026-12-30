@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use ipc_messages::webgpu::{Call, ClientId, ObjectId};
 use js_engine::gc_struct;
-use js_engine::{Completion, ExecutionContext, JsTypes};
+use js_engine::{Completion, ExecutionContext};
 use wgpu_types::{QuerySetDescriptor, QueryType};
 
 use crate::js::Types;
@@ -71,7 +71,7 @@ impl GpuQuerySet {
     }
 
     pub(crate) fn is_valid(&self) -> bool {
-        self.valid && !self.destroyed.get()
+        self.valid
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-type>

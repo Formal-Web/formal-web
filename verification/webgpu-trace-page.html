@@ -47,6 +47,111 @@ async function deviceLoss() {
   await Promise.allSettled(pending);
 }
 
+async function resourceTiming() {
+  const device = await newDevice();
+  const copyTarget = () =>
+    device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST });
+
+  // Destroyed before finish: finish succeeds, submit rejects.
+  {
+    const buffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_SRC });
+    buffer.destroy();
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(buffer, 0, copyTarget(), 0, 16);
+    device.queue.submit([encoder.finish()]);
+  }
+
+  // Destroyed after finish: finish succeeds, submit rejects.
+  {
+    const buffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_SRC });
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(buffer, 0, copyTarget(), 0, 16);
+    const commandBuffer = encoder.finish();
+    buffer.destroy();
+    device.queue.submit([commandBuffer]);
+  }
+
+  // Mapped while pending and after completion: finish succeeds, submit rejects
+  // until unmap restores the available state.
+  {
+    const buffer = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
+    });
+    const mapPromise = buffer.mapAsync(GPUMapMode.WRITE);
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(buffer, 0, copyTarget(), 0, 16);
+    const finishedWhilePending = encoder.finish();
+    await mapPromise;
+    device.queue.submit([finishedWhilePending]);
+    buffer.unmap();
+    const availableEncoder = device.createCommandEncoder();
+    availableEncoder.copyBufferToBuffer(buffer, 0, copyTarget(), 0, 16);
+    device.queue.submit([availableEncoder.finish()]);
+  }
+
+  // Mapped at creation: finish succeeds, submit rejects until unmap.
+  {
+    const buffer = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
+      mappedAtCreation: true,
+    });
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(buffer, 0, copyTarget(), 0, 16);
+    const commandBuffer = encoder.finish();
+    device.queue.submit([commandBuffer]);
+    buffer.unmap();
+  }
+
+  // Destroyed texture used by a copy: finish succeeds, submit rejects.
+  {
+    const texture = device.createTexture({
+      size: [1, 1, 1],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.COPY_SRC,
+    });
+    const buffer = copyTarget();
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer({ texture }, { buffer }, [1, 1, 1]);
+    const commandBuffer = encoder.finish();
+    texture.destroy();
+    device.queue.submit([commandBuffer]);
+  }
+
+  // Destroyed buffer referenced by a bind group: finish succeeds, submit rejects.
+  {
+    const buffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM });
+    const layout = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: {} }],
+    });
+    const bindGroup = device.createBindGroup({
+      layout,
+      entries: [{ binding: 0, resource: { buffer } }],
+    });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setBindGroup(0, bindGroup);
+    pass.end();
+    const commandBuffer = encoder.finish();
+    buffer.destroy();
+    device.queue.submit([commandBuffer]);
+  }
+
+  // Destroyed query set used by resolveQuerySet: finish succeeds, submit rejects.
+  {
+    const querySet = device.createQuerySet({ type: "occlusion", count: 1 });
+    const buffer = device.createBuffer({ size: 8, usage: GPUBufferUsage.QUERY_RESOLVE });
+    const encoder = device.createCommandEncoder();
+    encoder.resolveQuerySet(querySet, 0, 1, buffer, 0);
+    const commandBuffer = encoder.finish();
+    querySet.destroy();
+    device.queue.submit([commandBuffer]);
+  }
+
+  await device.queue.onSubmittedWorkDone();
+}
+
 async function contagiousInvalidity() {
   const device = await newDevice();
   const texture = device.createTexture({ size: [4, 4], format: "rgba8unorm", usage: 0 });
@@ -62,6 +167,7 @@ async function contagiousInvalidity() {
 
 (async () => {
   await promiseOrdering();
+  await resourceTiming();
   await contagiousInvalidity();
   await deviceLoss();
 })();

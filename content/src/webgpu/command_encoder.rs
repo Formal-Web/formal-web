@@ -5,7 +5,7 @@ use ipc_messages::webgpu::{
     Call, ClientId, ComputeOp, EncoderOp, ObjectId, RenderOp, RenderPassDescriptorData,
 };
 use js_engine::gc_struct;
-use js_engine::{Completion, ExecutionContext, JsTypes};
+use js_engine::{Completion, ExecutionContext};
 use wgpu_types::{Extent3d, IndexFormat, QueryType, TexelCopyBufferInfo, TexelCopyTextureInfo};
 
 use crate::js::Types;
@@ -40,6 +40,8 @@ pub(crate) struct ComputePassDescriptor {
 pub(crate) struct OpenComputePass {
     /// The compute commands recorded in the pass.
     pub(crate) ops: Vec<ComputeOp>,
+    /// The timestamp query set written by the pass, if any.
+    pub(crate) timestamp_query_set: Option<ObjectId>,
     /// Identifies the pass encoder that may end this pass.
     pub(crate) token: Rc<()>,
     /// The current debug group nesting depth.
@@ -210,6 +212,10 @@ impl GpuCommandEncoder {
         let device = state.device;
         let label = descriptor.label;
         let token = Rc::new(());
+        let timestamp_query_set = descriptor
+            .timestamp_writes
+            .as_ref()
+            .map(|timestamp_writes| timestamp_writes.query_set.handle.id());
         if can_open {
             if descriptor
                 .timestamp_writes
@@ -222,6 +228,7 @@ impl GpuCommandEncoder {
             }
             state.open_compute_pass = Some(OpenComputePass {
                 ops: Vec::new(),
+                timestamp_query_set,
                 token: Rc::clone(&token),
                 debug_group_depth: 0,
                 valid: true,
@@ -872,7 +879,10 @@ impl GpuComputePassEncoder {
                 .take()
                 .expect("open pass checked above");
             let valid = pass.valid && pass.debug_group_depth == 0;
-            state.operations.push(EncoderOp::ComputePass(pass.ops));
+            state.operations.push(EncoderOp::ComputePass {
+                operations: pass.ops,
+                timestamp_query_set: pass.timestamp_query_set,
+            });
             if !valid {
                 state.valid = false;
             }

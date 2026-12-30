@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use ipc_messages::webgpu::{Call, ClientId, ObjectId};
 use js_engine::gc_struct;
-use js_engine::{Completion, ExecutionContext, JsTypes};
+use js_engine::{Completion, ExecutionContext};
 use wgpu_types::{
     Extent3d, Features, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
     TextureUsages, TextureViewDescriptor,

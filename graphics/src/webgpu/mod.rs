@@ -409,6 +409,50 @@ impl ClientReply {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceUse {
+    /// A buffer whose internal state must be available at submit.
+    Buffer(ObjectId),
+    /// A texture whose destroyed flag must be false at submit.
+    Texture(ObjectId),
+    /// A query set whose destroyed flag must be false at submit.
+    QuerySet(ObjectId),
+}
+
+impl ResourceUse {
+    fn object_id(self) -> ObjectId {
+        match self {
+            Self::Buffer(id) | Self::Texture(id) | Self::QuerySet(id) => id,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CommandBufferResources {
+    /// The resources the command buffer uses, checked at submit.
+    uses: Vec<ResourceUse>,
+}
+
+impl CommandBufferResources {
+    fn record(&mut self, resource: ResourceUse) {
+        if !self.uses.contains(&resource) {
+            self.uses.push(resource);
+        }
+    }
+
+    fn record_buffer(&mut self, buffer: ObjectId) {
+        self.record(ResourceUse::Buffer(buffer));
+    }
+
+    fn record_texture(&mut self, texture: ObjectId) {
+        self.record(ResourceUse::Texture(texture));
+    }
+
+    fn record_query_set(&mut self, query_set: ObjectId) {
+        self.record(ResourceUse::QuerySet(query_set));
+    }
+}
+
 enum Resource {
     Invalid,
     Adapter(AdapterResource),
@@ -424,17 +468,28 @@ enum Resource {
     ShaderModule(ShaderModuleResource),
     BindGroupLayout(BindGroupLayoutResource),
     PipelineLayout(wgpu::PipelineLayout),
-    BindGroup(wgpu::BindGroup, Vec<ExternalTexture>),
+    BindGroup(wgpu::BindGroup, Vec<ExternalTexture>, Vec<ResourceUse>),
     ComputePipeline(wgpu::ComputePipeline),
     RenderPipeline(wgpu::RenderPipeline),
-    QuerySet(wgpu::QuerySet),
+    QuerySet(QuerySetResource),
     RenderBundle(Vec<RenderOp>),
     CommandBuffer {
         /// The backend device object id.
         device: ObjectId,
         /// The backend buffer.
         buffer: Option<wgpu::CommandBuffer>,
+        /// The resources the command buffer uses, checked at submit.
+        resources: CommandBufferResources,
     },
+}
+
+struct QuerySetResource {
+    /// The backend device object id.
+    device: ObjectId,
+    /// The backend query set.
+    query_set: wgpu::QuerySet,
+    /// Whether the resource was destroyed.
+    destroyed: bool,
 }
 
 struct ShaderModuleResource {
@@ -459,6 +514,8 @@ struct TextureResource {
 
 #[derive(Clone)]
 struct TextureViewResource {
+    /// The backend texture object id.
+    texture: ObjectId,
     /// The backend texture view.
     view: wgpu::TextureView,
     /// The texture view format.
@@ -756,7 +813,7 @@ fn handle_incoming(
         WebGpuCommand::ReleaseObjects { client, objects } => {
             if let Some(client_state) = clients.get_mut(&client) {
                 for object in objects {
-                    if let Some(Resource::BindGroup(group, external_textures)) =
+                    if let Some(Resource::BindGroup(group, external_textures, _)) =
                         client_state.objects.remove(&object)
                     {
                         drop(group);
@@ -770,12 +827,35 @@ fn handle_incoming(
                 error!("[webgpu] call for unregistered client {client:?}");
                 return;
             };
-            let traced = client_state.trace_sender.as_ref().and_then(|_| {
+            let finish_resources = match &call {
+                Call::Finish { operations, .. } => Some(collect_command_buffer_resources(
+                    &client_state.objects,
+                    operations,
+                )),
+                _ => None,
+            };
+            let mapped_at_creation_buffer = match &call {
+                Call::CreateBuffer {
+                    buffer, descriptor, ..
+                } if descriptor.mapped_at_creation => Some(*buffer),
+                _ => None,
+            };
+            let mut traced = client_state.trace_sender.as_ref().and_then(|_| {
                 trace::traced_operation(&call, |queue| match client_state.objects.get(&queue) {
                     Some(Resource::Queue { device }) => Some(*device),
                     _ => None,
                 })
             });
+            if let (Some(operation), Some(resources)) = (traced.as_mut(), finish_resources.as_ref())
+            {
+                operation.set_dependencies(
+                    resources
+                        .uses
+                        .iter()
+                        .map(|resource| resource.object_id())
+                        .collect(),
+                );
+            }
             client_state.error_generated.set(false);
             handle_call(
                 instance,
@@ -796,6 +876,9 @@ fn handle_incoming(
                     operation,
                     client_state.error_generated.get(),
                 );
+                if let Some(buffer) = mapped_at_creation_buffer {
+                    trace::log_resource_state(sender, client_state.client, buffer, "unavailable");
+                }
             }
         }
     }
@@ -1243,8 +1326,15 @@ fn handle_call(
             descriptor,
         } => handle_create_query_set(client, device, query_set, descriptor),
         Call::DestroyQuerySet { query_set } => {
-            if let Some(Resource::QuerySet(query_set)) = client.objects.remove(&query_set) {
-                query_set.destroy();
+            let destroyed = match client.objects.get_mut(&query_set) {
+                Some(Resource::QuerySet(resource)) if !resource.destroyed => {
+                    resource.destroyed = true;
+                    true
+                }
+                _ => false,
+            };
+            if destroyed {
+                trace_resource_state(client, query_set, "destroyed");
             }
         }
         Call::CreateRenderBundle {
@@ -1464,6 +1554,162 @@ fn device_state(client: &ClientState, device_id: ObjectId) -> Option<Rc<RefCell<
     }
 }
 
+fn trace_resource_state(client: &ClientState, resource: ObjectId, state: &str) {
+    if let Some(sender) = &client.trace_sender {
+        trace::log_resource_state(sender, client.client, resource, state);
+    }
+}
+
+fn collect_command_buffer_resources(
+    objects: &HashMap<ObjectId, Resource>,
+    operations: &[EncoderOp],
+) -> CommandBufferResources {
+    fn collect_bind_group(
+        objects: &HashMap<ObjectId, Resource>,
+        group: Option<ObjectId>,
+        resources: &mut CommandBufferResources,
+    ) {
+        if let Some(group_id) = group
+            && let Some(Resource::BindGroup(_, _, used_resources)) = objects.get(&group_id)
+        {
+            for resource in used_resources {
+                resources.record(*resource);
+            }
+        }
+    }
+
+    fn collect_render_ops(
+        objects: &HashMap<ObjectId, Resource>,
+        operations: &[RenderOp],
+        resources: &mut CommandBufferResources,
+    ) {
+        let mut pending: std::collections::VecDeque<RenderOp> =
+            operations.iter().cloned().collect();
+        while let Some(operation) = pending.pop_front() {
+            match operation {
+                RenderOp::ExecuteBundle(bundle_id) => {
+                    if let Some(Resource::RenderBundle(ops)) = objects.get(&bundle_id) {
+                        for op in ops.iter().rev() {
+                            pending.push_front(op.clone());
+                        }
+                    }
+                }
+                RenderOp::SetBindGroup { group, .. } => {
+                    collect_bind_group(objects, group, resources);
+                }
+                RenderOp::SetVertexBuffer {
+                    buffer: Some(buffer),
+                    ..
+                }
+                | RenderOp::DrawIndirect { buffer, .. }
+                | RenderOp::DrawIndexedIndirect { buffer, .. } => {
+                    resources.record_buffer(buffer);
+                }
+                RenderOp::SetIndexBuffer { buffer, .. } => {
+                    resources.record_buffer(buffer);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut resources = CommandBufferResources::default();
+    for operation in operations {
+        match operation {
+            EncoderOp::ComputePass {
+                operations,
+                timestamp_query_set,
+            } => {
+                if let Some(query_set) = timestamp_query_set {
+                    resources.record_query_set(*query_set);
+                }
+                for op in operations {
+                    match op {
+                        ComputeOp::SetBindGroup { group, .. } => {
+                            collect_bind_group(objects, *group, &mut resources);
+                        }
+                        ComputeOp::DispatchIndirect { buffer, .. } => {
+                            resources.record_buffer(*buffer);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            EncoderOp::RenderPass {
+                descriptor,
+                operations,
+            } => {
+                for attachment in descriptor.color_attachments.iter().flatten() {
+                    if let Some(Resource::TextureView(view)) = objects.get(&attachment.view) {
+                        resources.record_texture(view.texture);
+                    }
+                    if let Some(resolve_target) = attachment.resolve_target
+                        && let Some(Resource::TextureView(view)) = objects.get(&resolve_target)
+                    {
+                        resources.record_texture(view.texture);
+                    }
+                }
+                if let Some(attachment) = &descriptor.depth_stencil_attachment
+                    && let Some(Resource::TextureView(view)) = objects.get(&attachment.view)
+                {
+                    resources.record_texture(view.texture);
+                }
+                if let Some(query_set) = descriptor.occlusion_query_set {
+                    resources.record_query_set(query_set);
+                }
+                if let Some(timestamp_writes) = &descriptor.timestamp_writes {
+                    resources.record_query_set(timestamp_writes.query_set);
+                }
+                collect_render_ops(objects, operations, &mut resources);
+            }
+            EncoderOp::CopyBufferToBuffer {
+                source,
+                destination,
+                ..
+            } => {
+                resources.record_buffer(*source);
+                resources.record_buffer(*destination);
+            }
+            EncoderOp::CopyBufferToTexture {
+                source,
+                destination,
+                ..
+            } => {
+                resources.record_buffer(source.buffer);
+                resources.record_texture(destination.texture);
+            }
+            EncoderOp::CopyTextureToBuffer {
+                source,
+                destination,
+                ..
+            } => {
+                resources.record_texture(source.texture);
+                resources.record_buffer(destination.buffer);
+            }
+            EncoderOp::CopyTextureToTexture {
+                source,
+                destination,
+                ..
+            } => {
+                resources.record_texture(source.texture);
+                resources.record_texture(destination.texture);
+            }
+            EncoderOp::ClearBuffer { buffer, .. } => {
+                resources.record_buffer(*buffer);
+            }
+            EncoderOp::ResolveQuerySet {
+                query_set,
+                destination,
+                ..
+            } => {
+                resources.record_query_set(*query_set);
+                resources.record_buffer(*destination);
+            }
+        }
+    }
+    resources
+}
+
 fn queue_device(client: &ClientState, queue_id: ObjectId) -> Option<Rc<RefCell<DeviceState>>> {
     match client.objects.get(&queue_id) {
         Some(Resource::Queue { device }) => device_state(client, *device),
@@ -1534,17 +1780,25 @@ fn handle_destroy_buffer(client: &mut ClientState, buffer_id: ObjectId) {
         // change so queued work still observes the buffer.
         flush_device(&state);
     }
+    let mut destroyed = false;
     if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id)
         && !buffer_resource.destroyed
     {
         // Step 1 (Device timeline): Set this.[[internal state]] to "destroyed".
         buffer_resource.destroyed = true;
+        if buffer_resource.mapped || buffer_resource.current_map.is_some() {
+            buffer_resource.buffer.unmap();
+        }
         buffer_resource.mapped = false;
         buffer_resource.current_map = None;
+        destroyed = true;
         // Note: wgpu rejects bind groups referencing a destroyed buffer, while
         // WebGPU keeps a destroyed buffer valid to use with its device. The
-        // wgpu buffer stays alive until the object is released; operations
-        // that invalidate on a destroyed buffer check `destroyed` here.
+        // wgpu buffer stays alive until the object is released; submit checks
+        // `destroyed` for command buffers that use it.
+    }
+    if destroyed {
+        trace_resource_state(client, buffer_id, "destroyed");
     }
 }
 
@@ -1666,6 +1920,7 @@ fn handle_map_async(
         buffer_resource.map_size = size;
         buffer_resource.mapped = false;
     }
+    trace_resource_state(client, buffer_id, "unavailable");
     // Step 5 (Device timeline): When either of the following events occur (whichever comes first), or if either has already occurred: The device timeline becomes informed of the completion of an unspecified queue timeline point after the completion of currently-enqueued operations that use this and no later than the completion of all currently-enqueued operations (regardless of whether they use this); this.[[device]] becomes lost. Then issue the subsequent steps on the device timeline of this.[[device]].
     // Note: the wgpu map callback reports the completion through
     // BackendEvent::Map to handle_map_callback.
@@ -1741,6 +1996,9 @@ fn handle_map_callback(
             buffer_resource.current_map = None;
             buffer_resource.mapped = false;
         }
+        if !destroyed {
+            trace_resource_state(client, buffer_id, "available");
+        }
         client.reply(WebGpuReplyBody::Map {
             request,
             result: MapResult::Failed { aborted: false },
@@ -1767,6 +2025,9 @@ fn handle_map_callback(
                 {
                     buffer_resource.current_map = None;
                     buffer_resource.mapped = false;
+                }
+                if !destroyed {
+                    trace_resource_state(client, buffer_id, "available");
                 }
                 client.reply(WebGpuReplyBody::Map {
                     request,
@@ -1803,12 +2064,13 @@ fn handle_unmap(
         return;
     };
     flush_device(&state);
-    let (buffer_handle, destroyed, mapped, map_mode, map_offset, map_size) =
+    let (buffer_handle, destroyed, mapped, current_map, map_mode, map_offset, map_size) =
         match client.objects.get(&buffer_id) {
             Some(Resource::Buffer(buffer_resource)) => (
                 buffer_resource.buffer.clone(),
                 buffer_resource.destroyed,
                 buffer_resource.mapped,
+                buffer_resource.current_map,
                 buffer_resource.map_mode,
                 buffer_resource.map_offset,
                 buffer_resource.map_size,
@@ -1823,8 +2085,10 @@ fn handle_unmap(
     // content/src/webgpu/buffer.rs; bufferUpdate arrives as the shared-memory
     // bytes written below, and wgpu applies them on the queue timeline via
     // unmap().
-    if !destroyed && mapped {
-        if let Some(key) = data_shmem_key
+    let had_mapping = mapped || current_map.is_some();
+    if !destroyed && had_mapping {
+        if mapped
+            && let Some(key) = data_shmem_key
             && map_mode == Some(MapMode::Write)
         {
             let bytes = shmem_regions
@@ -1859,6 +2123,9 @@ fn handle_unmap(
     if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id) {
         buffer_resource.current_map = None;
         buffer_resource.mapped = false;
+    }
+    if !destroyed && had_mapping {
+        trace_resource_state(client, buffer_id, "available");
     }
 }
 
@@ -2389,6 +2656,7 @@ fn handle_create_bind_group(
     }
     let mut resources: Vec<OwnedBindingResource> = Vec::with_capacity(descriptor.entries.len());
     let mut external_textures: Vec<ExternalTexture> = Vec::new();
+    let mut used_resources: Vec<ResourceUse> = Vec::new();
     let mut validation_message = None;
     for entry in &descriptor.entries {
         let expects_external_texture = external_texture_bindings.contains(&entry.binding);
@@ -2418,6 +2686,7 @@ fn handle_create_bind_group(
                         *offset,
                         size.and_then(std::num::NonZeroU64::new),
                     ));
+                    used_resources.push(ResourceUse::Buffer(*buffer));
                 }
                 _ => {
                     validation_message = Some(String::from("bind group buffer is invalid"));
@@ -2438,6 +2707,7 @@ fn handle_create_bind_group(
             BindGroupResourceDescriptor::TextureView(view_id) => {
                 match client.objects.get(view_id) {
                     Some(Resource::TextureView(view)) => {
+                        used_resources.push(ResourceUse::Texture(view.texture));
                         if expects_external_texture {
                             if let Some(message) = external_texture_validation_message(view) {
                                 validation_message = Some(message);
@@ -2466,6 +2736,7 @@ fn handle_create_bind_group(
                             TextureDimension::D3 => TextureViewDimension::D3,
                         };
                         let view = TextureViewResource {
+                            texture: *texture_id,
                             view: texture
                                 .texture
                                 .create_view(&wgpu::TextureViewDescriptor::default()),
@@ -2478,6 +2749,7 @@ fn handle_create_bind_group(
                             width: texture.descriptor.size.width,
                             height: texture.descriptor.size.height,
                         };
+                        used_resources.push(ResourceUse::Texture(*texture_id));
                         if expects_external_texture {
                             if let Some(message) = external_texture_validation_message(&view) {
                                 validation_message = Some(message);
@@ -2540,15 +2812,16 @@ fn handle_create_bind_group(
     // Step 5 (Device timeline): Let bindGroup.[[usedResources]] = {}.
     // Step 6 (Device timeline): For each GPUBindGroupEntry bindingDescriptor in descriptor.entries: ...
     // Note: the layout, entries and external textures are held by the wgpu
-    // bind group; [[usedResources]] and [[prevalidatedSize]] are not modeled.
+    // bind group; [[prevalidatedSize]] is not modeled.
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(descriptor.label.as_str()),
         layout: &layout,
         entries: &entries,
     });
-    client
-        .objects
-        .insert(group_id, Resource::BindGroup(group, external_textures));
+    client.objects.insert(
+        group_id,
+        Resource::BindGroup(group, external_textures, used_resources),
+    );
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createtexture>
@@ -2609,16 +2882,20 @@ fn handle_create_texture(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gputexture-destroy>
 fn handle_destroy_texture(client: &mut ClientState, texture_id: ObjectId) {
-    let Some(Resource::Texture(texture)) = client.objects.get_mut(&texture_id) else {
-        return;
-    };
-    if !texture.destroyed {
-        // Step 1 (Device timeline): Set this.[[destroyed]] to true.
-        texture.destroyed = true;
+    let destroyed = match client.objects.get_mut(&texture_id) {
+        Some(Resource::Texture(texture)) if !texture.destroyed => {
+            // Step 1 (Device timeline): Set this.[[destroyed]] to true.
+            texture.destroyed = true;
+            true
+        }
+        _ => false,
         // Note: wgpu rejects views of a destroyed texture, while WebGPU keeps
         // a destroyed texture valid to use with its device. The wgpu texture
-        // stays alive until the object is released; operations that invalidate
-        // on a destroyed texture check `destroyed` here.
+        // stays alive until the object is released; submit checks `destroyed`
+        // for command buffers that use it.
+    };
+    if destroyed {
+        trace_resource_state(client, texture_id, "destroyed");
     }
 }
 
@@ -2716,6 +2993,7 @@ fn handle_create_texture_view(
         // Note: renderExtent is not stored; the view record keeps the texture
         // width and height.
         TextureViewResource {
+            texture: texture_id,
             view,
             format,
             aspect: descriptor.aspect,
@@ -3204,9 +3482,14 @@ fn handle_create_query_set(
         ty: descriptor.ty,
         count: descriptor.count.max(1),
     });
-    client
-        .objects
-        .insert(query_set_id, Resource::QuerySet(query_set));
+    client.objects.insert(
+        query_set_id,
+        Resource::QuerySet(QuerySetResource {
+            device: device_id,
+            query_set,
+            destroyed: false,
+        }),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3820,9 +4103,29 @@ fn handle_finish(
     // that would happen at recording time is performed here, and an error
     // generated here leaves the command buffer invalid (graphics/README.md).
     let mut encoder = device.create_command_encoder(&Default::default());
+    let mut resources = CommandBufferResources::default();
     for operation in operations {
         match operation {
-            EncoderOp::ComputePass(ops) => {
+            EncoderOp::ComputePass {
+                operations: ops,
+                timestamp_query_set,
+            } => {
+                if let Some(query_set) = timestamp_query_set {
+                    match client.objects.get(&query_set) {
+                        Some(Resource::QuerySet(_)) => resources.record_query_set(query_set),
+                        _ => dispatch_one_error(
+                            client,
+                            device_id,
+                            &state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from(
+                                    "compute pass timestamp query set is invalid",
+                                ),
+                            },
+                        ),
+                    }
+                }
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 for op in ops {
                     match op {
@@ -3849,7 +4152,12 @@ fn handle_finish(
                         } => {
                             let bind_group =
                                 group.and_then(|group_id| match client.objects.get(&group_id) {
-                                    Some(Resource::BindGroup(group, ..)) => Some(group.clone()),
+                                    Some(Resource::BindGroup(group, _, used_resources)) => {
+                                        for resource in used_resources {
+                                            resources.record(*resource);
+                                        }
+                                        Some(group.clone())
+                                    }
                                     _ => {
                                         dispatch_one_error(
                                             client,
@@ -3887,8 +4195,7 @@ fn handle_finish(
                                 );
                                 continue;
                             };
-                            if buffer_resource.destroyed
-                                || !offset.is_multiple_of(4)
+                            if !offset.is_multiple_of(4)
                                 || offset
                                     .checked_add(12)
                                     .is_none_or(|end| end > buffer_resource.size)
@@ -3906,6 +4213,7 @@ fn handle_finish(
                                 );
                                 continue;
                             }
+                            resources.record_buffer(buffer);
                             pass.dispatch_workgroups_indirect(&buffer_resource.buffer, offset);
                         }
                     }
@@ -3923,6 +4231,7 @@ fn handle_finish(
                     &mut encoder,
                     descriptor,
                     operations,
+                    &mut resources,
                 );
             }
             EncoderOp::CopyBufferToBuffer {
@@ -3933,13 +4242,13 @@ fn handle_finish(
                 size,
             } => {
                 let source_buffer = match client.objects.get(&source) {
-                    Some(Resource::Buffer(buffer_resource)) if !buffer_resource.destroyed => {
+                    Some(Resource::Buffer(buffer_resource)) => {
                         Some((buffer_resource.buffer.clone(), buffer_resource.size))
                     }
                     _ => None,
                 };
                 let destination_buffer = match client.objects.get(&destination) {
-                    Some(Resource::Buffer(buffer_resource)) if !buffer_resource.destroyed => {
+                    Some(Resource::Buffer(buffer_resource)) => {
                         Some((buffer_resource.buffer.clone(), buffer_resource.size))
                     }
                     _ => None,
@@ -3982,6 +4291,8 @@ fn handle_finish(
                     );
                     continue;
                 }
+                resources.record_buffer(source);
+                resources.record_buffer(destination);
                 encoder.copy_buffer_to_buffer(
                     &source_buffer,
                     source_offset,
@@ -3996,19 +4307,19 @@ fn handle_finish(
                 copy_size,
             } => {
                 let src_buffer = match client.objects.get(&source.buffer) {
-                    Some(Resource::Buffer(buffer_resource)) if !buffer_resource.destroyed => {
-                        Some(buffer_resource.buffer.clone())
-                    }
+                    Some(Resource::Buffer(buffer_resource)) => Some(buffer_resource.buffer.clone()),
                     _ => None,
                 };
                 let dst_texture = match client.objects.get(&destination.texture) {
-                    Some(Resource::Texture(texture_resource)) if !texture_resource.destroyed => {
+                    Some(Resource::Texture(texture_resource)) => {
                         Some(texture_resource.texture.clone())
                     }
                     _ => None,
                 };
                 match (src_buffer, dst_texture) {
                     (Some(src_buffer), Some(dst_texture)) => {
+                        resources.record_buffer(source.buffer);
+                        resources.record_texture(destination.texture);
                         encoder.copy_buffer_to_texture(
                             wgpu::TexelCopyBufferInfo {
                                 buffer: &src_buffer,
@@ -4040,19 +4351,19 @@ fn handle_finish(
                 copy_size,
             } => {
                 let src_texture = match client.objects.get(&source.texture) {
-                    Some(Resource::Texture(texture_resource)) if !texture_resource.destroyed => {
+                    Some(Resource::Texture(texture_resource)) => {
                         Some(texture_resource.texture.clone())
                     }
                     _ => None,
                 };
                 let dst_buffer = match client.objects.get(&destination.buffer) {
-                    Some(Resource::Buffer(buffer_resource)) if !buffer_resource.destroyed => {
-                        Some(buffer_resource.buffer.clone())
-                    }
+                    Some(Resource::Buffer(buffer_resource)) => Some(buffer_resource.buffer.clone()),
                     _ => None,
                 };
                 match (src_texture, dst_buffer) {
                     (Some(src_texture), Some(dst_buffer)) => {
+                        resources.record_texture(source.texture);
+                        resources.record_buffer(destination.buffer);
                         encoder.copy_texture_to_buffer(
                             wgpu::TexelCopyTextureInfo {
                                 texture: &src_texture,
@@ -4084,19 +4395,21 @@ fn handle_finish(
                 copy_size,
             } => {
                 let src_texture = match client.objects.get(&source.texture) {
-                    Some(Resource::Texture(texture_resource)) if !texture_resource.destroyed => {
+                    Some(Resource::Texture(texture_resource)) => {
                         Some(texture_resource.texture.clone())
                     }
                     _ => None,
                 };
                 let dst_texture = match client.objects.get(&destination.texture) {
-                    Some(Resource::Texture(texture_resource)) if !texture_resource.destroyed => {
+                    Some(Resource::Texture(texture_resource)) => {
                         Some(texture_resource.texture.clone())
                     }
                     _ => None,
                 };
                 match (src_texture, dst_texture) {
                     (Some(src_texture), Some(dst_texture)) => {
+                        resources.record_texture(source.texture);
+                        resources.record_texture(destination.texture);
                         encoder.copy_texture_to_texture(
                             wgpu::TexelCopyTextureInfo {
                                 texture: &src_texture,
@@ -4130,12 +4443,12 @@ fn handle_finish(
                 size,
             } => {
                 let buffer_resource = match client.objects.get(&buffer) {
-                    Some(Resource::Buffer(buffer_resource)) if !buffer_resource.destroyed => {
+                    Some(Resource::Buffer(buffer_resource)) => {
                         Some((buffer_resource.buffer.clone(), buffer_resource.size))
                     }
                     _ => None,
                 };
-                let Some((buffer, buffer_size)) = buffer_resource else {
+                let Some((buffer_handle, buffer_size)) = buffer_resource else {
                     dispatch_one_error(
                         client,
                         device_id,
@@ -4167,7 +4480,8 @@ fn handle_finish(
                     );
                     continue;
                 }
-                encoder.clear_buffer(&buffer, offset, Some(size));
+                resources.record_buffer(buffer);
+                encoder.clear_buffer(&buffer_handle, offset, Some(size));
             }
             EncoderOp::ResolveQuerySet {
                 query_set,
@@ -4176,23 +4490,25 @@ fn handle_finish(
                 destination,
                 destination_offset,
             } => {
-                let query_set = match client.objects.get(&query_set) {
-                    Some(Resource::QuerySet(set)) => Some(set.clone()),
+                let query_set_handle = match client.objects.get(&query_set) {
+                    Some(Resource::QuerySet(resource)) => Some(resource.query_set.clone()),
                     _ => None,
                 };
-                let destination = match client.objects.get(&destination) {
-                    Some(Resource::Buffer(buffer)) if !buffer.destroyed => {
-                        Some(buffer.buffer.clone())
+                let destination_handle = match client.objects.get(&destination) {
+                    Some(Resource::Buffer(buffer)) => Some(buffer.buffer.clone()),
+                    _ => None,
+                };
+                match (query_set_handle, destination_handle) {
+                    (Some(query_set_handle), Some(destination_handle)) => {
+                        resources.record_query_set(query_set);
+                        resources.record_buffer(destination);
+                        encoder.resolve_query_set(
+                            &query_set_handle,
+                            first_query..first_query.saturating_add(query_count),
+                            &destination_handle,
+                            destination_offset,
+                        )
                     }
-                    _ => None,
-                };
-                match (query_set, destination) {
-                    (Some(query_set), Some(destination)) => encoder.resolve_query_set(
-                        &query_set,
-                        first_query..first_query.saturating_add(query_count),
-                        &destination,
-                        destination_offset,
-                    ),
                     _ => dispatch_one_error(
                         client,
                         device_id,
@@ -4212,19 +4528,21 @@ fn handle_finish(
     }
     let command_buffer = encoder.finish();
     // Step 5 (Device timeline): Set commandBuffer.[[used_bind_groups]] to this.[[used_bind_groups]].
-    // Note: used_bind_groups is not tracked; the resource-availability checks
-    // of submit step 1 are not performed (graphics/README.md).
+    // Note: the resources the command buffer uses are checked for availability
+    // at submit, not here.
     client.objects.insert(
         command_buffer_id,
         Resource::CommandBuffer {
             device: device_id,
             buffer: Some(command_buffer),
+            resources,
         },
     );
 }
 
 /// Encodes the recorded render pass operations into the wgpu command encoder
 /// for step 4 of <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-finish>.
+#[allow(clippy::too_many_arguments)]
 fn handle_render_pass(
     client: &mut ClientState,
     device_id: ObjectId,
@@ -4232,6 +4550,7 @@ fn handle_render_pass(
     encoder: &mut wgpu::CommandEncoder,
     descriptor: RenderPassDescriptorData,
     operations: Vec<RenderOp>,
+    resources: &mut CommandBufferResources,
 ) {
     struct ResolvedColor {
         view: wgpu::TextureView,
@@ -4249,14 +4568,20 @@ fn handle_render_pass(
             continue;
         };
         let view = match client.objects.get(&attachment.view) {
-            Some(Resource::TextureView(view)) => Some(view.view.clone()),
+            Some(Resource::TextureView(view)) => {
+                resources.record_texture(view.texture);
+                Some(view.view.clone())
+            }
             _ => None,
         };
         let resolve_target =
             attachment
                 .resolve_target
                 .and_then(|target| match client.objects.get(&target) {
-                    Some(Resource::TextureView(view)) => Some(view.view.clone()),
+                    Some(Resource::TextureView(view)) => {
+                        resources.record_texture(view.texture);
+                        Some(view.view.clone())
+                    }
                     _ => {
                         dispatch_one_error(
                             client,
@@ -4306,6 +4631,7 @@ fn handle_render_pass(
     if let Some(attachment) = &descriptor.depth_stencil_attachment {
         match client.objects.get(&attachment.view) {
             Some(Resource::TextureView(view)) => {
+                resources.record_texture(view.texture);
                 let (has_depth, has_stencil) = match view.aspect {
                     TextureAspect::DepthOnly => (true, false),
                     TextureAspect::StencilOnly => (false, true),
@@ -4398,7 +4724,10 @@ fn handle_render_pass(
         descriptor
             .occlusion_query_set
             .and_then(|id| match client.objects.get(&id) {
-                Some(Resource::QuerySet(set)) => Some(set.clone()),
+                Some(Resource::QuerySet(resource)) => {
+                    resources.record_query_set(id);
+                    Some(resource.query_set.clone())
+                }
                 _ => {
                     dispatch_one_error(
                         client,
@@ -4416,8 +4745,22 @@ fn handle_render_pass(
         .timestamp_writes
         .as_ref()
         .and_then(|writes| match client.objects.get(&writes.query_set) {
-            Some(Resource::QuerySet(set)) => Some(set.clone()),
-            _ => None,
+            Some(Resource::QuerySet(resource)) => {
+                resources.record_query_set(writes.query_set);
+                Some(resource.query_set.clone())
+            }
+            _ => {
+                dispatch_one_error(
+                    client,
+                    device_id,
+                    state,
+                    GpuErrorData {
+                        kind: GpuErrorKind::Validation,
+                        message: String::from("render pass timestamp query set is invalid"),
+                    },
+                );
+                None
+            }
         });
     let timestamp_writes = descriptor.timestamp_writes.as_ref().and_then(|writes| {
         timestamp_query_set
@@ -4479,7 +4822,12 @@ fn handle_render_pass(
                 offsets,
             } => {
                 let bind_group = group.and_then(|group_id| match client.objects.get(&group_id) {
-                    Some(Resource::BindGroup(group, ..)) => Some(group.clone()),
+                    Some(Resource::BindGroup(group, _, used_resources)) => {
+                        for resource in used_resources {
+                            resources.record(*resource);
+                        }
+                        Some(group.clone())
+                    }
                     _ => {
                         dispatch_one_error(
                             client,
@@ -4502,9 +4850,18 @@ fn handle_render_pass(
                 size,
             } => {
                 if let Some(buffer_id) = buffer {
-                    with_buffer_slice(client, state, device_id, buffer_id, offset, size, |slice| {
-                        pass.set_vertex_buffer(slot, slice);
-                    });
+                    with_buffer_slice(
+                        client,
+                        state,
+                        device_id,
+                        buffer_id,
+                        offset,
+                        size,
+                        resources,
+                        |slice| {
+                            pass.set_vertex_buffer(slot, slice);
+                        },
+                    );
                 }
             }
             RenderOp::SetIndexBuffer {
@@ -4513,9 +4870,18 @@ fn handle_render_pass(
                 offset,
                 size,
             } => {
-                with_buffer_slice(client, state, device_id, buffer, offset, size, |slice| {
-                    pass.set_index_buffer(slice, format);
-                });
+                with_buffer_slice(
+                    client,
+                    state,
+                    device_id,
+                    buffer,
+                    offset,
+                    size,
+                    resources,
+                    |slice| {
+                        pass.set_index_buffer(slice, format);
+                    },
+                );
             }
             RenderOp::Draw {
                 vertex_count,
@@ -4543,14 +4909,14 @@ fn handle_render_pass(
             }
             RenderOp::DrawIndirect { buffer, offset } => {
                 if let Some((buffer, _)) =
-                    buffer_for_indirect(client, state, device_id, buffer, offset, 16)
+                    buffer_for_indirect(client, state, device_id, buffer, offset, 16, resources)
                 {
                     pass.draw_indirect(&buffer, offset);
                 }
             }
             RenderOp::DrawIndexedIndirect { buffer, offset } => {
                 if let Some((buffer, _)) =
-                    buffer_for_indirect(client, state, device_id, buffer, offset, 20)
+                    buffer_for_indirect(client, state, device_id, buffer, offset, 20, resources)
                 {
                     pass.draw_indexed_indirect(&buffer, offset);
                 }
@@ -4606,6 +4972,7 @@ fn depth_load_store<T: Copy>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn with_buffer_slice(
     client: &ClientState,
     state: &Rc<RefCell<DeviceState>>,
@@ -4613,6 +4980,7 @@ fn with_buffer_slice(
     buffer_id: ObjectId,
     offset: u64,
     size: Option<u64>,
+    resources: &mut CommandBufferResources,
     f: impl FnOnce(wgpu::BufferSlice<'_>),
 ) -> bool {
     let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
@@ -4627,18 +4995,6 @@ fn with_buffer_slice(
         );
         return false;
     };
-    if buffer_resource.destroyed {
-        dispatch_one_error(
-            client,
-            device_id,
-            state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("vertex/index buffer is destroyed"),
-            },
-        );
-        return false;
-    }
     let end = size
         .map(|size| offset.saturating_add(size))
         .unwrap_or(buffer_resource.size);
@@ -4659,6 +5015,7 @@ fn with_buffer_slice(
         );
         return false;
     }
+    resources.record_buffer(buffer_id);
     let buffer = buffer_resource.buffer.clone();
     f(buffer.slice(offset..end));
     true
@@ -4671,6 +5028,7 @@ fn buffer_for_indirect(
     buffer_id: ObjectId,
     offset: u64,
     size: u64,
+    resources: &mut CommandBufferResources,
 ) -> Option<(wgpu::Buffer, u64)> {
     let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
         dispatch_one_error(
@@ -4684,8 +5042,7 @@ fn buffer_for_indirect(
         );
         return None;
     };
-    if buffer_resource.destroyed
-        || !offset.is_multiple_of(4)
+    if !offset.is_multiple_of(4)
         || offset
             .checked_add(size)
             .is_none_or(|end| end > buffer_resource.size)
@@ -4701,7 +5058,35 @@ fn buffer_for_indirect(
         );
         return None;
     }
+    resources.record_buffer(buffer_id);
     Some((buffer_resource.buffer.clone(), offset))
+}
+
+fn resource_use_is_available(
+    client: &ClientState,
+    resource: ResourceUse,
+    device_id: ObjectId,
+) -> bool {
+    match resource {
+        ResourceUse::Buffer(buffer_id) => matches!(
+            client.objects.get(&buffer_id),
+            Some(Resource::Buffer(buffer))
+                if buffer.device == device_id
+                    && !buffer.destroyed
+                    && !buffer.mapped
+                    && buffer.current_map.is_none()
+        ),
+        ResourceUse::Texture(texture_id) => matches!(
+            client.objects.get(&texture_id),
+            Some(Resource::Texture(texture))
+                if texture.device == device_id && !texture.destroyed
+        ),
+        ResourceUse::QuerySet(query_set_id) => matches!(
+            client.objects.get(&query_set_id),
+            Some(Resource::QuerySet(query_set))
+                if query_set.device == device_id && !query_set.destroyed
+        ),
+    }
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
@@ -4719,42 +5104,69 @@ fn handle_submit(client: &mut ClientState, queue_id: ObjectId, command_buffers: 
         return;
     }
     // Step 1 (Device timeline): If any of the following requirements are unmet, generate a validation error, invalidate each GPUCommandBuffer in commandBuffers and return.
-    // Step 2 (Device timeline): For each commandBuffer in commandBuffers:
-    // Step 2.1 (Device timeline): Invalidate commandBuffer.
-    // Note: the requirements are checked per command buffer as it is taken:
-    // uniqueness and "valid to use with this" are checked by the resource
-    // lookup and take(), and a violation generates a validation error and
-    // skips that buffer while still holding the valid ones, instead of
-    // invalidating every buffer and returning. The [[used_bind_groups]]
-    // resource-availability requirements of step 1 are not checked here; the
-    // command buffer's resources are validated at finish() instead
-    // (graphics/README.md).
-    let mut taken = Vec::with_capacity(command_buffers.len());
-    for command_buffer_id in command_buffers {
-        match client.objects.get_mut(&command_buffer_id) {
-            Some(Resource::CommandBuffer { device, buffer }) if *device == device_id => {
-                match buffer.take() {
-                    Some(buffer) => taken.push(buffer),
-                    None => dispatch_one_error(
-                        client,
-                        device_id,
-                        &state,
-                        GpuErrorData {
-                            kind: GpuErrorKind::Validation,
-                            message: String::from("command buffer was already submitted"),
-                        },
-                    ),
+    // Note: the [[used_bind_groups]] resource-availability check covers every
+    // buffer, texture and query set the command buffer uses, evaluated against
+    // the resource state at submit.
+    let mut seen = std::collections::HashSet::new();
+    let mut validation_message = None;
+    for command_buffer_id in &command_buffers {
+        if !seen.insert(*command_buffer_id) {
+            validation_message.get_or_insert("command buffer is listed more than once");
+            continue;
+        }
+        match client.objects.get(command_buffer_id) {
+            Some(Resource::CommandBuffer {
+                device,
+                buffer,
+                resources,
+            }) if *device == device_id && buffer.is_some() => {
+                if validation_message.is_none()
+                    && resources
+                        .uses
+                        .iter()
+                        .any(|resource| !resource_use_is_available(client, *resource, device_id))
+                {
+                    validation_message = Some("command buffer resource is not available");
                 }
             }
-            _ => dispatch_one_error(
-                client,
-                device_id,
-                &state,
-                GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message: String::from("command buffer is invalid"),
-                },
-            ),
+            _ => {
+                validation_message.get_or_insert("command buffer is invalid");
+            }
+        }
+    }
+    if let Some(message) = validation_message {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from(message),
+            },
+        );
+        for command_buffer_id in command_buffers {
+            if let Some(Resource::CommandBuffer {
+                buffer, resources, ..
+            }) = client.objects.get_mut(&command_buffer_id)
+            {
+                buffer.take();
+                resources.uses.clear();
+            }
+        }
+        return;
+    }
+    // Step 2 (Device timeline): For each commandBuffer in commandBuffers:
+    // Step 2.1 (Device timeline): Invalidate commandBuffer.
+    let mut taken = Vec::with_capacity(command_buffers.len());
+    for command_buffer_id in command_buffers {
+        if let Some(Resource::CommandBuffer {
+            buffer, resources, ..
+        }) = client.objects.get_mut(&command_buffer_id)
+        {
+            if let Some(buffer) = buffer.take() {
+                taken.push(buffer);
+            }
+            resources.uses.clear();
         }
     }
     // Step 3 (Device timeline): Issue the subsequent steps on the Queue timeline of this:

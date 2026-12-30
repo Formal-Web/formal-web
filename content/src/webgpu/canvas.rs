@@ -6,7 +6,7 @@ use ipc_messages::graphics::GraphicsCommand;
 use ipc_messages::webgpu::{
     Call, CanvasAlphaMode, CanvasPresentationData, ClientId, ObjectId, WebGpuCommand,
 };
-use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
+use js_engine::{Completion, ExecutionContext, gc_struct};
 use wgpu_types::{
     Extent3d, Features, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };

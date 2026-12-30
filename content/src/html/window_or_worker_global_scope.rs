@@ -6,7 +6,7 @@ type JsValue = <Types as JsTypes>::JsValue;
 
 use crate::html::{GlobalScope, TimerHandler, Window, WorkerGlobalScope};
 use crate::indexeddb::IdbFactory;
-use crate::webidl::Callback;
+use crate::webidl::{Callback, ExceptionBehavior, invoke_callback_function};
 
 use crate::html::structured_data::safe_passing_of_structured_data::{self, StructuredCloneOptions};
 
@@ -18,6 +18,27 @@ pub(crate) trait WindowOrWorkerGlobalScope {
     fn indexed_db(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<IdbFactory, Types> {
         // The indexedDB attribute provides applications a mechanism for accessing capabilities of indexed databases.
         self.global_scope().indexed_db(ec)
+    }
+
+    /// <https://html.spec.whatwg.org/#dom-queuemicrotask>
+    fn queue_microtask(
+        &self,
+        callback: Callback,
+        ec: &mut dyn ExecutionContext<crate::js::Types>,
+    ) -> Completion<(), crate::js::Types> {
+        // The queueMicrotask(callback) method must queue a microtask to invoke callback with « » and "report".
+        let realm = ec.current_realm();
+        let name = ec.property_key_from_str("");
+        let function = crate::js::create_builtin_fn_with_traced_captures(
+            ec,
+            callback,
+            run_queue_microtask_callback,
+            0,
+            name,
+            false,
+        );
+        ec.enqueue_microtask_function(realm, function);
+        Ok(())
     }
 
     /// <https://html.spec.whatwg.org/#dom-structuredclone>
@@ -148,4 +169,13 @@ fn timeout_ms(
         return Ok(0);
     }
     Ok(timeout.floor().min(i32::MAX as f64) as u32)
+}
+
+fn run_queue_microtask_callback(
+    _args: &[JsValue],
+    _this: JsValue,
+    callback: &Callback,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    invoke_callback_function(ec, callback, &[], ExceptionBehavior::Report, None)
 }

@@ -63,6 +63,7 @@ use crate::webgpu::render_bundle::{GpuRenderBundle, GpuRenderBundleEncoder};
 use crate::webgpu::sampler::GpuSampler;
 use crate::webgpu::shader_module::{GpuCompilationInfo, GpuCompilationMessage, GpuShaderModule};
 use crate::webgpu::texture::{GpuTexture, GpuTextureDescriptor, GpuTextureView};
+use crate::webgpu::validate_texture_format_required_features;
 use crate::webidl::bindings::{
     AttributeDef, ConstantDef, InterfaceDefinition, OperationDef, WebIdlInterface, WebIdlNamespace,
     create_interface_instance, create_interface_value, register_namespace_spec,
@@ -1129,9 +1130,14 @@ fn convert_pipeline_layout_descriptor(
         })
         .map(Some)
     })?;
+    let immediate_size = match dict.get_member("immediateSize", ec)? {
+        Some(v) => enforce_range_unsigned_long(&v, ec)?,
+        None => 0,
+    };
     Ok(PipelineLayoutDescriptor {
         label,
         bind_group_layouts,
+        immediate_size,
     })
 }
 
@@ -4277,6 +4283,7 @@ fn canvas_context_configure(
     if !is_supported_canvas_format(format) {
         return Err(ec.new_type_error(&format!("{format_name} is not a supported canvas format")));
     }
+    validate_texture_format_required_features(format, device.raw_features(), ec)?;
     let alpha_mode = match member_enum_string(&dict, "alphaMode", "opaque", ec)?.as_str() {
         "opaque" => CanvasAlphaMode::Opaque,
         "premultiplied" => CanvasAlphaMode::Premultiplied,
@@ -4293,6 +4300,7 @@ fn canvas_context_configure(
         for name in names {
             let format = texture_format_by_name(&name)
                 .ok_or_else(|| ec.new_type_error("invalid viewFormat"))?;
+            validate_texture_format_required_features(format, device.raw_features(), ec)?;
             view_formats.push(format);
         }
     }

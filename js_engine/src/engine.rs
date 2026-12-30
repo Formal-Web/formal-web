@@ -411,6 +411,23 @@ pub trait ExecutionContext<T: JsTypes + JsTypesWithRealm>: EcmascriptHost<T> {
     /// <https://tc39.es/ecma262/#sec-enqueuejob>
     fn enqueue_job_with_realm(&mut self, realm: T::Realm, job: RealmJob<T>);
 
+    /// Queue a function on the engine's ECMAScript microtask queue so it
+    /// interleaves in FIFO order with promise reaction jobs.
+    /// <https://html.spec.whatwg.org/#queue-a-microtask>
+    fn enqueue_microtask_function(&mut self, realm: T::Realm, function: T::Function) {
+        let mut pending = Some(function);
+        self.enqueue_job_with_realm(
+            realm,
+            Box::new(move |ec| {
+                if let Some(function) = pending.take() {
+                    let object = T::object_from_function(function);
+                    let undefined = ec.value_undefined();
+                    let _ = ec.call(&object, &undefined, &[]);
+                }
+            }),
+        );
+    }
+
     /// <https://tc39.es/ecma262/#sec-runjobs>
     fn run_jobs(&mut self);
 

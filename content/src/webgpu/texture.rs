@@ -5,15 +5,15 @@ use ipc_messages::webgpu::{Call, ClientId, ObjectId};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 use wgpu_types::{
-    Extent3d, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-    TextureViewDescriptor,
+    Extent3d, Features, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TextureViewDescriptor,
 };
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
-use crate::webgpu::send_call;
+use crate::webgpu::{send_call, validate_texture_format_required_features};
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gputexturedescriptor>
 pub(crate) struct GpuTextureDescriptor {
@@ -85,6 +85,9 @@ pub(crate) struct GpuTexture {
     /// <https://www.w3.org/TR/webgpu/#dom-gputexture-destroyed-slot>
     #[ignore_trace]
     destroyed: Rc<Cell<bool>>,
+    /// The owning device's enabled features.
+    #[ignore_trace]
+    features: Features,
     /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-label>
     #[ignore_trace]
     label: Rc<RefCell<String>>,
@@ -103,6 +106,7 @@ impl GpuTexture {
         next_object: Rc<Cell<usize>>,
         handle: ObjectHandle,
         descriptor: &TextureDescriptor<String, Vec<TextureFormat>>,
+        features: Features,
     ) -> Self {
         Self {
             client,
@@ -116,6 +120,7 @@ impl GpuTexture {
             format: descriptor.format,
             usage: descriptor.usage,
             destroyed: Rc::new(Cell::new(false)),
+            features,
             label: Rc::new(RefCell::new(descriptor.label.clone())),
         }
     }
@@ -176,7 +181,10 @@ impl GpuTexture {
     ) -> Completion<GpuTextureView, Types> {
         // Step 1: ? Validate texture format required features of descriptor.format with this.[[device]].
         // Step 2: ? Validate swizzle string of descriptor.swizzle.
-        // Note: steps 1-2 are not performed here.
+        // Note: step 2 is not performed here.
+        if let Some(format) = descriptor.format {
+            validate_texture_format_required_features(format, self.features, ec)?;
+        }
         // Step 3: Let view be ! create a new WebGPU object(this, GPUTextureView, descriptor).
         let view_id = ObjectId(self.next_object.get());
         self.next_object.set(view_id.0 + 1);

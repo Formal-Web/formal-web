@@ -4190,6 +4190,24 @@ impl ExecutionContext<V8Types> for V8Engine {
             .push_back(QueuedJob::WithRealm(realm_state, job));
     }
 
+    fn enqueue_microtask_function(&mut self, _realm: V8Realm, function: V8Function) {
+        let _current_engine = CurrentEngineGuard::enter(self);
+        let isolate_id = self.isolate_id;
+        let value: V8Value = V8Object::from(function).into();
+        let realm_context = self.realm_state.realm.context.clone();
+        let shared_isolate = Rc::clone(&self.shared_isolate);
+        v8_shared_isolate!(isolate, shared_isolate, isolate_id, {
+            v8::scope_with_context!(let scope, isolate, &realm_context);
+            let local = local_value(scope, isolate_id, &value)
+                .expect("queued microtask function must belong to this isolate");
+            let microtask = v8::Local::<v8::Function>::try_from(local)
+                .expect("queued microtask must be a function");
+            shared_isolate
+                .microtask_queue
+                .enqueue_microtask(scope, microtask);
+        });
+    }
+
     fn run_jobs(&mut self) {
         if let Err(exception) = self.perform_a_microtask_checkpoint() {
             self.report_exception(exception);

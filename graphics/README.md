@@ -419,10 +419,12 @@ issues its subsequent steps directly without registering a listener.
   valid to use with the device. The wgpu allocation is freed when the object is
   released or its client closes.
 - **WebGPU command-buffer resource validation runs at finish, not submit.**
-  `handle_finish` encodes the recorded operations immediately, so buffer map-state
-  changes and resource destruction between `finish()` and `submit()` are not
-  revalidated. The CTS `queue,buffer_mapped` and `texture,destroy` suites fail on
-  those submit-time cases.
+  `handle_finish` encodes the recorded operations immediately and rejects
+  destroyed resources there, so a destroyed buffer or texture produces a finish
+  error instead of a submit error, and map-state changes or resource destruction
+  between `finish()` and `submit()` are not revalidated. The CTS `buffer_state`,
+  `queue,buffer_mapped`, `queue,destroyed` and `texture,destroy` suites fail on
+  these cases.
 - **WebGPU workgroup storage limits are not enforced when overridden constants
   raise them.** Pipeline compilation does not check the computed
   `workgroupStorageUsed` against `maxComputeWorkgroupStorageSize` when overrides
@@ -432,6 +434,15 @@ issues its subsequent steps directly without registering a listener.
   render bundle does not compare its color formats, depth/stencil formats or
   read-only flags with the enclosing render pass, so the CTS render-bundle
   mismatch cases fail.
+- **WebGPU immediate data is validation-only.** `GPUSupportedLimits` exposes
+  `maxImmediateSize` and `createPipelineLayout` validates `immediateSize`, but
+  the encoders expose no `setImmediates` method and wgpu pipeline layouts are
+  created with `immediate_size: 0`; the CTS immediate-data suites still fail.
+- **Multisampled optional-format render pipelines are limited by wgpu.** The
+  wgpu device rejects `sampleCount: 4` for formats such as `r32uint` without
+  `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, although the WebGPU CTS expects
+  them to be multisample-capable; `multisample_state` and
+  `maxColorAttachmentBytesPerSample` still fail on those cases.
 
 - **The graphics process's physical footprint reached gigabytes during a full
   WPT run.** Activity Monitor reported 2.45 GB / 2.23 GB for the run's

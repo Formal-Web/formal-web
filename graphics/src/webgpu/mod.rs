@@ -33,7 +33,7 @@ use wgpu::{
 use wgpu_types::{
     BufferDescriptor, Color, DeviceDescriptor as WgpuDeviceDescriptor, DeviceLostReason, Limits,
     LoadOp, QuerySetDescriptor, SamplerDescriptor, StoreOp, TexelCopyTextureInfo,
-    TextureDescriptor, TextureViewDescriptor,
+    TextureDescriptor, TextureFormatFeatureFlags, TextureViewDescriptor,
 };
 
 pub struct WebGpuIncoming {
@@ -1071,12 +1071,15 @@ fn handle_call(
         } => handle_create_buffer(client, device, buffer, descriptor, invalid_usage),
         Call::DestroyBuffer { buffer } => handle_destroy_buffer(client, buffer),
         Call::MapAsync {
+            device,
             buffer,
             request,
             mode_flags,
             offset,
             size,
-        } => handle_map_async(event_tx, client, buffer, request, mode_flags, offset, size),
+        } => handle_map_async(
+            event_tx, client, device, buffer, request, mode_flags, offset, size,
+        ),
         Call::Unmap {
             buffer,
             data_shmem_key,
@@ -1546,9 +1549,11 @@ fn handle_destroy_buffer(client: &mut ClientState, buffer_id: ObjectId) {
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
+#[allow(clippy::too_many_arguments)]
 fn handle_map_async(
     event_tx: &Sender<BackendEvent>,
     client: &mut ClientState,
+    device_id: ObjectId,
     buffer_id: ObjectId,
     request: RequestId,
     mode_flags: u32,
@@ -1558,14 +1563,6 @@ fn handle_map_async(
     // Note: this handler runs the device-timeline validation steps of
     // GPUBuffer.mapAsync (device-timeline steps 1-4); the content timeline
     // steps run in content/src/webgpu/buffer.rs.
-    let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
-        client.reply(WebGpuReplyBody::Map {
-            request,
-            result: MapResult::Failed { aborted: false },
-        });
-        return;
-    };
-    let device_id = buffer_resource.device;
     let Some(state) = device_state(client, device_id) else {
         client.reply(WebGpuReplyBody::Map {
             request,
@@ -1573,7 +1570,6 @@ fn handle_map_async(
         });
         return;
     };
-    flush_device(&state);
     if state.borrow().lost {
         client.reply(WebGpuReplyBody::Map {
             request,
@@ -1581,6 +1577,23 @@ fn handle_map_async(
         });
         return;
     }
+    if !matches!(client.objects.get(&buffer_id), Some(Resource::Buffer(_))) {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from("buffer is invalid"),
+            },
+        );
+        client.reply(WebGpuReplyBody::Map {
+            request,
+            result: MapResult::Failed { aborted: false },
+        });
+        return;
+    }
+    flush_device(&state);
     let (buffer_handle, buffer_size, usage, destroyed) = match client.objects.get(&buffer_id) {
         Some(Resource::Buffer(buffer_resource)) => (
             buffer_resource.buffer.clone(),
@@ -1615,8 +1628,8 @@ fn handle_map_async(
         validation_message = Some(String::from("map mode must be READ or WRITE"));
     } else if !offset.is_multiple_of(8) {
         validation_message = Some(String::from("map offset must be a multiple of 8"));
-    } else if size == 0 || !size.is_multiple_of(4) {
-        validation_message = Some(String::from("map size must be a nonzero multiple of 4"));
+    } else if !size.is_multiple_of(4) {
+        validation_message = Some(String::from("map size must be a multiple of 4"));
     } else if offset.checked_add(size).is_none_or(|end| end > buffer_size) {
         validation_message = Some(String::from("map range is outside the buffer"));
     } else if mode_flags == 0x1 && !usage.contains(wgpu::BufferUsages::MAP_READ) {
@@ -1625,17 +1638,15 @@ fn handle_map_async(
         validation_message = Some(String::from("buffer usage does not include MAP_WRITE"));
     }
     if let Some(message) = validation_message {
-        if mode_flags == 0x1 || mode_flags == 0x2 {
-            dispatch_one_error(
-                client,
-                device_id,
-                &state,
-                GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message,
-                },
-            );
-        }
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message,
+            },
+        );
         client.reply(WebGpuReplyBody::Map {
             request,
             result: MapResult::Failed { aborted: false },
@@ -2829,11 +2840,26 @@ fn handle_create_pipeline_layout(
     // Step 1 (Device timeline): Let limits be this.[[device]].[[limits]].
     // Step 2 (Device timeline): Let bindGroupLayouts be a list of null GPUBindGroupLayouts with size equal to limits.maxBindGroups.
     // Step 5 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate pl and return.
-    // Note: this handler checks the bindGroupLayouts size and layout
-    // validity; the binding-slot and exclusivePipeline requirements of step 5
-    // are left to wgpu's pipeline-layout validation. immediateSize is always 0
-    // in this backend.
+    // Note: this handler checks the bindGroupLayouts size, layout validity and
+    // immediateSize; the binding-slot and exclusivePipeline requirements of
+    // step 5 are left to wgpu's pipeline-layout validation.
     let max_bind_groups = state.borrow().limits.max_bind_groups as usize;
+    let max_immediate_size = state.borrow().limits.max_immediate_size;
+    if !descriptor.immediate_size.is_multiple_of(4)
+        || descriptor.immediate_size > max_immediate_size
+    {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from("pipeline layout immediateSize is invalid"),
+            },
+        );
+        client.objects.insert(layout_id, Resource::Invalid);
+        return;
+    }
     if descriptor.bind_group_layouts.len() > max_bind_groups {
         dispatch_one_error(
             client,
@@ -2896,6 +2922,65 @@ fn build_render_pipeline(
     device: &wgpu::Device,
     descriptor: &RenderPipelineDescriptor,
 ) -> Result<wgpu::RenderPipeline, GpuErrorData> {
+    if descriptor.multisample.alpha_to_coverage_enabled {
+        if descriptor.multisample.count <= 1 {
+            return Err(GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from("alphaToCoverage requires multisample.count greater than 1"),
+            });
+        }
+        let has_first_target = descriptor
+            .fragment
+            .as_ref()
+            .and_then(|fragment| fragment.targets.first())
+            .is_some_and(Option::is_some);
+        if !has_first_target {
+            return Err(GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from(
+                    "alphaToCoverage requires a fragment stage with a first color target",
+                ),
+            });
+        }
+        if let Some(format) = descriptor
+            .fragment
+            .as_ref()
+            .and_then(|fragment| fragment.targets.first())
+            .and_then(|target| target.as_ref())
+            .map(|target| target.format)
+        {
+            let blendable = format
+                .guaranteed_format_features(device.features())
+                .flags
+                .contains(TextureFormatFeatureFlags::BLENDABLE);
+            let has_alpha = matches!(
+                format,
+                TextureFormat::Rgba8Unorm
+                    | TextureFormat::Rgba8UnormSrgb
+                    | TextureFormat::Rgba8Snorm
+                    | TextureFormat::Rgba8Uint
+                    | TextureFormat::Rgba8Sint
+                    | TextureFormat::Bgra8Unorm
+                    | TextureFormat::Bgra8UnormSrgb
+                    | TextureFormat::Rgb10a2Unorm
+                    | TextureFormat::Rgb10a2Uint
+                    | TextureFormat::Rgba16Uint
+                    | TextureFormat::Rgba16Sint
+                    | TextureFormat::Rgba16Float
+                    | TextureFormat::Rgba32Uint
+                    | TextureFormat::Rgba32Sint
+                    | TextureFormat::Rgba32Float
+            );
+            if !blendable || !has_alpha {
+                return Err(GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from(
+                        "alphaToCoverage requires a blendable first target format with alpha",
+                    ),
+                });
+            }
+        }
+    }
     let module = match client.objects.get(&descriptor.vertex.module) {
         Some(Resource::ShaderModule(module_resource)) => module_resource.module.clone(),
         _ => {

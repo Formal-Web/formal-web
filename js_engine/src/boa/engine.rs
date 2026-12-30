@@ -1738,6 +1738,21 @@ impl ExecutionContext<BoaTypes> for BoaContext {
         self.context.enqueue_job(Job::from(generic_job));
     }
 
+    fn enqueue_microtask_function(
+        &mut self,
+        realm: boa_engine::realm::Realm,
+        function: JsFunction,
+    ) {
+        self.enqueue_job_with_realm(
+            realm,
+            Box::new(move |ec| {
+                let object = BoaTypes::object_from_function(function);
+                let undefined = ec.value_undefined();
+                let _ = ec.call(&object, &undefined, &[]);
+            }),
+        );
+    }
+
     fn run_jobs(&mut self) {
         let _ = self.context.run_jobs();
     }

@@ -76,6 +76,8 @@ pub struct PipelineLayoutDescriptor {
     pub label: String,
     /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinelayoutdescriptor-bindgrouplayouts>
     pub bind_group_layouts: Vec<Option<ObjectId>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinelayoutdescriptor-immediatesize>
+    pub immediate_size: u32,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpushadermoduledescriptor>
@@ -566,6 +568,8 @@ pub enum Call {
         buffer: ObjectId,
     },
     MapAsync {
+        /// The backend device object id.
+        device: ObjectId,
         /// The backend buffer object id.
         buffer: ObjectId,
         /// The request id this message answers.

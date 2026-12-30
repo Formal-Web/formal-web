@@ -252,6 +252,7 @@ impl GpuBuffer {
             ec,
             client,
             Call::MapAsync {
+                device,
                 buffer,
                 request,
                 mode_flags,

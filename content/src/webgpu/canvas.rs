@@ -7,11 +7,14 @@ use ipc_messages::webgpu::{
     Call, CanvasAlphaMode, CanvasPresentationData, ClientId, ObjectId, WebGpuCommand,
 };
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
-use wgpu_types::{Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages};
+use wgpu_types::{
+    Extent3d, Features, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+};
 
 use crate::html::{GlobalScopeKind, HTMLElement, OffscreenCanvas, canvas_dimensions_from_element};
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
+use crate::webgpu::device::device_by_id;
 use crate::webgpu::send_call;
 use crate::webgpu::texture::GpuTexture;
 use crate::webidl::dom_exception::invalid_state_error_value;
@@ -254,12 +257,16 @@ impl GpuCanvasContext {
                 alpha_mode: configuration.alpha_mode,
             },
         )?;
+        let device_features = device_by_id(ec, configuration.device)
+            .map(|device| device.raw_features())
+            .unwrap_or_else(Features::empty);
         let texture = GpuTexture::new(
             configuration.client,
             configuration.device,
             Rc::clone(&configuration.next_object),
             handle,
             &descriptor,
+            device_features,
         );
         {
             let mut state = self.state.borrow_mut();

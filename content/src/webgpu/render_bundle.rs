@@ -20,6 +20,10 @@ pub(crate) struct BundleEncoderState {
     pub(crate) operations: Vec<RenderOp>,
     /// Whether `finish()` has already run on the encoder.
     pub(crate) finished: bool,
+    /// Whether the encoder is still valid.
+    pub(crate) valid: bool,
+    /// The current debug group nesting depth.
+    pub(crate) debug_group_depth: i32,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpurenderbundle>
@@ -88,6 +92,8 @@ impl GpuRenderBundleEncoder {
             state: Rc::new(RefCell::new(BundleEncoderState {
                 operations: Vec::new(),
                 finished: false,
+                valid: true,
+                debug_group_depth: 0,
             })),
             label: Rc::new(RefCell::new(label)),
         }
@@ -325,8 +331,8 @@ impl GpuRenderBundleEncoder {
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
         // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
         // Step 2 (Device timeline): Push groupLabel onto this.[[debug_group_stack]].
-        // Note: only the finished-state check is tracked; the label stack is not.
-        let state = self.state.borrow();
+        // Note: the stack stores only the nesting depth; labels are not retained.
+        let mut state = self.state.borrow_mut();
         if state.finished {
             drop(state);
             send_call(
@@ -338,6 +344,9 @@ impl GpuRenderBundleEncoder {
                 },
             )
         } else {
+            if state.valid {
+                state.debug_group_depth += 1;
+            }
             Ok(())
         }
     }
@@ -351,8 +360,7 @@ impl GpuRenderBundleEncoder {
         // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
         // Step 2 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
         // Step 3 (Device timeline): Pop an entry off of this.[[debug_group_stack]].
-        // Note: only the finished-state check is tracked; the label stack is not.
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
         if state.finished {
             drop(state);
             send_call(
@@ -364,6 +372,13 @@ impl GpuRenderBundleEncoder {
                 },
             )
         } else {
+            if state.valid {
+                if state.debug_group_depth == 0 {
+                    state.valid = false;
+                } else {
+                    state.debug_group_depth -= 1;
+                }
+            }
             Ok(())
         }
     }
@@ -401,7 +416,7 @@ impl GpuRenderBundleEncoder {
         // Step 1 (Content timeline): Let renderBundle be a new GPURenderBundle.
         // Step 2 (Content timeline): Issue the finish steps on the Device timeline of this.[[device]].
         // Step 1 (Device timeline): Let validationSucceeded be true if all of the following requirements are met, and false otherwise.
-        let operations = {
+        let (operations, validation_succeeded) = {
             let mut state = self.state.borrow_mut();
             if state.finished {
                 drop(state);
@@ -413,11 +428,12 @@ impl GpuRenderBundleEncoder {
                         message: String::from("render bundle encoder has already finished"),
                     },
                 )?;
-                Vec::new()
+                (Vec::new(), false)
             } else {
                 // Step 2 (Device timeline): Set this.[[state]] to "ended".
                 state.finished = true;
-                std::mem::take(&mut state.operations)
+                let validation_succeeded = state.valid && state.debug_group_depth == 0;
+                (std::mem::take(&mut state.operations), validation_succeeded)
             }
         };
         let bundle_id = ObjectId(self.next_object.get());
@@ -431,12 +447,23 @@ impl GpuRenderBundleEncoder {
             descriptor_label
         };
         // Step 3 (Device timeline): If validationSucceeded is false, then: Generate a validation error. Return an invalidated GPURenderBundle.
+        if !validation_succeeded {
+            send_call(
+                ec,
+                self.client,
+                Call::ReportValidationError {
+                    device: self.device,
+                    message: String::from("render bundle encoder is invalid"),
+                },
+            )?;
+            return Ok(GpuRenderBundle::new(handle, label));
+        }
         // Step 4 (Device timeline): Set renderBundle.[[command_list]] to this.[[commands]].
         // Step 5 (Device timeline): Set renderBundle.[[used_bind_groups]] to this.[[used_bind_groups]].
         // Step 6 (Device timeline): Set renderBundle.[[usage scope]] to this.[[usage scope]].
         // Step 7 (Device timeline): Set renderBundle.[[drawCount]] to this.[[drawCount]].
-        // Note: an already-finished encoder reports a validation error; the
-        // graphics process stores the recorded command list.
+        // Note: an already-finished encoder takes the Step 3 branch and
+        // reports its validation error without storing a command list.
         send_call(
             ec,
             self.client,

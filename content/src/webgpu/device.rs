@@ -9,7 +9,8 @@ use ipc_messages::webgpu::{
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers, gc_struct};
 use wgpu_types::{
-    BufferDescriptor, DeviceLostReason, Features, Limits, QuerySetDescriptor, SamplerDescriptor,
+    BufferDescriptor, DeviceLostReason, Features, Limits, QuerySetDescriptor, QueryType,
+    SamplerDescriptor,
 };
 
 use crate::dom::dispatch_with_target_override;
@@ -36,6 +37,7 @@ use crate::webgpu::shader_module::GpuShaderModule;
 use crate::webgpu::texture::{GpuTexture, GpuTextureDescriptor};
 use crate::webgpu::{
     add_pending, next_object_id, next_request_id, send_call, trace_promise_settled,
+    validate_texture_format_required_features,
 };
 use crate::webidl::bindings::create_interface_value;
 use crate::webidl::dom_exception::dom_exception_named_value;
@@ -107,6 +109,22 @@ impl EventTargetAccess for GpuDevice {
     }
 }
 
+fn validate_render_pipeline_format_features(
+    descriptor: &RenderPipelineDescriptor,
+    features: Features,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    if let Some(fragment) = &descriptor.fragment {
+        for target in fragment.targets.iter().flatten() {
+            validate_texture_format_required_features(target.format, features, ec)?;
+        }
+    }
+    if let Some(depth_stencil) = &descriptor.depth_stencil {
+        validate_texture_format_required_features(depth_stencil.format, features, ec)?;
+    }
+    Ok(())
+}
+
 impl GpuDevice {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create(
@@ -161,6 +179,10 @@ impl GpuDevice {
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-features>
     pub(crate) fn features(&self) -> GpuSupportedFeatures {
         GpuSupportedFeatures::new(self.features)
+    }
+
+    pub(crate) fn raw_features(&self) -> Features {
+        self.features
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-limits>
@@ -416,7 +438,11 @@ impl GpuDevice {
         // Step 1: ? validate GPUExtent3D shape(descriptor.size).
         // Step 2: ? Validate texture format required features of descriptor.format with this.[[device]].
         // Step 3: ? Validate texture format required features of each element of descriptor.viewFormats with this.[[device]].
-        // Note: steps 1-3 are not performed here.
+        // Note: step 1 is not performed here.
+        validate_texture_format_required_features(descriptor.descriptor.format, self.features, ec)?;
+        for format in &descriptor.descriptor.view_formats {
+            validate_texture_format_required_features(*format, self.features, ec)?;
+        }
         // Step 4: Let t be ! create a new WebGPU object(this, GPUTexture, descriptor).
         let texture_id = next_object_id(&self.next_object);
         let handle = with_global_scope(ec, |global_scope, _ec| {
@@ -438,6 +464,7 @@ impl GpuDevice {
             Rc::clone(&self.next_object),
             handle,
             &descriptor.descriptor,
+            self.features,
         );
         // Step 14: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-3 run in graphics handle_create_texture.
@@ -539,7 +566,7 @@ impl GpuDevice {
     ) -> Completion<GpuRenderPipeline, Types> {
         // Step 1: If descriptor.fragment is provided: For each non-null colorState of descriptor.fragment.targets: ? Validate texture format required features of colorState.format with this.[[device]].
         // Step 2: If descriptor.depthStencil is provided: ? Validate texture format required features of descriptor.depthStencil.format with this.[[device]].
-        // Note: steps 1-2 are not performed here.
+        validate_render_pipeline_format_features(&descriptor, self.features, ec)?;
         // Step 3: Let pipeline be ! create a new WebGPU object(this, GPURenderPipeline, descriptor).
         let pipeline_id = next_object_id(&self.next_object);
         let handle = with_global_scope(ec, |global_scope, _ec| {
@@ -594,13 +621,18 @@ impl GpuDevice {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuQuerySet, Types> {
         // Step 1: If descriptor.type is "timestamp", but "timestamp-query" is not enabled for this: Throw a TypeError.
+        if matches!(descriptor.ty, QueryType::Timestamp)
+            && !self.features.contains(Features::TIMESTAMP_QUERY)
+        {
+            return Err(ec.new_type_error("timestamp-query feature is not enabled"));
+        }
         // Step 2: Let q be ! create a new WebGPU object(this, GPUQuerySet, descriptor).
         // Step 3: Set q.type to descriptor.type.
         // Step 4: Set q.count to descriptor.count.
         // Step 5: Issue the initialization steps on the Device timeline of this.
         // Step 6: Return q.
-        // Note: step 1 is not checked here; GpuQuerySet::create allocates the
-        // object and sends the device-timeline call.
+        // Note: GpuQuerySet::create allocates the object and sends the
+        // device-timeline call.
         GpuQuerySet::create(self.client, self.device, &self.next_object, descriptor, ec)
     }
 
@@ -614,6 +646,7 @@ impl GpuDevice {
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
         // Step 3: Issue the initialization steps on the Device timeline of this.
+        validate_render_pipeline_format_features(&descriptor, self.features, ec)?;
         let request = next_request_id(&self.next_request);
         let pipeline = next_object_id(&self.next_object);
         let label = descriptor.label.clone();

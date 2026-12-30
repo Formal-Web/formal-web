@@ -28,6 +28,7 @@ use ipc_messages::webgpu::{
     Call, ClientId, ObjectId, RequestId, WebGpuCommand, WebGpuReply, WebGpuReplyBody,
 };
 use js_engine::{Completion, ExecutionContext};
+use wgpu_types::{Features, TextureFormat};
 
 use crate::js::Types;
 use crate::js::platform_objects::{log_tla_event, with_global_scope};
@@ -66,6 +67,21 @@ pub(crate) fn trace_promise_settled(
     request: RequestId,
 ) {
     log_tla_event(ec, "WebGPU", "Settle", vec![trace_id(client, request.0)]);
+}
+
+/// <https://www.w3.org/TR/webgpu/#abstract-opdef-validate-texture-format-required-features>
+pub(crate) fn validate_texture_format_required_features(
+    format: TextureFormat,
+    features: Features,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    // Step 1: If format requires a feature and device.[[features]] does not contain the feature:
+    let required_features = format.required_features();
+    if !required_features.is_empty() && !features.contains(required_features) {
+        // Step 1.1: Throw a TypeError.
+        return Err(ec.new_type_error("texture format requires an unsupported feature"));
+    }
+    Ok(())
 }
 
 pub(crate) fn next_object_id(next: &Rc<Cell<usize>>) -> ObjectId {

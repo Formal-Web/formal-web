@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>WebGPU trace page</title>
+<script>
+async function newDevice() {
+  const adapter = await navigator.gpu.requestAdapter();
+  return adapter.requestDevice();
+}
+
+function mapWriteBuffer(device) {
+  return device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
+  });
+}
+
+async function promiseOrdering() {
+  const device = await newDevice();
+  const pending = [];
+  for (let round = 0; round < 8; round++) {
+    const source = mapWriteBuffer(device);
+    const target = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST });
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(source, 0, target, 0, 16);
+    device.queue.submit([encoder.finish()]);
+    pending.push(source.mapAsync(GPUMapMode.WRITE));
+    pending.push(device.queue.onSubmittedWorkDone());
+    pending.push(device.queue.onSubmittedWorkDone());
+  }
+  // A map rejected for its state, and a map cancelled by unmap().
+  const buffer = mapWriteBuffer(device);
+  pending.push(buffer.mapAsync(GPUMapMode.WRITE));
+  pending.push(buffer.mapAsync(GPUMapMode.WRITE));
+  buffer.unmap();
+  pending.push(device.queue.onSubmittedWorkDone());
+  await Promise.allSettled(pending);
+}
+
+async function deviceLoss() {
+  const device = await newDevice();
+  const pending = [mapWriteBuffer(device).mapAsync(GPUMapMode.WRITE)];
+  for (let index = 0; index < 8; index++) {
+    pending.push(device.queue.onSubmittedWorkDone());
+  }
+  device.destroy();
+  pending.push(device.queue.onSubmittedWorkDone());
+  await Promise.allSettled(pending);
+}
+
+async function contagiousInvalidity() {
+  const device = await newDevice();
+  const texture = device.createTexture({ size: [4, 4], format: "rgba8unorm", usage: 0 });
+  texture.createView();
+  const encoder = device.createCommandEncoder();
+  const invalid = mapWriteBuffer(device);
+  encoder.copyBufferToBuffer(invalid, 0, invalid, 0, 16);
+  device.queue.submit([encoder.finish()]);
+  const other = await newDevice();
+  other.queue.submit([device.createCommandEncoder().finish()]);
+  await device.queue.onSubmittedWorkDone();
+}
+
+(async () => {
+  await promiseOrdering();
+  await contagiousInvalidity();
+  await deviceLoss();
+})();

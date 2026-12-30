@@ -12,7 +12,6 @@ use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::send_call;
 
-
 /// <https://www.w3.org/TR/webgpu/#gpusampler>
 #[gc_struct]
 pub(crate) struct GpuSampler {

@@ -2287,10 +2287,7 @@ impl GlobalScope {
         self.webgpu_reply_sender.borrow().clone()
     }
 
-    pub(crate) fn webgpu_gpu(
-        &self,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Option<JsValue> {
+    pub(crate) fn webgpu_gpu(&self, ec: &mut dyn ExecutionContext<Types>) -> Option<JsValue> {
         self.webgpu_gpu.get(ec)
     }
 

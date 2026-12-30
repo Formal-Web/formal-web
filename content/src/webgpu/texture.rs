@@ -15,7 +15,6 @@ use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::send_call;
 
-
 /// <https://www.w3.org/TR/webgpu/#dictdef-gputexturedescriptor>
 pub(crate) struct GpuTextureDescriptor {
     /// The converted `GPUTextureDescriptor`.

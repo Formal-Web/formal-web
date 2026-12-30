@@ -16,7 +16,9 @@ use crate::webgpu::command_encoder::GpuCommandBuffer;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{add_pending, send_call, send_call_with_shmem};
+use crate::webgpu::{
+    add_pending, send_call, send_call_with_shmem, trace_promise_call, trace_promise_settled,
+};
 use crate::webidl::buffer_source::AllowSharedBufferSource;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
@@ -105,6 +107,7 @@ impl GpuQueue {
         // Step 3: Issue the synchronization steps on the Device timeline of this.
         let request = RequestId(self.next_request.get());
         self.next_request.set(request.0 + 1);
+        trace_promise_call(ec, "OnSubmittedWorkDone", self.client, request, self.device);
         add_pending(
             ec,
             WebGpuPending::WorkDone {
@@ -128,6 +131,7 @@ impl GpuQueue {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
     pub(crate) fn resolve_on_submitted_work_done(
         global_scope: &GlobalScope,
+        client: ClientId,
         request: RequestId,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
@@ -137,6 +141,7 @@ impl GpuQueue {
         let WebGpuPending::WorkDone { resolvers, .. } = pending else {
             return Ok(());
         };
+        trace_promise_settled(ec, client, request);
         // Step 1 (Content timeline): Resolve promise.
         resolvers.resolve(ec.value_undefined(), ec).map(|_| ())
     }

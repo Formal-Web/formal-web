@@ -444,10 +444,7 @@ impl GpuAdapter {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-info>
     pub(crate) fn adapter_info(&self) -> GpuAdapterInfo {
         // Step 1: Return a new adapter info for this.[[adapter]].
-        GpuAdapterInfo::new_adapter_info(
-            self.reply.info.clone(),
-            self.reply.is_fallback_adapter,
-        )
+        GpuAdapterInfo::new_adapter_info(self.reply.info.clone(), self.reply.is_fallback_adapter)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>

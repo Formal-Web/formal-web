@@ -34,7 +34,9 @@ use crate::webgpu::render_bundle::GpuRenderBundleEncoder;
 use crate::webgpu::sampler::GpuSampler;
 use crate::webgpu::shader_module::GpuShaderModule;
 use crate::webgpu::texture::{GpuTexture, GpuTextureDescriptor};
-use crate::webgpu::{add_pending, next_object_id, next_request_id, send_call};
+use crate::webgpu::{
+    add_pending, next_object_id, next_request_id, send_call, trace_promise_settled,
+};
 use crate::webidl::bindings::create_interface_value;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
@@ -176,7 +178,10 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-queue>
-    pub(crate) fn queue(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<GpuQueue, Types> {
+    pub(crate) fn queue(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<GpuQueue, Types> {
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(self.queue))
         })?;
@@ -790,6 +795,8 @@ impl GpuDevice {
                 state.map_state = MapState::Unmapped;
                 state.mapping = None;
             }
+            let client = state.borrow().client;
+            trace_promise_settled(ec, client, *request);
             let abort = abort_error(ec);
             resolvers.reject(abort, ec)?;
         }

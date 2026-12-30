@@ -1,7 +1,9 @@
 //! WebGPU backend: the WebGPU thread, its per-client object tables, error
 //! scopes, buffer mapping and command replay on top of `wgpu`.
 
-use std::cell::RefCell;
+mod trace;
+
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -21,6 +23,7 @@ use ipc_messages::webgpu::{
     ShaderModuleDescriptor, WebGpuCommand, WebGpuReply, WebGpuReplyBody,
 };
 use log::{error, info};
+use verification::TraceSender;
 use wgpu::{
     Backends, BindingType, ExternalTexture, ExternalTextureDescriptor, ExternalTextureFormat,
     ExternalTextureTransferFunction, Features, Instance, InstanceDescriptor, InstanceFlags,
@@ -38,6 +41,12 @@ pub struct WebGpuIncoming {
     pub command: WebGpuCommand,
     /// The shared-memory regions referenced by keys in the command.
     pub shmem_regions: HashMap<usize, IpcSharedRegion>,
+}
+
+/// A message on the graphics event loop's channel to the WebGPU thread.
+enum WebGpuInput {
+    Command(WebGpuIncoming),
+    SetTraceSender(Option<TraceSender>),
 }
 
 /// A presentation surface the WebGPU backend delivers to the compositor.
@@ -275,7 +284,7 @@ impl Drop for FuturePool {
 
 pub struct WebGpuRuntime {
     /// The sender side of the channel.
-    sender: Sender<WebGpuIncoming>,
+    sender: Sender<WebGpuInput>,
     /// The receiver for canvas presentation events.
     presentation_rx: Receiver<WebGpuPresentationEvent>,
     /// The receiver for device poll requests the WebGPU thread schedules on
@@ -317,11 +326,17 @@ impl WebGpuRuntime {
     }
 
     pub fn send(&self, command: WebGpuCommand, shmem_regions: HashMap<usize, IpcSharedRegion>) {
-        if let Err(send_error) = self.sender.send(WebGpuIncoming {
+        if let Err(send_error) = self.sender.send(WebGpuInput::Command(WebGpuIncoming {
             command,
             shmem_regions,
-        }) {
+        })) {
             error!("[webgpu] failed to forward command to WebGPU thread: {send_error}");
+        }
+    }
+
+    pub fn set_trace_sender(&self, trace_sender: Option<TraceSender>) {
+        if let Err(send_error) = self.sender.send(WebGpuInput::SetTraceSender(trace_sender)) {
+            error!("[webgpu] failed to forward the trace sender to WebGPU thread: {send_error}");
         }
     }
 
@@ -350,6 +365,10 @@ struct ClientState {
     reply: IpcSender<WebGpuReply>,
     /// The per-client backend object table.
     objects: HashMap<ObjectId, Resource>,
+    /// Set while verification traces are recorded.
+    trace_sender: Option<TraceSender>,
+    /// Whether the call being handled generated a `GPUError`.
+    error_generated: Cell<bool>,
     #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
     /// The per-canvas presentation surfaces.
     canvas_surfaces: HashMap<CanvasId, CanvasSurfaces>,
@@ -553,8 +572,9 @@ struct DeviceState {
     limits: Limits,
     /// The command buffers held until flush.
     held: Vec<wgpu::CommandBuffer>,
-    /// The pending timeline-event listeners keyed by event request id.
-    timeline_listeners: HashMap<RequestId, TimelineEventSteps>,
+    /// The pending timeline-event listeners keyed by event request id, in
+    /// registration order.
+    timeline_listeners: Vec<(RequestId, TimelineEventSteps)>,
     /// The error scope stack.
     error_scopes: Vec<BackendErrorScope>,
     /// The uncaptured errors sent by the wgpu error callback.
@@ -575,7 +595,7 @@ impl Drop for DeviceState {
 }
 
 fn run_webgpu_thread(
-    command_rx: Receiver<WebGpuIncoming>,
+    command_rx: Receiver<WebGpuInput>,
     presentation_tx: Sender<WebGpuPresentationEvent>,
     poll_request_tx: Sender<WebGpuPollRequest>,
 ) {
@@ -587,11 +607,22 @@ fn run_webgpu_thread(
     let (event_tx, event_rx) = unbounded::<BackendEvent>();
     let future_pool = FuturePool::new(2);
     let mut clients: HashMap<ClientId, ClientState> = HashMap::new();
+    let mut trace_sender: Option<TraceSender> = None;
 
     loop {
         crossbeam_channel::select! {
             recv(command_rx) -> incoming => {
-                let Ok(incoming) = incoming else { break };
+                let Ok(input) = incoming else { break };
+                let incoming = match input {
+                    WebGpuInput::Command(incoming) => incoming,
+                    WebGpuInput::SetTraceSender(sender) => {
+                        for client in clients.values_mut() {
+                            client.trace_sender = sender.clone();
+                        }
+                        trace_sender = sender;
+                        continue;
+                    }
+                };
                 let client_id = command_client_id(&incoming.command);
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     handle_incoming(
@@ -600,6 +631,7 @@ fn run_webgpu_thread(
                         &future_pool,
                         &presentation_tx,
                         &mut clients,
+                        &trace_sender,
                         incoming,
                     );
                 }));
@@ -670,6 +702,7 @@ fn handle_incoming(
     future_pool: &FuturePool,
     presentation_tx: &Sender<WebGpuPresentationEvent>,
     clients: &mut HashMap<ClientId, ClientState>,
+    trace_sender: &Option<TraceSender>,
     incoming: WebGpuIncoming,
 ) {
     match incoming.command {
@@ -681,6 +714,8 @@ fn handle_incoming(
                     client,
                     reply,
                     objects: HashMap::new(),
+                    trace_sender: trace_sender.clone(),
+                    error_generated: Cell::new(false),
                     #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
                     canvas_surfaces: HashMap::new(),
                     #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
@@ -735,6 +770,13 @@ fn handle_incoming(
                 error!("[webgpu] call for unregistered client {client:?}");
                 return;
             };
+            let traced = client_state.trace_sender.as_ref().and_then(|_| {
+                trace::traced_operation(&call, |queue| match client_state.objects.get(&queue) {
+                    Some(Resource::Queue { device }) => Some(*device),
+                    _ => None,
+                })
+            });
+            client_state.error_generated.set(false);
             handle_call(
                 instance,
                 event_tx,
@@ -745,6 +787,16 @@ fn handle_incoming(
                 &incoming.shmem_regions,
             );
             dispatch_all_errors(client_state);
+            if let Some(sender) = &client_state.trace_sender
+                && let Some(operation) = traced
+            {
+                trace::log_operation(
+                    sender,
+                    client_state.client,
+                    operation,
+                    client_state.error_generated.get(),
+                );
+            }
         }
     }
 }
@@ -949,7 +1001,7 @@ fn listen_for_timeline_event(
         steps(TimelineEventOutcome::DeviceLost);
         return;
     }
-    device_state.timeline_listeners.insert(event, steps);
+    device_state.timeline_listeners.push((event, steps));
 }
 
 /// Informs the device timeline that a pending timeline event completed with
@@ -959,7 +1011,14 @@ fn complete_timeline_event(
     event: RequestId,
     data: TimelineEventData,
 ) {
-    let steps = state.borrow_mut().timeline_listeners.remove(&event);
+    let steps = {
+        let mut device_state = state.borrow_mut();
+        let position = device_state
+            .timeline_listeners
+            .iter()
+            .position(|(listener_event, _)| *listener_event == event);
+        position.map(|index| device_state.timeline_listeners.remove(index).1)
+    };
     if let Some(steps) = steps {
         steps(TimelineEventOutcome::Completed(data));
     }
@@ -1386,7 +1445,7 @@ fn create_device_state(
         queue,
         limits,
         held: Vec::new(),
-        timeline_listeners: HashMap::new(),
+        timeline_listeners: Vec::new(),
         error_scopes: Vec::new(),
         uncaptured_errors_rx,
         lost: false,
@@ -2179,6 +2238,9 @@ fn handle_create_compute_pipeline_async(
     // Note: content selects the promise outcome from the result; Lost resolves
     // with the pipeline object and ValidationError carries the error kind that
     // selects the GPUPipelineError reason.
+    client
+        .error_generated
+        .set(matches!(result, ComputePipelineResult::ValidationError(_)));
     client.reply(WebGpuReplyBody::ComputePipeline { request, result });
 }
 
@@ -2996,9 +3058,9 @@ fn handle_create_render_pipeline_async(
             Ok(pipeline) => {
                 let errors = drain_wgpu_errors(&state);
                 match errors.into_iter().next() {
-                    Some(first) => Err(RenderPipelineResult::ValidationError(
-                        describe_wgpu_error(first),
-                    )),
+                    Some(first) => Err(RenderPipelineResult::ValidationError(describe_wgpu_error(
+                        first,
+                    ))),
                     None => Ok(pipeline),
                 }
             }
@@ -3029,6 +3091,9 @@ fn handle_create_render_pipeline_async(
     // Note: content selects the promise outcome from the result; Lost resolves
     // with the pipeline object and ValidationError carries the error kind that
     // selects the GPUPipelineError reason.
+    client
+        .error_generated
+        .set(matches!(result, RenderPipelineResult::ValidationError(_)));
     client.reply(WebGpuReplyBody::RenderPipeline { request, result });
 }
 
@@ -3665,9 +3730,10 @@ fn handle_finish(
     // Step 4 (Device timeline): Set commandBuffer.[[command_list]] to this.[[commands]].
     // Note: content runs the content-timeline steps and device-timeline steps
     // 1-3 (validationSucceeded, state ended, validation error) and sends
-    // Call::Finish only when validation succeeded. This handler encodes the
-    // recorded operations into a wgpu command buffer; command validation that
-    // would happen at recording time is performed here (graphics/README.md).
+    // Call::Finish only when validation succeeded there. This handler encodes
+    // the recorded operations into a wgpu command buffer; command validation
+    // that would happen at recording time is performed here, and an error
+    // generated here leaves the command buffer invalid (graphics/README.md).
     let mut encoder = device.create_command_encoder(&Default::default());
     for operation in operations {
         match operation {
@@ -4054,6 +4120,10 @@ fn handle_finish(
                 }
             }
         }
+    }
+    if client.error_generated.get() {
+        client.objects.insert(command_buffer_id, Resource::Invalid);
+        return;
     }
     let command_buffer = encoder.finish();
     // Step 5 (Device timeline): Set commandBuffer.[[used_bind_groups]] to this.[[used_bind_groups]].
@@ -4785,6 +4855,9 @@ fn lose_device(
         state.held.clear();
         std::mem::take(&mut state.timeline_listeners)
     };
+    if let Some(sender) = &client.trace_sender {
+        trace::log_lose_device(sender, client.client, device_id);
+    }
     // Step 2 (Device timeline): Issue the following steps on the content timeline of device.[[content device]]:
     // Step 2.1 (Content timeline): Resolve device.lost with a new GPUDeviceLostInfo with reason set to reason and message set to an implementation-defined value.
     // Note: content resolves device.lost from this DeviceLost reply.
@@ -4795,8 +4868,8 @@ fn lose_device(
     });
     // Step 3 (Device timeline): Complete any outstanding steps that are waiting until device becomes lost.
     // Note: each pending timeline-event listener issues its steps with the
-    // device-lost outcome.
-    for listener in listeners.into_values() {
+    // device-lost outcome, in registration order.
+    for (_, listener) in listeners {
         listener(TimelineEventOutcome::DeviceLost);
     }
 }
@@ -4855,6 +4928,7 @@ fn dispatch_one_error(
     if state.borrow().lost {
         return;
     }
+    client.error_generated.set(true);
     let captured = {
         let mut state = state.borrow_mut();
         let position = state

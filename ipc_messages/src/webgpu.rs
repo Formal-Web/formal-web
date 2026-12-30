@@ -6,13 +6,13 @@ use ipc::{IpcSender, SharedBytes};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wgpu_types::{
-    AdapterInfo, AddressMode, BindGroupLayoutEntry, BufferDescriptor, Color, ColorTargetState,
-    CompareFunction, DepthStencilState, DeviceDescriptor as WgpuDeviceDescriptor, DeviceLostReason,
-    Extent3d, FeatureLevel, Features, FilterMode, IndexFormat, Limits, LoadOp, MipmapFilterMode,
-    MultisampleState, PowerPreference, PrimitiveState, QuerySetDescriptor, SamplerDescriptor,
-    StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDescriptor,
-    TextureFormat, TextureViewDescriptor, VertexAttribute, VertexFormat, VertexStepMode,
-    BlendFactor, BlendOperation,
+    AdapterInfo, AddressMode, BindGroupLayoutEntry, BlendFactor, BlendOperation, BufferDescriptor,
+    Color, ColorTargetState, CompareFunction, DepthStencilState,
+    DeviceDescriptor as WgpuDeviceDescriptor, DeviceLostReason, Extent3d, FeatureLevel, Features,
+    FilterMode, IndexFormat, Limits, LoadOp, MipmapFilterMode, MultisampleState, PowerPreference,
+    PrimitiveState, QuerySetDescriptor, SamplerDescriptor, StoreOp, TexelCopyBufferInfo,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDescriptor, TextureFormat,
+    TextureViewDescriptor, VertexAttribute, VertexFormat, VertexStepMode,
 };
 
 /// <https://www.w3.org/TR/webgpu/#gpu-interface>

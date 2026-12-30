@@ -401,9 +401,11 @@ forwards the request to that thread; a `DeviceState` owns no poll thread.
 
 Asynchronous timeline events (`getCompilationInfo`, `onSubmittedWorkDone`)
 register their subsequent steps through `listen_for_timeline_event` in
-`src/webgpu/mod.rs`, keyed by the request id the event completes with.
-`lose_device` issues every still pending listener with the device-lost
-outcome, and normal completion arrives through `BackendEvent::TimelineEvent`.
+`src/webgpu/mod.rs`, keyed by the request id the event completes with. The
+table keeps registration order, so `lose_device` issuing every still pending
+listener with the device-lost outcome preserves the call order of
+`onSubmittedWorkDone` promises; normal completion arrives through
+`BackendEvent::TimelineEvent`.
 An operation that completes synchronously on the WebGPU thread (pipeline
 creation in `createComputePipelineAsync` and `createRenderPipelineAsync`)
 issues its subsequent steps directly without registering a listener.

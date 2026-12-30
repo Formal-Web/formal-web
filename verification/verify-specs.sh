@@ -252,6 +252,12 @@ settle 40
 navigate "verification/filesystem-copy-trace-page.html"
 settle 30
 
+# A page exercising the WebGPU asynchrony constraints: map and submitted-work
+# promises, a device destroyed with work-done promises pending, and objects
+# created from invalid objects.
+navigate "verification/webgpu-trace-page.html"
+settle 50
+
 webdriver_request DELETE "/session/${SESSION_ID}" >/dev/null
 SESSION_ID=""
 

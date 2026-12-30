@@ -11,9 +11,8 @@ use ipc_messages::webgpu::{
     DepthStencilAttachmentData, ErrorFilter, FragmentStateData, ObjectId, PipelineLayoutDescriptor,
     RenderPassDescriptorData, RenderPassTimestampWritesData, RenderPipelineDescriptor,
     ShaderModuleDescriptor, VertexBufferLayoutData, VertexStateData, address_mode_by_name,
-    blend_factor_by_name, blend_operation_by_name,
-    compare_function_by_name, feature_by_name, filter_mode_by_name, mipmap_filter_mode_by_name,
-    texture_format_by_name, vertex_format_by_name,
+    blend_factor_by_name, blend_operation_by_name, compare_function_by_name, feature_by_name,
+    filter_mode_by_name, mipmap_filter_mode_by_name, texture_format_by_name, vertex_format_by_name,
 };
 use js_engine::gc::{Finalize, Trace, store_host_any_traced};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
@@ -136,10 +135,7 @@ where
     Ok(value)
 }
 
-fn wrap_interface<T>(
-    ec: &mut dyn ExecutionContext<Types>,
-    data: T,
-) -> Completion<JsValue, Types>
+fn wrap_interface<T>(ec: &mut dyn ExecutionContext<Types>, data: T) -> Completion<JsValue, Types>
 where
     T: WebIdlInterface<Types> + Trace + Finalize + 'static,
 {

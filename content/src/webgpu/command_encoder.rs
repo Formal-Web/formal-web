@@ -18,7 +18,6 @@ use crate::webgpu::query_set::GpuQuerySet;
 use crate::webgpu::send_call;
 use crate::webgpu::{bind_group::GpuBindGroup, buffer::GpuBuffer};
 
-
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpucomputepasstimestampwrites>
 pub(crate) struct ComputePassTimestampWrites {
     /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepasstimestampwrites-queryset>
@@ -1422,4 +1421,3 @@ impl GpuRenderPassEncoder {
         }
     }
 }
-

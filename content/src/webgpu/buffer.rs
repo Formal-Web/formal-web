@@ -12,7 +12,10 @@ use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::error::{abort_error, operation_error};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{add_pending, send_call, send_call_with_shmem, take_pending};
+use crate::webgpu::{
+    add_pending, send_call, send_call_with_shmem, take_pending, trace_promise_call,
+    trace_promise_settled,
+};
 use crate::webidl::{create_array_buffer_from_bytes, rejected_promise};
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -209,6 +212,10 @@ impl GpuBuffer {
                     message: String::from("buffer map state is not unmapped"),
                 },
             )?;
+            let request = RequestId(self.next_request.get());
+            self.next_request.set(request.0 + 1);
+            trace_promise_call(ec, "MapAsync", client, request, device);
+            trace_promise_settled(ec, client, request);
             // Step 2.2: Return a promise rejected with OperationError.
             let reason = operation_error(ec);
             let promise = rejected_promise(reason, ec)?;
@@ -220,6 +227,7 @@ impl GpuBuffer {
         let request = RequestId(self.next_request.get());
         self.next_request.set(request.0 + 1);
         let range_size = size.unwrap_or_else(|| buffer_size.saturating_sub(offset));
+        trace_promise_call(ec, "MapAsync", client, request, device);
         {
             let mut state = self.state.borrow_mut();
             state.pending_map = Some(request);
@@ -351,7 +359,7 @@ pub(crate) fn unmap_shared(
     // Step 1: If this.[[pending_map]] is not null:
     if let Some(request) = pending_map {
         // Step 1.1: Reject this.[[pending_map]] with an AbortError.
-        reject_pending_map(ec, request)?;
+        reject_pending_map(ec, client, request)?;
         // Step 1.2: Set this.[[pending_map]] to null.
         shared.state.borrow_mut().pending_map = None;
         shared.state.borrow_mut().map_state = MapState::Unmapped;
@@ -461,6 +469,7 @@ impl GpuBuffer {
 
 fn reject_pending_map(
     ec: &mut dyn ExecutionContext<Types>,
+    client: ClientId,
     request: RequestId,
 ) -> Completion<(), Types> {
     let Some(pending) = take_pending(ec, request)? else {
@@ -469,6 +478,7 @@ fn reject_pending_map(
     let WebGpuPending::Map { resolvers, .. } = &pending else {
         return Ok(());
     };
+    trace_promise_settled(ec, client, request);
     let reason = abort_error(ec);
     if let Err(reject_error) = resolvers.clone().reject(reason, ec) {
         log::error!(
@@ -510,6 +520,8 @@ impl GpuBuffer {
         if !current {
             return Ok(());
         }
+        let client = state.borrow().client;
+        trace_promise_settled(ec, client, request);
         match result {
             MapResult::Mapped { bytes } => {
                 // Step 2 (Content timeline): Assert p is pending.

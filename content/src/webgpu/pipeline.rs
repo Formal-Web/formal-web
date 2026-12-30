@@ -19,7 +19,6 @@ use crate::webidl::bindings::create_interface_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
 
-
 /// <https://www.w3.org/TR/webgpu/#gpubindgrouplayout>
 #[gc_struct]
 pub(crate) struct GpuBindGroupLayout {

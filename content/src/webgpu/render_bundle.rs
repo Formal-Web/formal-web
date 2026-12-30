@@ -15,7 +15,6 @@ use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pipeline::GpuRenderPipeline;
 use crate::webgpu::send_call;
 
-
 pub(crate) struct BundleEncoderState {
     /// The render commands recorded so far.
     pub(crate) operations: Vec<RenderOp>,

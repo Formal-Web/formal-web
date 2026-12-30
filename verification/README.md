@@ -26,6 +26,34 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 | `FileSystem` | content `StorageManagerGetDirectory`/`FileSystemDirectoryHandleGetFileHandle`/`FileSystemDirectoryHandleRemoveEntry`/`FileSystemFileHandleCreateWritable`/`WriteAChunkWithBufferSource`/`WriteAChunkWithFile`/`CloseAlgorithm`/`WriteAChunkRejectedInScript`/`WritableStreamAbort`/`FileSystemFileHandleCreateSyncAccessHandle`/`FileSystemSyncAccessHandleRead`/`FileSystemSyncAccessHandleWrite`/`FileSystemSyncAccessHandleClose`/`FileSystemFileHandleGetFile`/`BlobGetStream`/`RunTask`/`ResumeWorker`/`Unload`, net `StartFileSystemOperation`/`GetDirectorySteps`/`GetFileHandleSteps`/`RemoveEntrySteps`/`CreateWritableSteps`/`WriteAChunkSteps`/`WriteCopyChunk`/`CloseAlgorithmSteps`/`AbortAlgorithmSteps`/`CreateSyncAccessHandleSteps`/`ReadSteps`/`WriteSteps`/`CloseSteps`/`GetFileSteps`/`GetStreamSteps`/`ReadChunk`/`ReleaseEnvironment` | the File System Standard state machine from `FileSystem.tla`: per-storage-key file system queues and worker-pool operation dispatch/completion, locators, entries and locks, writable streams, sync access handles, get stream reads, script/parallel task queues and worker resumption, in a window, a child frame on a second storage key, and a dedicated worker |
 
+### WebGPU scope
+
+`WebGPU.tla` states the constraints of
+[asynchrony](https://www.w3.org/TR/webgpu/#asynchrony) and nothing about how
+the implementation meets them. The implementation enforces nothing on behalf of
+the model: trace validation reports whether `wgpu`, the channels and the event
+loop kept each constraint in the recorded run.
+
+| Invariant | Constraint |
+|---|---|
+| `WorkDoneInCallOrder` | `onSubmittedWorkDone` promises of one queue settle in call order |
+| `EarlierMapsSettleBeforeWorkDone` | a `mapAsync` promise settles before a later `onSubmittedWorkDone` promise of the same device |
+| `InvalidityContagious` | on a device that is not lost, creating from or submitting an invalid or foreign object generates an error |
+| `SettledOnce`, `AllPromisesSettled` | each traced promise settles exactly once |
+
+Content traces `MapAsync`, `OnSubmittedWorkDone` and `Settle`, the last one
+where it settles the promise, so the recorded order is the order script
+observes. Graphics traces `Create`, `Submit` and `LoseDevice`. A `Create` or
+`Submit` event is `errored` when handling the call generated a `GPUError`.
+
+`Finish` and `CreateRenderBundle` are traced without the objects their recorded
+operations name, so contagion into an encoder is unchecked. Content's separate
+`ReportValidationError` calls are not attributed to a creation call. The trace
+page runs only in a window and exercises `mapAsync` with `WRITE` mode only; a
+dedicated-worker page, `READ` mode, and a submit that writes to the mapped
+buffer remain uncovered.
+
+
 ### Navigation scope
 
 Creating a navigable takes two steps: the content process creates the

@@ -597,7 +597,10 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
     webgpu_runtime: &webgpu::WebGpuRuntime,
 ) -> bool {
     match cmd {
-        GraphicsCommand::SetTraceSender(sender) => tla_tracer.set_sender(sender),
+        GraphicsCommand::SetTraceSender(sender) => {
+            webgpu_runtime.set_trace_sender(sender.clone());
+            tla_tracer.set_sender(sender);
+        }
         GraphicsCommand::RegisterWebview { webview_id } => {
             // A child navigable's frames are composed by the root webview's
             // compositor (`PaintFrame` remaps them), so a slot for the child

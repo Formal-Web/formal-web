@@ -30,7 +30,7 @@ use ipc_messages::webgpu::{
 use js_engine::{Completion, ExecutionContext};
 
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::adapter::GpuAdapter;
 use crate::webgpu::buffer::GpuBuffer;
 use crate::webgpu::canvas::has_current_canvas_texture;
@@ -40,6 +40,33 @@ use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::pipeline::{GpuComputePipeline, GpuRenderPipeline};
 use crate::webgpu::queue::GpuQueue;
 use crate::webgpu::shader_module::GpuShaderModule;
+
+pub(crate) fn trace_id(client: ClientId, id: usize) -> String {
+    format!("{}:{id}", client.uuid)
+}
+
+/// Trace the call that created a promise the ordering constraints cover.
+#[track_caller]
+pub(crate) fn trace_promise_call(
+    ec: &mut dyn ExecutionContext<Types>,
+    event: &str,
+    client: ClientId,
+    request: RequestId,
+    device: ObjectId,
+) {
+    let args = vec![trace_id(client, request.0), trace_id(client, device.0)];
+    log_tla_event(ec, "WebGPU", event, args);
+}
+
+/// Trace the settlement of such a promise, where script can observe the order.
+#[track_caller]
+pub(crate) fn trace_promise_settled(
+    ec: &mut dyn ExecutionContext<Types>,
+    client: ClientId,
+    request: RequestId,
+) {
+    log_tla_event(ec, "WebGPU", "Settle", vec![trace_id(client, request.0)]);
+}
 
 pub(crate) fn next_object_id(next: &Rc<Cell<usize>>) -> ObjectId {
     let id = next.get();
@@ -141,7 +168,7 @@ pub(crate) fn handle_webgpu_reply(
                 GpuBuffer::resolve_map_reply(global_scope, request, result, ec)?;
             }
             WebGpuReplyBody::WorkDone { request } => {
-                GpuQueue::resolve_on_submitted_work_done(global_scope, request, ec)?;
+                GpuQueue::resolve_on_submitted_work_done(global_scope, client, request, ec)?;
             }
             WebGpuReplyBody::ErrorScope { request, result } => {
                 GpuDevice::resolve_pop_error_scope(global_scope, request, result, ec)?;
@@ -150,21 +177,24 @@ pub(crate) fn handle_webgpu_reply(
                 GpuDevice::resolve_uncaptured_error(device, error, ec)?;
             }
             WebGpuReplyBody::CompilationInfo { request, messages } => {
-                GpuShaderModule::resolve_get_compilation_info(
-                    global_scope,
-                    request,
-                    messages,
-                    ec,
-                )?;
+                GpuShaderModule::resolve_get_compilation_info(global_scope, request, messages, ec)?;
             }
             WebGpuReplyBody::ComputePipeline { request, result } => {
                 GpuComputePipeline::resolve_create_compute_pipeline(
-                    global_scope, client, request, result, ec,
+                    global_scope,
+                    client,
+                    request,
+                    result,
+                    ec,
                 )?;
             }
             WebGpuReplyBody::RenderPipeline { request, result } => {
                 GpuRenderPipeline::resolve_create_render_pipeline(
-                    global_scope, client, request, result, ec,
+                    global_scope,
+                    client,
+                    request,
+                    result,
+                    ec,
                 )?;
             }
             WebGpuReplyBody::DeviceLost {

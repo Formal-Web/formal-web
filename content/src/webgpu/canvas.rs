@@ -16,7 +16,6 @@ use crate::webgpu::send_call;
 use crate::webgpu::texture::GpuTexture;
 use crate::webidl::dom_exception::invalid_state_error_value;
 
-
 /// The canvas a ``GPUCanvasContext`` is bound to.
 #[derive(Clone)]
 pub(crate) enum CanvasOwner {
@@ -203,11 +202,7 @@ impl GpuCanvasContext {
                 .as_ref()
                 .map(|current| current.texture.clone())
                 .filter(|texture| !texture.is_destroyed());
-            (
-                configuration,
-                existing,
-                self.dimensions(),
-            )
+            (configuration, existing, self.dimensions())
         };
         // Step 1: If this.[[configuration]] is null, throw an InvalidStateError and return.
         // Step 2: Assert this.[[textureDescriptor]] is not null.

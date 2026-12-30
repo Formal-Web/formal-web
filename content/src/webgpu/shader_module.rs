@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::webgpu::{
-    Call, ClientId, CompilationMessageData, CompilationMessageKind, RequestId,
+    Call, ClientId, CompilationMessageData, CompilationMessageKind, ObjectId, RequestId,
 };
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
@@ -12,7 +12,7 @@ use crate::js::Types;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{add_pending, send_call};
+use crate::webgpu::{add_pending, send_call, trace_promise_call, trace_promise_settled};
 use crate::webidl::bindings::create_interface_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -113,6 +113,9 @@ pub(crate) struct GpuShaderModule {
     /// The WebGPU client this shader module belongs to.
     #[ignore_trace]
     pub(crate) client: ClientId,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
+    #[ignore_trace]
+    pub(crate) device: ObjectId,
     /// The allocator for request ids created for this shader module.
     #[ignore_trace]
     pub(crate) next_request: Rc<Cell<usize>>,
@@ -133,12 +136,14 @@ impl GpuObjectBase for GpuShaderModule {
 impl GpuShaderModule {
     pub(crate) fn new(
         client: ClientId,
+        device: ObjectId,
         next_request: Rc<Cell<usize>>,
         handle: ObjectHandle,
         label: String,
     ) -> Self {
         Self {
             client,
+            device,
             next_request,
             handle,
             label: Rc::new(RefCell::new(label)),
@@ -156,6 +161,7 @@ impl GpuShaderModule {
         // Step 3: Issue the synchronization steps on the Device timeline of this.
         let request = RequestId(self.next_request.get());
         self.next_request.set(request.0 + 1);
+        trace_promise_call(ec, "GetCompilationInfo", self.client, request, self.device);
         add_pending(ec, WebGpuPending::CompilationInfo { request, resolvers })?;
         send_call(
             ec,
@@ -182,6 +188,9 @@ impl GpuShaderModule {
         let WebGpuPending::CompilationInfo { resolvers, .. } = pending else {
             return Ok(());
         };
+        if let Some(client) = global_scope.webgpu_client_id() {
+            trace_promise_settled(ec, client, request);
+        }
         // Step 1 (Content timeline): Let info be a new GPUCompilationInfo.
         // Step 2 (Content timeline): Let messages be a list of any errors, warnings, or informational messages generated during shader module creation for this, or the empty list [] if the device was lost.
         // Step 3 (Content timeline): For each message in messages: ...

@@ -464,10 +464,10 @@ enum Resource {
     Buffer(BufferResource),
     Texture(TextureResource),
     TextureView(TextureViewResource),
-    Sampler(wgpu::Sampler),
+    Sampler(SamplerResource),
     ShaderModule(ShaderModuleResource),
     BindGroupLayout(BindGroupLayoutResource),
-    PipelineLayout(wgpu::PipelineLayout),
+    PipelineLayout(PipelineLayoutResource),
     BindGroup(wgpu::BindGroup, Vec<ExternalTexture>, Vec<ResourceUse>),
     ComputePipeline(wgpu::ComputePipeline),
     RenderPipeline(wgpu::RenderPipeline),
@@ -514,6 +514,8 @@ struct TextureResource {
 
 #[derive(Clone)]
 struct TextureViewResource {
+    /// The backend device object id.
+    device: ObjectId,
     /// The backend texture object id.
     texture: ObjectId,
     /// The backend texture view.
@@ -536,12 +538,28 @@ struct TextureViewResource {
     height: u32,
 }
 
+struct SamplerResource {
+    /// The backend device object id.
+    device: ObjectId,
+    /// The backend sampler.
+    sampler: wgpu::Sampler,
+}
+
 #[derive(Clone)]
 struct BindGroupLayoutResource {
+    /// The backend device object id.
+    device: ObjectId,
     /// The backend bind group layout.
     layout: wgpu::BindGroupLayout,
     /// The binding indices that are external textures.
     external_texture_bindings: Vec<u32>,
+}
+
+struct PipelineLayoutResource {
+    /// The backend device object id.
+    device: ObjectId,
+    /// The backend pipeline layout.
+    layout: wgpu::PipelineLayout,
 }
 
 #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
@@ -840,6 +858,12 @@ fn handle_incoming(
                 } if descriptor.mapped_at_creation => Some(*buffer),
                 _ => None,
             };
+            let map_async_request = match &call {
+                Call::MapAsync {
+                    buffer, request, ..
+                } => Some((*buffer, *request)),
+                _ => None,
+            };
             let mut traced = client_state.trace_sender.as_ref().and_then(|_| {
                 trace::traced_operation(&call, |queue| match client_state.objects.get(&queue) {
                     Some(Resource::Queue { device }) => Some(*device),
@@ -876,9 +900,34 @@ fn handle_incoming(
                     operation,
                     client_state.error_generated.get(),
                 );
-                if let Some(buffer) = mapped_at_creation_buffer {
-                    trace::log_resource_state(sender, client_state.client, buffer, "unavailable");
-                }
+            }
+            if let Some(buffer) = mapped_at_creation_buffer
+                && matches!(client_state.objects.get(&buffer), Some(Resource::Buffer(_)))
+            {
+                trace_event(
+                    client_state,
+                    "State",
+                    vec![
+                        trace::trace_id(client_state.client, buffer),
+                        String::from("unavailable"),
+                    ],
+                );
+            }
+            if let Some((buffer, request)) = map_async_request
+                && matches!(
+                    client_state.objects.get(&buffer),
+                    Some(Resource::Buffer(resource))
+                        if resource.current_map == Some(request)
+                )
+            {
+                trace_event(
+                    client_state,
+                    "State",
+                    vec![
+                        trace::trace_id(client_state.client, buffer),
+                        String::from("unavailable"),
+                    ],
+                );
             }
         }
     }
@@ -926,6 +975,14 @@ fn handle_backend_event(
         } => {
             if let Some(client_state) = clients.get_mut(&client) {
                 let Some(adapter) = result else {
+                    trace_event(
+                        client_state,
+                        "AdapterReady",
+                        vec![
+                            trace::request_id(client_state.client, request),
+                            String::from("null"),
+                        ],
+                    );
                     client_state.reply(WebGpuReplyBody::Adapter {
                         request,
                         adapter: None,
@@ -951,6 +1008,14 @@ fn handle_backend_event(
                         features,
                     }),
                 );
+                trace_event(
+                    client_state,
+                    "AdapterReady",
+                    vec![
+                        trace::request_id(client_state.client, request),
+                        String::from("adapter"),
+                    ],
+                );
                 client_state.reply(WebGpuReplyBody::Adapter {
                     request,
                     adapter: Some(Box::new(reply)),
@@ -968,6 +1033,20 @@ fn handle_backend_event(
         } => {
             if let Some(client_state) = clients.get_mut(&client) {
                 let limits = *limits;
+                let outcome = if result.is_ok() {
+                    "created"
+                } else {
+                    "operation-error"
+                };
+                trace_event(
+                    client_state,
+                    "DeviceReady",
+                    vec![
+                        trace::request_id(client_state.client, request),
+                        trace::trace_id(client_state.client, device_id),
+                        String::from(outcome),
+                    ],
+                );
                 match result {
                     Ok(device_and_queue) => {
                         let (device, queue) = *device_and_queue;
@@ -1018,6 +1097,25 @@ fn handle_backend_event(
             if let Some(client_state) = clients.get(&client)
                 && let Some(state) = device_state(client_state, device)
             {
+                let listener_pending = state
+                    .borrow()
+                    .timeline_listeners
+                    .iter()
+                    .any(|(listener_event, _)| *listener_event == event);
+                if listener_pending {
+                    let event_name = match &data {
+                        TimelineEventData::WorkDone => "WorkDoneComplete",
+                        TimelineEventData::CompilationInfo(_) => "CompilationInfoComplete",
+                    };
+                    trace_event(
+                        client_state,
+                        event_name,
+                        vec![
+                            trace::request_id(client_state.client, event),
+                            trace::trace_id(client_state.client, device),
+                        ],
+                    );
+                }
                 complete_timeline_event(&state, event, data);
             }
         }
@@ -1334,7 +1432,14 @@ fn handle_call(
                 _ => false,
             };
             if destroyed {
-                trace_resource_state(client, query_set, "destroyed");
+                trace_event(
+                    client,
+                    "State",
+                    vec![
+                        trace::trace_id(client.client, query_set),
+                        String::from("destroyed"),
+                    ],
+                );
             }
         }
         Call::CreateRenderBundle {
@@ -1554,9 +1659,25 @@ fn device_state(client: &ClientState, device_id: ObjectId) -> Option<Rc<RefCell<
     }
 }
 
-fn trace_resource_state(client: &ClientState, resource: ObjectId, state: &str) {
+fn trace_event(client: &ClientState, event: &str, args: Vec<String>) {
     if let Some(sender) = &client.trace_sender {
-        trace::log_resource_state(sender, client.client, resource, state);
+        trace::log_event(sender, event, args);
+    }
+}
+
+fn error_filter_name(filter: ErrorFilter) -> &'static str {
+    match filter {
+        ErrorFilter::Validation => "validation",
+        ErrorFilter::OutOfMemory => "out-of-memory",
+        ErrorFilter::Internal => "internal",
+    }
+}
+
+fn gpu_error_kind_name(kind: GpuErrorKind) -> &'static str {
+    match kind {
+        GpuErrorKind::Validation => "validation",
+        GpuErrorKind::OutOfMemory => "out-of-memory",
+        GpuErrorKind::Internal => "internal",
     }
 }
 
@@ -1798,7 +1919,14 @@ fn handle_destroy_buffer(client: &mut ClientState, buffer_id: ObjectId) {
         // `destroyed` for command buffers that use it.
     }
     if destroyed {
-        trace_resource_state(client, buffer_id, "destroyed");
+        trace_event(
+            client,
+            "State",
+            vec![
+                trace::trace_id(client.client, buffer_id),
+                String::from("destroyed"),
+            ],
+        );
     }
 }
 
@@ -1920,7 +2048,6 @@ fn handle_map_async(
         buffer_resource.map_size = size;
         buffer_resource.mapped = false;
     }
-    trace_resource_state(client, buffer_id, "unavailable");
     // Step 5 (Device timeline): When either of the following events occur (whichever comes first), or if either has already occurred: The device timeline becomes informed of the completion of an unspecified queue timeline point after the completion of currently-enqueued operations that use this and no later than the completion of all currently-enqueued operations (regardless of whether they use this); this.[[device]] becomes lost. Then issue the subsequent steps on the device timeline of this.[[device]].
     // Note: the wgpu map callback reports the completion through
     // BackendEvent::Map to handle_map_callback.
@@ -1985,6 +2112,16 @@ fn handle_map_callback(
     // or a destroyed buffer reports an aborted failure to content instead of
     // running the success steps.
     if current != Some(request) || destroyed {
+        trace_event(
+            client,
+            "MapComplete",
+            vec![
+                trace::request_id(client.client, request),
+                trace::trace_id(client.client, device_id),
+                trace::trace_id(client.client, buffer_id),
+                String::from("aborted"),
+            ],
+        );
         client.reply(WebGpuReplyBody::Map {
             request,
             result: MapResult::Failed { aborted: true },
@@ -1997,8 +2134,25 @@ fn handle_map_callback(
             buffer_resource.mapped = false;
         }
         if !destroyed {
-            trace_resource_state(client, buffer_id, "available");
+            trace_event(
+                client,
+                "State",
+                vec![
+                    trace::trace_id(client.client, buffer_id),
+                    String::from("available"),
+                ],
+            );
         }
+        trace_event(
+            client,
+            "MapComplete",
+            vec![
+                trace::request_id(client.client, request),
+                trace::trace_id(client.client, device_id),
+                trace::trace_id(client.client, buffer_id),
+                String::from("failed"),
+            ],
+        );
         client.reply(WebGpuReplyBody::Map {
             request,
             result: MapResult::Failed { aborted: false },
@@ -2027,8 +2181,25 @@ fn handle_map_callback(
                     buffer_resource.mapped = false;
                 }
                 if !destroyed {
-                    trace_resource_state(client, buffer_id, "available");
+                    trace_event(
+                        client,
+                        "State",
+                        vec![
+                            trace::trace_id(client.client, buffer_id),
+                            String::from("available"),
+                        ],
+                    );
                 }
+                trace_event(
+                    client,
+                    "MapComplete",
+                    vec![
+                        trace::request_id(client.client, request),
+                        trace::trace_id(client.client, device_id),
+                        trace::trace_id(client.client, buffer_id),
+                        String::from("failed"),
+                    ],
+                );
                 client.reply(WebGpuReplyBody::Map {
                     request,
                     result: MapResult::Failed { aborted: false },
@@ -2042,6 +2213,16 @@ fn handle_map_callback(
     if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id) {
         buffer_resource.mapped = true;
     }
+    trace_event(
+        client,
+        "MapComplete",
+        vec![
+            trace::request_id(client.client, request),
+            trace::trace_id(client.client, device_id),
+            trace::trace_id(client.client, buffer_id),
+            String::from("mapped"),
+        ],
+    );
     client.reply(WebGpuReplyBody::Map {
         request,
         result: MapResult::Mapped { bytes },
@@ -2125,7 +2306,14 @@ fn handle_unmap(
         buffer_resource.mapped = false;
     }
     if !destroyed && had_mapping {
-        trace_resource_state(client, buffer_id, "available");
+        trace_event(
+            client,
+            "State",
+            vec![
+                trace::trace_id(client.client, buffer_id),
+                String::from("available"),
+            ],
+        );
     }
 }
 
@@ -2164,8 +2352,10 @@ fn handle_write_buffer(
     };
     let buffer_handle = buffer_resource.buffer.clone();
     let buffer_size = buffer_resource.size;
+    let buffer_device = buffer_resource.device;
     let destroyed = buffer_resource.destroyed;
     let mapped = buffer_resource.mapped;
+    let pending_map = buffer_resource.current_map.is_some();
     let usage = buffer_resource.usage;
     let Some(region) = shmem_regions.get(&data_shmem_key) else {
         dispatch_one_error(
@@ -2182,10 +2372,14 @@ fn handle_write_buffer(
     // Step 1 (Device timeline): If any of the following conditions are unsatisfied, generate a validation error and return. buffer is valid to use with this. buffer.[[internal state]] is "available". buffer.usage includes COPY_DST. bufferOffset, converted to bytes, is a multiple of 4 bytes. bufferOffset + contentsSize, converted to bytes, ≤ buffer.size bytes.
     let bytes = region.as_slice();
     let mut validation_message = None;
-    if destroyed {
+    if buffer_device != device_id {
+        validation_message = Some(String::from("buffer belongs to another device"));
+    } else if destroyed {
         validation_message = Some(String::from("buffer is destroyed"));
     } else if mapped {
         validation_message = Some(String::from("buffer is mapped"));
+    } else if pending_map {
+        validation_message = Some(String::from("buffer has a pending map"));
     } else if !usage.contains(wgpu::BufferUsages::COPY_DST) {
         validation_message = Some(String::from("buffer usage does not include COPY_DST"));
     } else if data_len > bytes.len() {
@@ -2370,10 +2564,25 @@ fn handle_create_compute_pipeline(
         client.objects.insert(pipeline_id, Resource::Invalid);
         return;
     };
+    if module_resource.device != device_id {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from("pipeline shader module belongs to another device"),
+            },
+        );
+        client.objects.insert(pipeline_id, Resource::Invalid);
+        return;
+    }
     let module = &module_resource.module;
     let layout = match descriptor.layout {
         Some(layout_id) => match client.objects.get(&layout_id) {
-            Some(Resource::PipelineLayout(layout)) => Some(layout.clone()),
+            Some(Resource::PipelineLayout(layout)) if layout.device == device_id => {
+                Some(layout.layout.clone())
+            }
             _ => {
                 dispatch_one_error(
                     client,
@@ -2422,6 +2631,7 @@ fn handle_create_compute_pipeline(
 fn create_compute_pipeline_capturing_error(
     client: &ClientState,
     state: &Rc<RefCell<DeviceState>>,
+    device_id: ObjectId,
     descriptor: &ComputePipelineDescriptor,
 ) -> Result<wgpu::ComputePipeline, ComputePipelineResult> {
     if state.borrow().lost {
@@ -2429,7 +2639,15 @@ fn create_compute_pipeline_capturing_error(
     }
     let device = state.borrow().device.clone();
     let module = match client.objects.get(&descriptor.module) {
-        Some(Resource::ShaderModule(module_resource)) => module_resource.module.clone(),
+        Some(Resource::ShaderModule(module_resource)) => {
+            if module_resource.device != device_id {
+                return Err(ComputePipelineResult::ValidationError(GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("pipeline shader module belongs to another device"),
+                }));
+            }
+            module_resource.module.clone()
+        }
         _ => {
             return Err(ComputePipelineResult::ValidationError(GpuErrorData {
                 kind: GpuErrorKind::Validation,
@@ -2439,7 +2657,9 @@ fn create_compute_pipeline_capturing_error(
     };
     let layout = match descriptor.layout {
         Some(layout_id) => match client.objects.get(&layout_id) {
-            Some(Resource::PipelineLayout(layout)) => Some(layout.clone()),
+            Some(Resource::PipelineLayout(layout)) if layout.device == device_id => {
+                Some(layout.layout.clone())
+            }
             _ => {
                 return Err(ComputePipelineResult::ValidationError(GpuErrorData {
                     kind: GpuErrorKind::Validation,
@@ -2491,7 +2711,12 @@ fn handle_create_compute_pipeline_async(
         return;
     };
     // Step 1 (Device timeline): Let pipeline be a new GPUComputePipeline created as if this.createComputePipeline() was called with descriptor, except capturing any errors as error, rather than dispatching them to the device.
-    let creation = create_compute_pipeline_capturing_error(client, &state, &descriptor);
+    let dependencies: Vec<ObjectId> = descriptor
+        .layout
+        .into_iter()
+        .chain([descriptor.module])
+        .collect();
+    let creation = create_compute_pipeline_capturing_error(client, &state, device_id, &descriptor);
     let (resource, result) = match creation {
         Ok(pipeline) => (
             Resource::ComputePipeline(pipeline),
@@ -2516,9 +2741,40 @@ fn handle_create_compute_pipeline_async(
     // Note: content selects the promise outcome from the result; Lost resolves
     // with the pipeline object and ValidationError carries the error kind that
     // selects the GPUPipelineError reason.
-    client
-        .error_generated
-        .set(matches!(result, ComputePipelineResult::ValidationError(_)));
+    let errored = matches!(&result, ComputePipelineResult::ValidationError(_));
+    let outcome = match &result {
+        ComputePipelineResult::Created => "created",
+        ComputePipelineResult::Lost => "lost",
+        ComputePipelineResult::ValidationError(error) => {
+            if error.kind == GpuErrorKind::Validation {
+                "validation-error"
+            } else {
+                "internal-error"
+            }
+        }
+    };
+    let mut create_args = vec![
+        trace::trace_id(client.client, pipeline_id),
+        trace::trace_id(client.client, device_id),
+        String::from(if errored { "errored" } else { "ok" }),
+        String::from("computePipeline"),
+    ];
+    create_args.extend(
+        dependencies
+            .iter()
+            .map(|id| trace::trace_id(client.client, *id)),
+    );
+    trace_event(client, "Create", create_args);
+    trace_event(
+        client,
+        "PipelineComplete",
+        vec![
+            trace::request_id(client.client, request),
+            trace::trace_id(client.client, device_id),
+            String::from(outcome),
+        ],
+    );
+    client.error_generated.set(errored);
     client.reply(WebGpuReplyBody::ComputePipeline { request, result });
 }
 
@@ -2560,6 +2816,7 @@ fn handle_get_bind_group_layout(
     client.objects.insert(
         layout_id,
         Resource::BindGroupLayout(BindGroupLayoutResource {
+            device: device_id,
             layout,
             external_texture_bindings: Vec::new(),
         }),
@@ -2630,7 +2887,7 @@ fn handle_create_bind_group(
     // step 2 are left to wgpu::Device::create_bind_group validation.
     let device = state.borrow().device.clone();
     let (layout, external_texture_bindings) = match client.objects.get(&descriptor.layout) {
-        Some(Resource::BindGroupLayout(layout)) => (
+        Some(Resource::BindGroupLayout(layout)) if layout.device == device_id => (
             layout.layout.clone(),
             layout.external_texture_bindings.clone(),
         ),
@@ -2666,7 +2923,7 @@ fn handle_create_bind_group(
                 offset,
                 size,
             } => match client.objects.get(buffer) {
-                Some(Resource::Buffer(buffer_resource)) => {
+                Some(Resource::Buffer(buffer_resource)) if buffer_resource.device == device_id => {
                     let effective_size = match size {
                         Some(size) => *size,
                         None => buffer_resource.size.saturating_sub(*offset),
@@ -2695,8 +2952,8 @@ fn handle_create_bind_group(
             },
             BindGroupResourceDescriptor::Sampler(sampler_id) => {
                 match client.objects.get(sampler_id) {
-                    Some(Resource::Sampler(sampler)) => {
-                        resources.push(OwnedBindingResource::Sampler(sampler.clone()));
+                    Some(Resource::Sampler(sampler)) if sampler.device == device_id => {
+                        resources.push(OwnedBindingResource::Sampler(sampler.sampler.clone()));
                     }
                     _ => {
                         validation_message = Some(String::from("bind group sampler is invalid"));
@@ -2706,7 +2963,7 @@ fn handle_create_bind_group(
             }
             BindGroupResourceDescriptor::TextureView(view_id) => {
                 match client.objects.get(view_id) {
-                    Some(Resource::TextureView(view)) => {
+                    Some(Resource::TextureView(view)) if view.device == device_id => {
                         used_resources.push(ResourceUse::Texture(view.texture));
                         if expects_external_texture {
                             if let Some(message) = external_texture_validation_message(view) {
@@ -2729,13 +2986,14 @@ fn handle_create_bind_group(
             }
             BindGroupResourceDescriptor::Texture(texture_id) => {
                 match client.objects.get(texture_id) {
-                    Some(Resource::Texture(texture)) => {
+                    Some(Resource::Texture(texture)) if texture.device == device_id => {
                         let dimension = match texture.descriptor.dimension {
                             TextureDimension::D1 => TextureViewDimension::D1,
                             TextureDimension::D2 => TextureViewDimension::D2,
                             TextureDimension::D3 => TextureViewDimension::D3,
                         };
                         let view = TextureViewResource {
+                            device: device_id,
                             texture: *texture_id,
                             view: texture
                                 .texture
@@ -2895,7 +3153,14 @@ fn handle_destroy_texture(client: &mut ClientState, texture_id: ObjectId) {
         // for command buffers that use it.
     };
     if destroyed {
-        trace_resource_state(client, texture_id, "destroyed");
+        trace_event(
+            client,
+            "State",
+            vec![
+                trace::trace_id(client.client, texture_id),
+                String::from("destroyed"),
+            ],
+        );
     }
 }
 
@@ -2925,6 +3190,19 @@ fn handle_create_texture_view(
             client.objects.insert(view_id, Resource::Invalid);
             return;
         };
+        if texture.device != device_id {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("texture view texture belongs to another device"),
+                },
+            );
+            client.objects.insert(view_id, Resource::Invalid);
+            return;
+        }
         let default_dimension = match texture.descriptor.dimension {
             TextureDimension::D1 => TextureViewDimension::D1,
             TextureDimension::D2 => {
@@ -2993,6 +3271,7 @@ fn handle_create_texture_view(
         // Note: renderExtent is not stored; the view record keeps the texture
         // width and height.
         TextureViewResource {
+            device: device_id,
             texture: texture_id,
             view,
             format,
@@ -3043,9 +3322,13 @@ fn handle_create_sampler(
         anisotropy_clamp: descriptor.anisotropy_clamp,
         border_color: None,
     });
-    client
-        .objects
-        .insert(sampler_id, Resource::Sampler(sampler));
+    client.objects.insert(
+        sampler_id,
+        Resource::Sampler(SamplerResource {
+            device: device_id,
+            sampler,
+        }),
+    );
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbindgrouplayout>
@@ -3098,6 +3381,7 @@ fn handle_create_bind_group_layout(
     client.objects.insert(
         layout_id,
         Resource::BindGroupLayout(BindGroupLayoutResource {
+            device: device_id,
             layout,
             external_texture_bindings,
         }),
@@ -3158,7 +3442,9 @@ fn handle_create_pipeline_layout(
             continue;
         };
         match client.objects.get(layout) {
-            Some(Resource::BindGroupLayout(layout)) => layouts.push(Some(layout.layout.clone())),
+            Some(Resource::BindGroupLayout(layout)) if layout.device == device_id => {
+                layouts.push(Some(layout.layout.clone()));
+            }
             _ => {
                 dispatch_one_error(
                     client,
@@ -3186,9 +3472,13 @@ fn handle_create_pipeline_layout(
         bind_group_layouts: &layout_refs,
         immediate_size: 0,
     });
-    client
-        .objects
-        .insert(layout_id, Resource::PipelineLayout(layout));
+    client.objects.insert(
+        layout_id,
+        Resource::PipelineLayout(PipelineLayoutResource {
+            device: device_id,
+            layout,
+        }),
+    );
 }
 
 /// Builds the wgpu render pipeline for device-timeline steps 1-2 of
@@ -3197,6 +3487,7 @@ fn handle_create_pipeline_layout(
 /// dispatching them.
 fn build_render_pipeline(
     client: &ClientState,
+    device_id: ObjectId,
     device: &wgpu::Device,
     descriptor: &RenderPipelineDescriptor,
 ) -> Result<wgpu::RenderPipeline, GpuErrorData> {
@@ -3260,7 +3551,15 @@ fn build_render_pipeline(
         }
     }
     let module = match client.objects.get(&descriptor.vertex.module) {
-        Some(Resource::ShaderModule(module_resource)) => module_resource.module.clone(),
+        Some(Resource::ShaderModule(module_resource)) => {
+            if module_resource.device != device_id {
+                return Err(GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("vertex shader module belongs to another device"),
+                });
+            }
+            module_resource.module.clone()
+        }
         _ => {
             return Err(GpuErrorData {
                 kind: GpuErrorKind::Validation,
@@ -3270,7 +3569,15 @@ fn build_render_pipeline(
     };
     let fragment_module = match &descriptor.fragment {
         Some(fragment) => match client.objects.get(&fragment.module) {
-            Some(Resource::ShaderModule(module_resource)) => Some(module_resource.module.clone()),
+            Some(Resource::ShaderModule(module_resource)) => {
+                if module_resource.device != device_id {
+                    return Err(GpuErrorData {
+                        kind: GpuErrorKind::Validation,
+                        message: String::from("fragment shader module belongs to another device"),
+                    });
+                }
+                Some(module_resource.module.clone())
+            }
             _ => {
                 return Err(GpuErrorData {
                     kind: GpuErrorKind::Validation,
@@ -3282,7 +3589,9 @@ fn build_render_pipeline(
     };
     let layout = match descriptor.layout {
         Some(layout_id) => match client.objects.get(&layout_id) {
-            Some(Resource::PipelineLayout(layout)) => Some(layout.clone()),
+            Some(Resource::PipelineLayout(layout)) if layout.device == device_id => {
+                Some(layout.layout.clone())
+            }
             _ => {
                 return Err(GpuErrorData {
                     kind: GpuErrorKind::Validation,
@@ -3374,7 +3683,7 @@ fn handle_create_render_pipeline(
     // is not checked here, and wgpu validates the pipeline descriptor and
     // reports errors through the device error handler.
     let device = state.borrow().device.clone();
-    let pipeline = match build_render_pipeline(client, &device, &descriptor) {
+    let pipeline = match build_render_pipeline(client, device_id, &device, &descriptor) {
         Ok(pipeline) => pipeline,
         Err(error) => {
             dispatch_one_error(client, device_id, &state, error);
@@ -3413,11 +3722,17 @@ fn handle_create_render_pipeline_async(
         return;
     };
     // Step 1 (Device timeline): Let pipeline be a new GPURenderPipeline created as if this.createRenderPipeline() was called with descriptor, except capturing any errors as error, rather than dispatching them to the device.
+    let dependencies: Vec<ObjectId> = descriptor
+        .layout
+        .into_iter()
+        .chain([descriptor.vertex.module])
+        .chain(descriptor.fragment.as_ref().map(|fragment| fragment.module))
+        .collect();
     let creation = if state.borrow().lost {
         Err(RenderPipelineResult::Lost)
     } else {
         let device = state.borrow().device.clone();
-        match build_render_pipeline(client, &device, &descriptor) {
+        match build_render_pipeline(client, device_id, &device, &descriptor) {
             Ok(pipeline) => {
                 let errors = drain_wgpu_errors(&state);
                 match errors.into_iter().next() {
@@ -3454,9 +3769,40 @@ fn handle_create_render_pipeline_async(
     // Note: content selects the promise outcome from the result; Lost resolves
     // with the pipeline object and ValidationError carries the error kind that
     // selects the GPUPipelineError reason.
-    client
-        .error_generated
-        .set(matches!(result, RenderPipelineResult::ValidationError(_)));
+    let errored = matches!(&result, RenderPipelineResult::ValidationError(_));
+    let outcome = match &result {
+        RenderPipelineResult::Created => "created",
+        RenderPipelineResult::Lost => "lost",
+        RenderPipelineResult::ValidationError(error) => {
+            if error.kind == GpuErrorKind::Validation {
+                "validation-error"
+            } else {
+                "internal-error"
+            }
+        }
+    };
+    let mut create_args = vec![
+        trace::trace_id(client.client, pipeline_id),
+        trace::trace_id(client.client, device_id),
+        String::from(if errored { "errored" } else { "ok" }),
+        String::from("renderPipeline"),
+    ];
+    create_args.extend(
+        dependencies
+            .iter()
+            .map(|id| trace::trace_id(client.client, *id)),
+    );
+    trace_event(client, "Create", create_args);
+    trace_event(
+        client,
+        "PipelineComplete",
+        vec![
+            trace::request_id(client.client, request),
+            trace::trace_id(client.client, device_id),
+            String::from(outcome),
+        ],
+    );
+    client.error_generated.set(errored);
     client.reply(WebGpuReplyBody::RenderPipeline { request, result });
 }
 
@@ -5268,11 +5614,28 @@ fn handle_push_error_scope(client: &mut ClientState, device_id: ObjectId, filter
         filter,
         errors: Vec::new(),
     });
+    trace_event(
+        client,
+        "PushErrorScope",
+        vec![
+            trace::trace_id(client.client, device_id),
+            String::from(error_filter_name(filter)),
+        ],
+    );
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
 fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request: RequestId) {
     let Some(state) = device_state(client, device_id) else {
+        trace_event(
+            client,
+            "PopErrorScope",
+            vec![
+                trace::trace_id(client.client, device_id),
+                String::from("operation-error"),
+                trace::request_id(client.client, request),
+            ],
+        );
         client.reply(WebGpuReplyBody::ErrorScope {
             request,
             result: ErrorScopeResult::OperationError,
@@ -5284,6 +5647,15 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
     // Step 1.1.1 (Content timeline): Resolve promise with null.
     // Note: content resolves the promise with null when it receives Error(None).
     if state.borrow().lost {
+        trace_event(
+            client,
+            "PopErrorScope",
+            vec![
+                trace::trace_id(client.client, device_id),
+                String::from("null"),
+                trace::request_id(client.client, request),
+            ],
+        );
         client.reply(WebGpuReplyBody::ErrorScope {
             request,
             result: ErrorScopeResult::Error(None),
@@ -5295,6 +5667,15 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
     // Step 3 (Device timeline): Let scope be the result of popping an item off of this.[[errorScopeStack]].
     let popped = state.borrow_mut().error_scopes.pop();
     let Some(scope) = popped else {
+        trace_event(
+            client,
+            "PopErrorScope",
+            vec![
+                trace::trace_id(client.client, device_id),
+                String::from("operation-error"),
+                trace::request_id(client.client, request),
+            ],
+        );
         client.reply(WebGpuReplyBody::ErrorScope {
             request,
             result: ErrorScopeResult::OperationError,
@@ -5307,6 +5688,19 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
     // Note: the first recorded error is selected; content creates the
     // GPUError object and resolves the promise from this reply.
     let error = scope.errors.into_iter().next();
+    let result_name = match &error {
+        Some(data) => gpu_error_kind_name(data.kind),
+        None => "null",
+    };
+    trace_event(
+        client,
+        "PopErrorScope",
+        vec![
+            trace::trace_id(client.client, device_id),
+            String::from(result_name),
+            trace::request_id(client.client, request),
+        ],
+    );
     client.reply(WebGpuReplyBody::ErrorScope {
         request,
         result: ErrorScopeResult::Error(error),
@@ -5352,9 +5746,11 @@ fn lose_device(
         state.held.clear();
         std::mem::take(&mut state.timeline_listeners)
     };
-    if let Some(sender) = &client.trace_sender {
-        trace::log_lose_device(sender, client.client, device_id);
-    }
+    trace_event(
+        client,
+        "LoseDevice",
+        vec![trace::trace_id(client.client, device_id)],
+    );
     // Step 2 (Device timeline): Issue the following steps on the content timeline of device.[[content device]]:
     // Step 2.1 (Content timeline): Resolve device.lost with a new GPUDeviceLostInfo with reason set to reason and message set to an implementation-defined value.
     // Note: content resolves device.lost from this DeviceLost reply.
@@ -5426,6 +5822,7 @@ fn dispatch_one_error(
         return;
     }
     client.error_generated.set(true);
+    let kind_name = gpu_error_kind_name(error.kind);
     let captured = {
         let mut state = state.borrow_mut();
         let position = state
@@ -5439,6 +5836,15 @@ fn dispatch_one_error(
             false
         }
     };
+    trace_event(
+        client,
+        "Error",
+        vec![
+            trace::trace_id(client.client, device_id),
+            String::from(kind_name),
+            String::from(if captured { "captured" } else { "uncaptured" }),
+        ],
+    );
     if !captured {
         client.reply(WebGpuReplyBody::UncapturedError {
             device: device_id,

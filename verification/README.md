@@ -21,45 +21,53 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 | Spec | Events traced (producer) | Validates |
 |---|---|---|
 | `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled`/`AbandonNavigation`/`FinalizeCrossDocumentNavigation`, and content `ParsingDone`/`DomContentLoaded`/`NothingDelaysLoad`/`DocumentLoad` for the document load lifecycle | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, several navigations in flight at once, and every document's browsing context group, origin, site and agent cluster; and the asynchronous points of each document's load lifecycle |
-| `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
+| `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (a frame was stored under its own navigable id; the top-level frame's store satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle, under its own navigable id), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `IndexedDB` | content `IDBFactoryOpen`/`IDBFactoryDeleteDatabase`/`IDBFactoryDatabases`/`IDBDatabaseTransaction`/`IDBDatabaseClose`/`IDBDatabaseCreateObjectStore`/`IDBDatabaseDeleteObjectStore`/`IDBObjectStoreCreateIndex`/`IDBObjectStoreDeleteIndex`/`IDBTransactionCommit`/`IDBTransactionAbort`/`AsynchronouslyExecuteRequest`/`AsynchronouslyExecuteRequestAgain`, net `AddToConnectionQueue`/`CreateTransaction`/`UpdateParallelStoreAndIndexSets`/`AddToParallelRequestList`/`DispatchExecuteRequest`/`BeginCommitATransaction`/`AbortATransaction`/`RecordTransactionCommitted`/`SetClosePendingFlag`/`RecordDispatchedVersionChangeEvent`/`SnapshotTheSetOfDatabases`/`DescribeDatabase`/`CompleteDescribeDatabase`/`OpenADatabaseConnection`/`DeleteADatabase`/`WaitForAllEventsToBeFired`/`UpgradeADatabase`/`ExecuteRequest`/`StartATransaction`/`WriteOutstandingChanges`/`WaitForUpgradeTransactionToFinish`/`FinishDeletingADatabase`/`CloseADatabaseConnection`/`ForceCloseADatabaseConnection`/`RequestEventFinished`/`TransactionInactive`/`CopyRequested`/`CopyBytesDelivered`/`AutomaticallyCommitATransaction`, content `FireUpgradeNeededEvent`/`FireEventAtOpenRequest`/`FireVersionChangeEvent`/`FireASuccessEvent`/`FireAnErrorEvent`/`FireAbortErrorAtRequest`/`AbortTransactionSteps`/`FireCompleteEvent`/`FireAbortEvent`/`FireCloseEvent`/`SettlePromise`/`ReturnFromUpgradeNeededHandler`/`ReturnFromVersionChangeHandler`/`ReturnFromSuccessHandler`/`ReturnFromErrorHandler`/`ReturnFromCompleteHandler`/`ReturnFromAbortHandler`/`ReturnFromOtherHandler`/`CleanupATransaction` | the Indexed Database state machine from `IndexedDB.tla` (the design document's model): connection queues, open/upgrade/blocking waits, upgrade transactions, request execution and transaction commit, with transaction ids aliased from the implementation's ids to the model's creation sequence, and the copy pairing for requests whose stored value references file bytes |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 | `FileSystem` | content `StorageManagerGetDirectory`/`FileSystemDirectoryHandleGetFileHandle`/`FileSystemDirectoryHandleRemoveEntry`/`FileSystemFileHandleCreateWritable`/`WriteAChunkWithBufferSource`/`WriteAChunkWithFile`/`CloseAlgorithm`/`WriteAChunkRejectedInScript`/`WritableStreamAbort`/`FileSystemFileHandleCreateSyncAccessHandle`/`FileSystemSyncAccessHandleRead`/`FileSystemSyncAccessHandleWrite`/`FileSystemSyncAccessHandleClose`/`FileSystemFileHandleGetFile`/`BlobGetStream`/`RunTask`/`ResumeWorker`/`Unload`, net `StartFileSystemOperation`/`GetDirectorySteps`/`GetFileHandleSteps`/`RemoveEntrySteps`/`CreateWritableSteps`/`WriteAChunkSteps`/`WriteCopyChunk`/`CloseAlgorithmSteps`/`AbortAlgorithmSteps`/`CreateSyncAccessHandleSteps`/`ReadSteps`/`WriteSteps`/`CloseSteps`/`GetFileSteps`/`GetStreamSteps`/`ReadChunk`/`ReleaseEnvironment` | the File System Standard state machine from `FileSystem.tla`: per-storage-key file system queues and worker-pool operation dispatch/completion, locators, entries and locks, writable streams, sync access handles, get stream reads, script/parallel task queues and worker resumption, in a window, a child frame on a second storage key, and a dedicated worker |
 
 ### WebGPU scope
 
-`WebGPU.tla` states the constraints of
-[asynchrony](https://www.w3.org/TR/webgpu/#asynchrony),
-[invalidity](https://www.w3.org/TR/webgpu/#invalidity) and the
-[submit](https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit) resource-availability
-requirement, and nothing about how the implementation meets them. The
-implementation enforces nothing on behalf of the model: trace validation reports
-whether `wgpu`, the channels and the event loop kept each constraint in the
-recorded run.
+`WebGPU.tla` states the constraints formal-web's device-timeline backend
+maintains: object invalidity, resource lifecycle and mapping state,
+command-buffer used resources and submission, queue-operation validation,
+error scopes, promise ordering, and device loss. It does not model descriptor
+validation, limits, shader compilation, or wgpu's internal execution; trace
+validation reports whether the content and graphics processes kept each
+constraint in the recorded run.
 
 | Invariant | Constraint |
 |---|---|
 | `WorkDoneInCallOrder` | `onSubmittedWorkDone` promises of one queue settle in call order |
 | `EarlierMapsSettleBeforeWorkDone` | a `mapAsync` promise settles before a later `onSubmittedWorkDone` promise of the same device |
-| `InvalidityContagious` | on a device that is not lost, creating from or submitting an invalid or foreign object generates an error |
+| `InvalidityContagious` | on a device that is not lost, creating from or using an invalid or foreign object in a submit, queue write, or `mapAsync` generates an error |
 | `ResourceStateCheckedAtSubmit` | on a device that is not lost, submitting a command buffer whose used buffer is unavailable or whose used texture or query set is destroyed generates an error |
-| `SettledOnce`, `AllPromisesSettled` | each traced promise settles exactly once |
+| `ResourceStateCheckedAtUse` | `writeBuffer`, `writeTexture`, and `mapAsync` require an available buffer, or a live texture, respectively |
+| `SubmitCommandBuffersUnique` | a submit listing the same command buffer twice generates an error |
+| `ErrorScopesFollowSpec` | an error is captured by the current matching scope, a pop returns an error from the popped scope or null, and an empty stack rejects with OperationError |
+| `LostDeviceGeneratesNoError` | no error is generated for a device that is lost |
+| `TypeOK` | buffer unavailable/destroyed states are disjoint and every tracked resource, command buffer, and completed request belongs to a created object/call |
+| `SettledOnce`, `AllPromisesSettled`, `AllUncapturedErrorsDelivered` | each traced promise settles exactly once, every promise settles, and every uncaptured error is delivered |
 
-Content traces `MapAsync`, `OnSubmittedWorkDone` and `Settle`, the last one
-where it settles the promise, so the recorded order is the order script
-observes. Graphics traces `Create`, `Finish`, `Submit`, `State` and
-`LoseDevice`. A `Create`, `Finish` or `Submit` event is `errored` when handling
-the call generated a `GPUError`. `Finish` carries the resources its recorded
-operations use, and `State` records a buffer becoming unavailable or available
-and a resource becoming destroyed.
+Content traces promise calls and settlements (`MapAsync`, `OnSubmittedWorkDone`,
+`RequestAdapter`, `RequestDevice`, `CreateComputePipelineAsync`,
+`CreateRenderPipelineAsync`, `GetCompilationInfo`, `PopErrorScopeCall`, and
+`Settle`), plus `UncapturedError`. Graphics traces `Create`, `Finish`, `Submit`,
+`WriteBuffer`, `WriteTexture`, `MapAsyncDevice`, `State`, `PushErrorScope`,
+`PopErrorScope`, `Error` and `LoseDevice`, and records each asynchronous wgpu
+completion when its reply or callback arrives (`AdapterReady`, `DeviceReady`,
+`PipelineComplete`, `MapComplete`, `WorkDoneComplete`,
+`CompilationInfoComplete`). The model comments map each action to the
+corresponding WebGPU algorithm steps.
 
 `CreateRenderBundle` is traced without the objects its recorded operations
 name, so contagion into a render bundle before it is executed is unchecked.
-Content's separate `ReportValidationError` calls are not attributed to a
-creation call. The trace page runs only in a window and exercises `mapAsync`
-with `WRITE` mode only; a dedicated-worker page, `READ` mode, and a submit that
-writes to the mapped buffer remain uncovered.
-
+Content-side promise rejections that return before reaching graphics are not
+traced, nor are graphics-side early rejections that reply without a backend
+completion event (an invalid `featureLevel`, a missing or consumed adapter);
+the promise call and its settlement are still recorded. The trace page runs
+only in a window; a dedicated-worker page and a submit that writes to a mapped
+buffer remain uncovered.
 
 ### Navigation scope
 
@@ -337,8 +345,14 @@ presents the top-level content frame advances the number. A cycle whose update
 stays outstanding past the user agent's timeout is a missed frame: the user
 agent stops waiting for it, drops the cycle and starts the next one
 (`MissedFrame`), so the abandoned cycle's late frames are dropped instead of
-composing. Frames are accounted for as presented (`GraphicsComputed`) or
-dropped (`FrameDropped`), which is what keeps the pipeline bounded.
+composing. A stored frame is accounted for once (`FrameStored`), then consumed
+by a composition (`GraphicsComputed`) or dropped instead of stored
+(`FrameDropped`), which is what keeps the pipeline bounded. `FrameStored` and
+`FrameDropped` carry the stored frame's own navigable id even though graphics
+composes a child frame in its root's compositor: a child's store or drop is a
+child render's outcome, not the top-level's. A child frame painted by its
+parent's update has no render of its own in the model, so its store or drop
+stutters when no child render is pending.
 
 The model keeps its state space finite with a cap (`CommandDepth`) on the
 updates content was sent and has not run, and a `Done` action that stutters
@@ -378,7 +392,7 @@ finish in time or have a dirty out-of-band layer: the deadline composition ends
 the wait and starts the next one, so an out-of-band-animated page keeps the
 pipeline alive while its content event loop is blocked and never misses.
 
-`FrameDropped` has no session coverage yet. A page whose worker-driven
+The session has no dedicated `FrameDropped` coverage. A page whose worker-driven
 offscreen canvas keeps arming cycles while the document blocks its event loop
 records drops, but its trace does not replay: content falls far enough behind
 that the model's counter abstraction stops matching. The counters are relative
@@ -595,3 +609,9 @@ These hold for every action added to a trace model:
 - **A trace that overflows a model bound is the bound's problem if the code is
   right.** `TraceCommandDepth` is a replay bound, not a property of the
   pipeline: it has to exceed the deepest backlog the recorded pages reach.
+- **Trace a frame under its own navigable id.** Graphics composes child frames
+  in the root's compositor, but a child's frame is stored and dropped under the
+  child's navigable; logging both under the remapped root attributes a child
+  frame's outcome to the top-level's render count. A composition consumes only
+  stored frames, so a store or drop the model had not seen stays separate from
+  the parent's composition.

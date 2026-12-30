@@ -14,7 +14,7 @@ use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::error::GpuPipelineError;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::send_call;
+use crate::webgpu::{send_call, trace_promise_settled};
 use crate::webidl::bindings::create_interface_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -262,6 +262,7 @@ impl GpuComputePipeline {
         else {
             return Ok(());
         };
+        trace_promise_settled(ec, client, request);
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {
                 // Step 1.1.1: Resolve promise with pipeline.
@@ -306,6 +307,7 @@ impl GpuRenderPipeline {
         else {
             return Ok(());
         };
+        trace_promise_settled(ec, client, request);
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {
                 // Step 1.1.1: Resolve promise with pipeline.

@@ -14,7 +14,9 @@ use crate::webgpu::device::{GpuDevice, register_device};
 use crate::webgpu::error::operation_error;
 use crate::webgpu::limits;
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{add_pending, next_object_id, send_call};
+use crate::webgpu::{
+    add_pending, next_object_id, send_call, trace_promise_call, trace_promise_settled,
+};
 use crate::webidl::bindings::create_interface_value;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
@@ -519,6 +521,7 @@ impl GpuAdapter {
         let queue = next_object_id(&self.next_object);
         let label = descriptor.label.clone();
         let features = descriptor.required_features;
+        trace_promise_call(ec, "RequestDevice", self.client, request, device);
         add_pending(
             ec,
             WebGpuPending::Device {
@@ -583,6 +586,7 @@ impl GpuAdapter {
         else {
             return Ok(());
         };
+        trace_promise_settled(ec, client, request);
         match result {
             Ok(limits) => {
                 consumed.set(true);

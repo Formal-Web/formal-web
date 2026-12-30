@@ -13,7 +13,9 @@ use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::adapter::{GpuAdapter, WgslLanguageFeatures};
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{add_pending, send_call};
+use crate::webgpu::{
+    add_pending, send_call, trace_promise_call_without_device, trace_promise_settled,
+};
 use crate::webidl::bindings::create_interface_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -78,6 +80,7 @@ impl Gpu {
         // Step 3: Issue the initialization steps on the Device timeline of this.
         let request = self.allocate_request();
         let adapter = self.allocate_object();
+        trace_promise_call_without_device(ec, "RequestAdapter", self.client, request);
         add_pending(
             ec,
             WebGpuPending::Adapter {
@@ -124,6 +127,7 @@ impl Gpu {
             return Ok(());
         };
         let gpu = Gpu::from_shared(client, next_object, next_request);
+        trace_promise_settled(ec, client, request);
         // Step 1 (Content timeline): If adapter is not null:
         let value = if let Some(reply) = adapter {
             // Step 1.1 (Content timeline): Resolve promise with a new GPUAdapter encapsulating adapter.

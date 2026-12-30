@@ -69,6 +69,17 @@ pub(crate) fn trace_promise_settled(
     log_tla_event(ec, "WebGPU", "Settle", vec![trace_id(client, request.0)]);
 }
 
+/// Trace a promise call made on `navigator.gpu`, which has no GPUDevice.
+pub(crate) fn trace_promise_call_without_device(
+    ec: &mut dyn ExecutionContext<Types>,
+    event: &str,
+    client: ClientId,
+    request: RequestId,
+) {
+    let args = vec![trace_id(client, request.0), String::from("none")];
+    log_tla_event(ec, "WebGPU", event, args);
+}
+
 /// <https://www.w3.org/TR/webgpu/#abstract-opdef-validate-texture-format-required-features>
 pub(crate) fn validate_texture_format_required_features(
     format: TextureFormat,

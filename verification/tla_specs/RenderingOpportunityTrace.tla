@@ -7,6 +7,7 @@ VARIABLES
     queued,
     rendering_updated,
     composed,
+    stored,
     dropped,
     pending_update,
     cycle,
@@ -14,7 +15,7 @@ VARIABLES
     rendering_opportunity,
     trace_index
 
-vars == <<live, parent, queued, rendering_updated, composed, dropped, pending_update, cycle,
+vars == <<live, parent, queued, rendering_updated, composed, stored, dropped, pending_update, cycle,
           ui_state_update_count, rendering_opportunity, trace_index>>
 
 Base == INSTANCE RenderingOpportunity WITH
@@ -27,6 +28,7 @@ Base == INSTANCE RenderingOpportunity WITH
     queued <- queued,
     rendering_updated <- rendering_updated,
     composed <- composed,
+    stored <- stored,
     dropped <- dropped,
     pending_update <- pending_update,
     cycle <- cycle,
@@ -99,8 +101,9 @@ UpdateTheRenderingTrace ==
 \* GraphicsComputed, the render cycle's deadline expiring first is
 \* Deadline, and a video frame presented against the committed root with no
 \* content cycle in flight is OutOfBandComputed.
-\* Graphics stored the top-level frame for the cycle: the deadline graphics held
-\* for it is satisfied. The composition that presents the frame follows.
+\* Graphics stored a frame (the top-level frame, which satisfies the deadline
+\* graphics held for the cycle, or a child frame) without dropping it. The
+\* composition that consumes a stored frame follows as GraphicsComputed.
 FrameStoredTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent = "FrameStored"

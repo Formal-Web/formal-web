@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use ipc_messages::webgpu::{
     AdapterReply, BindGroupDescriptor, BindGroupLayoutDescriptor, Call, ClientId,
-    ComputePipelineDescriptor, ErrorFilter, ErrorScopeResult, GpuErrorData, ObjectId,
+    ComputePipelineDescriptor, ErrorFilter, ErrorScopeResult, GpuErrorData, GpuErrorKind, ObjectId,
     PipelineLayoutDescriptor, RenderPipelineDescriptor, RequestId, ShaderModuleDescriptor,
 };
 use js_engine::gc::{GcCell, gc_cell_new};
@@ -17,7 +17,7 @@ use crate::dom::dispatch_with_target_override;
 use crate::dom::event::{EventTarget, EventTargetAccess};
 use crate::html::GlobalScope;
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::adapter::{GpuAdapterInfo, GpuSupportedFeatures, GpuSupportedLimits};
 use crate::webgpu::bind_group::GpuBindGroup;
 use crate::webgpu::buffer::{BufferShared, GpuBuffer, MapState, unmap_shared};
@@ -36,8 +36,8 @@ use crate::webgpu::sampler::GpuSampler;
 use crate::webgpu::shader_module::GpuShaderModule;
 use crate::webgpu::texture::{GpuTexture, GpuTextureDescriptor};
 use crate::webgpu::{
-    add_pending, next_object_id, next_request_id, send_call, trace_promise_settled,
-    validate_texture_format_required_features,
+    add_pending, next_object_id, next_request_id, send_call, trace_id, trace_promise_call,
+    trace_promise_settled, validate_texture_format_required_features,
 };
 use crate::webidl::bindings::create_interface_value;
 use crate::webidl::dom_exception::dom_exception_named_value;
@@ -310,6 +310,7 @@ impl GpuDevice {
         })?;
         let module = GpuShaderModule::new(
             self.client,
+            self.device,
             Rc::clone(&self.next_request),
             handle,
             descriptor.label.clone(),
@@ -377,6 +378,13 @@ impl GpuDevice {
         let request = next_request_id(&self.next_request);
         let pipeline = next_object_id(&self.next_object);
         let label = descriptor.label.clone();
+        trace_promise_call(
+            ec,
+            "CreateComputePipelineAsync",
+            self.client,
+            request,
+            self.device,
+        );
         add_pending(
             ec,
             WebGpuPending::ComputePipeline {
@@ -650,6 +658,13 @@ impl GpuDevice {
         let request = next_request_id(&self.next_request);
         let pipeline = next_object_id(&self.next_object);
         let label = descriptor.label.clone();
+        trace_promise_call(
+            ec,
+            "CreateRenderPipelineAsync",
+            self.client,
+            request,
+            self.device,
+        );
         add_pending(
             ec,
             WebGpuPending::RenderPipeline {
@@ -717,6 +732,7 @@ impl GpuDevice {
         let (promise, resolvers) = ec.new_promise_pending()?;
         // Step 3: Issue the check steps on the Device timeline of this.
         let request = next_request_id(&self.next_request);
+        trace_promise_call(ec, "PopErrorScopeCall", self.client, request, self.device);
         add_pending(
             ec,
             WebGpuPending::ErrorScope {
@@ -750,6 +766,9 @@ impl GpuDevice {
         let WebGpuPending::ErrorScope { resolvers, .. } = pending else {
             return Ok(());
         };
+        if let Some(client) = global_scope.webgpu_client_id() {
+            trace_promise_settled(ec, client, request);
+        }
         match result {
             ErrorScopeResult::Error(Some(data)) => {
                 // Step 1 (Content timeline): Resolve promise with error.
@@ -843,6 +862,17 @@ impl GpuDevice {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // When a GPUError is generated that is not observed by any GPU error scope, the user agent may fire an event named uncapturederror at a GPUDevice using GPUUncapturedErrorEvent.
+        let kind = match error.kind {
+            GpuErrorKind::Validation => "validation",
+            GpuErrorKind::OutOfMemory => "out-of-memory",
+            GpuErrorKind::Internal => "internal",
+        };
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "UncapturedError",
+            vec![trace_id(self.client, self.device.0), kind.to_owned()],
+        );
         let error_value = create_gpu_error(&error, ec)?;
         let event_domain = GpuUncapturedErrorEvent::new(error_value, 0.0, ec);
         let event_value =

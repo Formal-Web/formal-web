@@ -701,6 +701,7 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
             let viewport_width = frame.viewport_width;
             let viewport_height = frame.viewport_height;
             let frame_id = actual_frame_id;
+            let frame_traversable_id = frame.traversable_id;
             let frame_cycle = frame.cycle;
             let animating = frame.animating;
             let scene_unchanged = frame.scene_unchanged;
@@ -736,7 +737,7 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
                     *tla_tracer,
                     -> "RenderingOpportunity",
                     "FrameDropped",
-                    webview_id.0
+                    frame_traversable_id.0
                 );
                 return false;
             }
@@ -756,6 +757,17 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
             // noting UI state updates while any composing frame animates.
             slot.compositor.note_frame_animating(frame_id, animating);
             slot.compositor.note_expected_presentations(&presentations);
+            // Traced for every stored frame under its own navigable id, so the
+            // model can account a child frame's store or later drop separately
+            // from the parent composition. For the top-level frame it is
+            // traced before the deadline is cleared, so the model learns the
+            // frame arrived at the user agent's behalf.
+            verification::tla_log!(
+                *tla_tracer,
+                -> "RenderingOpportunity",
+                "FrameStored",
+                frame_traversable_id.0
+            );
             // Only the top-level frame drives composition: child
             // PaintFrames and video frames are buffered locally and included
             // when the top-level frame triggers composition. This ensures
@@ -766,14 +778,6 @@ fn handle_command<B: MediaBackend + 'static, R: SurfaceRenderer>(
                 // top-level frame references has arrived, so a child frame
                 // racing behind it is still included (never dropped). The
                 // top-level frame arrived: the cycle's deadline is satisfied.
-                // Traced before the deadline is cleared, so the model learns
-                // the frame arrived at the user agent's behalf.
-                verification::tla_log!(
-                    *tla_tracer,
-                    -> "RenderingOpportunity",
-                    "FrameStored",
-                    webview_id.0
-                );
                 slot.compositor
                     .mark_composition_pending(CompositionKind::ContentUpdate);
             } else {

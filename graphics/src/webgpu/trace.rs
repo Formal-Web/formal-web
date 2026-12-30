@@ -1,12 +1,13 @@
 //! Trace events for `verification/tla_specs/WebGPU.tla`.
 
-use ipc_messages::webgpu::{BindGroupResourceDescriptor, Call, ClientId, ObjectId};
-use verification::{TraceSender, log_event};
+use ipc_messages::webgpu::{BindGroupResourceDescriptor, Call, ClientId, ObjectId, RequestId};
+use verification::{TraceSender, log_event as send_log_event};
 
 pub(super) struct TracedOperation {
     event: &'static str,
     created: Option<ObjectId>,
     device: ObjectId,
+    kind: Option<&'static str>,
     dependencies: Vec<ObjectId>,
 }
 
@@ -16,11 +17,17 @@ impl TracedOperation {
     }
 }
 
-fn create(created: ObjectId, device: ObjectId, dependencies: Vec<ObjectId>) -> TracedOperation {
+fn create(
+    created: ObjectId,
+    device: ObjectId,
+    kind: &'static str,
+    dependencies: Vec<ObjectId>,
+) -> TracedOperation {
     TracedOperation {
         event: "Create",
         created: Some(created),
         device,
+        kind: Some(kind),
         dependencies,
     }
 }
@@ -32,27 +39,31 @@ pub(super) fn traced_operation(
     queue_device: impl Fn(ObjectId) -> Option<ObjectId>,
 ) -> Option<TracedOperation> {
     Some(match call {
-        Call::CreateBuffer { device, buffer, .. } => create(*buffer, *device, Vec::new()),
-        Call::CreateShaderModule { device, module, .. } => create(*module, *device, Vec::new()),
+        Call::CreateBuffer { device, buffer, .. } => create(*buffer, *device, "buffer", Vec::new()),
+        Call::CreateShaderModule { device, module, .. } => {
+            create(*module, *device, "shaderModule", Vec::new())
+        }
         Call::CreateSampler {
             device, sampler, ..
-        } => create(*sampler, *device, Vec::new()),
+        } => create(*sampler, *device, "sampler", Vec::new()),
         Call::CreateQuerySet {
             device, query_set, ..
-        } => create(*query_set, *device, Vec::new()),
+        } => create(*query_set, *device, "querySet", Vec::new()),
         Call::CreateTexture {
             device, texture, ..
         }
         | Call::CreateCanvasTexture {
             device, texture, ..
-        } => create(*texture, *device, Vec::new()),
+        } => create(*texture, *device, "texture", Vec::new()),
         Call::CreateTextureView {
             device,
             texture,
             view,
             ..
-        } => create(*view, *device, vec![*texture]),
-        Call::CreateBindGroupLayout { device, layout, .. } => create(*layout, *device, Vec::new()),
+        } => create(*view, *device, "textureView", vec![*texture]),
+        Call::CreateBindGroupLayout { device, layout, .. } => {
+            create(*layout, *device, "bindGroupLayout", Vec::new())
+        }
         Call::CreatePipelineLayout {
             device,
             layout,
@@ -60,6 +71,7 @@ pub(super) fn traced_operation(
         } => create(
             *layout,
             *device,
+            "pipelineLayout",
             descriptor
                 .bind_group_layouts
                 .iter()
@@ -84,6 +96,7 @@ pub(super) fn traced_operation(
             create(
                 *group,
                 *device,
+                "bindGroup",
                 std::iter::once(descriptor.layout)
                     .chain(resources)
                     .collect(),
@@ -93,15 +106,10 @@ pub(super) fn traced_operation(
             device,
             pipeline,
             descriptor,
-        }
-        | Call::CreateComputePipelineAsync {
-            device,
-            pipeline,
-            descriptor,
-            ..
         } => create(
             *pipeline,
             *device,
+            "computePipeline",
             descriptor
                 .layout
                 .into_iter()
@@ -112,15 +120,10 @@ pub(super) fn traced_operation(
             device,
             pipeline,
             descriptor,
-        }
-        | Call::CreateRenderPipelineAsync {
-            device,
-            pipeline,
-            descriptor,
-            ..
         } => create(
             *pipeline,
             *device,
+            "renderPipeline",
             descriptor
                 .layout
                 .into_iter()
@@ -133,7 +136,7 @@ pub(super) fn traced_operation(
             pipeline,
             layout,
             ..
-        } => create(*layout, *device, vec![*pipeline]),
+        } => create(*layout, *device, "bindGroupLayout", vec![*pipeline]),
         Call::Finish {
             device,
             command_buffer,
@@ -142,9 +145,12 @@ pub(super) fn traced_operation(
             event: "Finish",
             created: Some(*command_buffer),
             device: *device,
+            kind: Some("commandBuffer"),
             dependencies: Vec::new(),
         },
-        Call::CreateRenderBundle { device, bundle, .. } => create(*bundle, *device, Vec::new()),
+        Call::CreateRenderBundle { device, bundle, .. } => {
+            create(*bundle, *device, "renderBundle", Vec::new())
+        }
         Call::Submit {
             queue,
             command_buffers,
@@ -152,14 +158,34 @@ pub(super) fn traced_operation(
             event: "Submit",
             created: None,
             device: queue_device(*queue)?,
+            kind: None,
             dependencies: command_buffers.clone(),
+        },
+        Call::WriteBuffer { queue, buffer, .. } => TracedOperation {
+            event: "WriteBuffer",
+            created: None,
+            device: queue_device(*queue)?,
+            kind: None,
+            dependencies: vec![*buffer],
+        },
+        Call::WriteTexture {
+            queue, destination, ..
+        } => TracedOperation {
+            event: "WriteTexture",
+            created: None,
+            device: queue_device(*queue)?,
+            kind: None,
+            dependencies: vec![destination.texture],
+        },
+        Call::MapAsync { device, buffer, .. } => TracedOperation {
+            event: "MapAsyncDevice",
+            created: None,
+            device: *device,
+            kind: None,
+            dependencies: vec![*buffer],
         },
         _ => return None,
     })
-}
-
-fn trace_id(client: ClientId, id: ObjectId) -> String {
-    format!("{}:{}", client.uuid, id.0)
 }
 
 pub(super) fn log_operation(
@@ -174,13 +200,16 @@ pub(super) fn log_operation(
     }
     args.push(trace_id(client, operation.device));
     args.push(String::from(if errored { "errored" } else { "ok" }));
+    if let Some(kind) = operation.kind {
+        args.push(String::from(kind));
+    }
     args.extend(
         operation
             .dependencies
             .into_iter()
             .map(|id| trace_id(client, id)),
     );
-    log_event(
+    send_log_event(
         sender,
         "WebGPU",
         "formal-web:graphics",
@@ -189,27 +218,14 @@ pub(super) fn log_operation(
     );
 }
 
-pub(super) fn log_lose_device(sender: &TraceSender, client: ClientId, device: ObjectId) {
-    log_event(
-        sender,
-        "WebGPU",
-        "formal-web:graphics",
-        "LoseDevice",
-        vec![trace_id(client, device)],
-    );
+pub(super) fn trace_id(client: ClientId, id: ObjectId) -> String {
+    format!("{}:{}", client.uuid, id.0)
 }
 
-pub(super) fn log_resource_state(
-    sender: &TraceSender,
-    client: ClientId,
-    resource: ObjectId,
-    state: &str,
-) {
-    log_event(
-        sender,
-        "WebGPU",
-        "formal-web:graphics",
-        "State",
-        vec![trace_id(client, resource), state.to_owned()],
-    );
+pub(super) fn request_id(client: ClientId, request: RequestId) -> String {
+    format!("{}:{}", client.uuid, request.0)
+}
+
+pub(super) fn log_event(sender: &TraceSender, event: &str, args: Vec<String>) {
+    send_log_event(sender, "WebGPU", "formal-web:graphics", event, args);
 }

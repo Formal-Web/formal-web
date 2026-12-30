@@ -148,7 +148,7 @@ pub(super) fn traced_operation(
             kind: Some("commandBuffer"),
             dependencies: Vec::new(),
         },
-        Call::CreateRenderBundle { device, bundle, .. } => {
+        Call::FinishRenderBundle { device, bundle, .. } => {
             create(*bundle, *device, "renderBundle", Vec::new())
         }
         Call::Submit {

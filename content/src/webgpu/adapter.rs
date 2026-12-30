@@ -5,17 +5,16 @@ use ipc_messages::webgpu::{
     AdapterReply, Call, ClientId, DeviceRequestError, ObjectId, RequestId, feature_names,
 };
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
-use wgpu_types::{AdapterInfo, DeviceDescriptor as WgpuDeviceDescriptor, Features, Limits};
+use wgpu_types::{AdapterInfo, Features, Limits};
 
 use crate::html::GlobalScope;
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::device::{GpuDevice, register_device};
-use crate::webgpu::error::operation_error;
-use crate::webgpu::limits;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::{
-    add_pending, next_object_id, send_call, trace_promise_call, trace_promise_settled,
+    add_pending, next_object_id, send_call, trace_device_created, trace_promise_settled,
+    trace_request_device_call,
 };
 use crate::webidl::bindings::create_interface_value;
 use crate::webidl::dom_exception::dom_exception_named_value;
@@ -462,66 +461,16 @@ impl GpuAdapter {
         // Step 3: Let adapter be this.[[adapter]].
         // Note: the adapter id and capabilities live on the platform object.
         // Step 4: Issue the initialization steps to the Device timeline of this.
-        // Note: the device timeline runs in the graphics process; the reply
-        // carries the created device or the exception to reject with. The
-        // feature and limit checks below run the device-timeline steps in
-        // content before the request is sent.
-        // Step 1 (Device timeline): If any of the following requirements are unmet: The set of values in descriptor.requiredFeatures must be a subset of those in adapter.[[features]]. Then issue the following steps on contentTimeline and return:
-        // Step 1.1 (Device timeline): Reject promise with a TypeError.
-        if !self.reply.features.contains(descriptor.required_features) {
-            let reason = ec.new_type_error("adapter does not support a required feature");
-            resolvers.reject(reason, ec)?;
-            return Ok(promise);
-        }
-        // Step 2 (Device timeline): All of the requirements in the following steps must be met.
-        // Step 2.2 (Device timeline): For each [key, value] in descriptor.requiredLimits for which value is not undefined:
-        // Step 2.3 (Device timeline): Reject promise with an OperationError.
-        // Note: step 2.1 (adapter not "consumed") is checked in the graphics
-        // process's handle_request_device; any unmet requirement of step 2.2
-        // rejects with OperationError here.
-        let mut required_limits = Limits::defaults();
-        for (name, requested_value) in &descriptor.required_limits {
-            // Step 2.2.1 (Device timeline): key must be the name of a member of supported limits.
-            let Some(adapter_value) = limits::value(&self.reply.limits, name) else {
-                let reason = operation_error(ec);
-                resolvers.reject(reason, ec)?;
-                return Ok(promise);
-            };
-            let alignment = limits::is_alignment_limit(name);
-            // Step 2.2.3 (Device timeline): If key’s class is alignment, value must be a power of 2 less than 2^32.
-            if alignment
-                && (*requested_value == 0
-                    || *requested_value >= (1u64 << 32)
-                    || !requested_value.is_power_of_two())
-            {
-                let reason = operation_error(ec);
-                resolvers.reject(reason, ec)?;
-                return Ok(promise);
-            }
-            // Step 2.2.2 (Device timeline): value must be no better than adapter.[[limits]][key].
-            let better = if alignment {
-                *requested_value < adapter_value
-            } else {
-                *requested_value > adapter_value
-            };
-            if better {
-                let reason = operation_error(ec);
-                resolvers.reject(reason, ec)?;
-                return Ok(promise);
-            }
-            if !limits::apply_requested_limit(&mut required_limits, name, *requested_value) {
-                let reason = operation_error(ec);
-                resolvers.reject(reason, ec)?;
-                return Ok(promise);
-            }
-        }
+        // Note: the device timeline runs in the graphics process; it validates
+        // descriptor.requiredFeatures and descriptor.requiredLimits and the
+        // reply carries the created device or the exception to reject with.
         let request = RequestId(self.next_request.get());
         self.next_request.set(request.0 + 1);
         let device = next_object_id(&self.next_object);
         let queue = next_object_id(&self.next_object);
         let label = descriptor.label.clone();
         let features = descriptor.required_features;
-        trace_promise_call(ec, "RequestDevice", self.client, request, device);
+        trace_request_device_call(ec, self.client, request, device, self.adapter);
         add_pending(
             ec,
             WebGpuPending::Device {
@@ -536,12 +485,6 @@ impl GpuAdapter {
                 resolvers,
             },
         )?;
-        let wgpu_descriptor = WgpuDeviceDescriptor {
-            label,
-            required_features: features,
-            required_limits,
-            ..Default::default()
-        };
         send_call(
             ec,
             self.client,
@@ -550,7 +493,9 @@ impl GpuAdapter {
                 adapter: self.adapter,
                 device,
                 queue,
-                descriptor: Box::new(wgpu_descriptor),
+                label,
+                required_features: features,
+                required_limits: descriptor.required_limits,
             },
         )?;
         // Step 5: Return promise.
@@ -586,7 +531,6 @@ impl GpuAdapter {
         else {
             return Ok(());
         };
-        trace_promise_settled(ec, client, request);
         match result {
             Ok(limits) => {
                 consumed.set(true);
@@ -618,15 +562,19 @@ impl GpuAdapter {
                     .and_then(|data| data.downcast_ref::<GpuDevice>().cloned())
                     .ok_or_else(|| ec.new_type_error("GPUDevice wrapper has no platform data"))?;
                 register_device(registered, device, ec)?;
+                trace_device_created(ec, client, request, device, queue);
+                trace_promise_settled(ec, client, request);
                 // Step 5 (Content timeline): Resolve promise with gpuDevice.
                 resolvers.resolve(object, ec).map(|_| ())
             }
             Err(DeviceRequestError::TypeError(message)) => {
+                trace_promise_settled(ec, client, request);
                 // Step 1.1: Reject promise with a TypeError.
                 let reason = ec.new_type_error(&message);
                 resolvers.reject(reason, ec).map(|_| ())
             }
             Err(DeviceRequestError::OperationError(message)) => {
+                trace_promise_settled(ec, client, request);
                 // Step 2.3: Reject promise with an OperationError.
                 let reason = dom_exception_named_value("OperationError", &message, ec);
                 resolvers.reject(reason, ec).map(|_| ())

@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>WebGPU CTS runner</title>
+  </head>
+  <body>
+    <pre id="out">loading</pre>
+    <script type="module">
+      import { dataCache } from '/out/common/framework/data_cache.js';
+      import { getResourcePath, setBaseResourcePath } from '/out/common/framework/resources.js';
+      import { DefaultTestFileLoader } from '/out/common/internal/file_loader.js';
+      import { Logger } from '/out/common/internal/logging/logger.js';
+      import { parseQuery } from '/out/common/internal/query/parseQuery.js';
+
+      const params = new URLSearchParams(location.search);
+      const query = params.get('q') || 'webgpu:*';
+      const limit = Number.parseInt(params.get('limit') || '0', 10);
+      const failfast = params.get('failfast') === '1';
+      const caseTimeoutMs = Number.parseInt(params.get('caseTimeoutMs') || '60000', 10);
+
+      const cts = {
+        status: 'loading',
+        query,
+        done: 0,
+        counts: {},
+        errors: [],
+        results: [],
+        current: null,
+      };
+      window.__cts = cts;
+
+      globalThis.addEventListener('error', (event) => {
+        cts.errors.push(`error: ${event.message}`);
+      });
+      globalThis.addEventListener('unhandledrejection', (event) => {
+        cts.errors.push(`rejection: ${String(event.reason && (event.reason.stack || event.reason))}`);
+      });
+
+      function summarizeLog(log) {
+        try {
+          return typeof log.toJSON === 'function' ? log.toJSON() : String(log);
+        } catch (error) {
+          return String(log);
+        }
+      }
+
+      function updateOutput() {
+        document.getElementById('out').textContent =
+          `${cts.status} ${cts.done} ${JSON.stringify(cts.counts)}`;
+      }
+
+      function withTimeout(promise, milliseconds) {
+        let timer;
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`test case timed out after ${milliseconds}ms`));
+          }, milliseconds);
+        });
+        return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+      }
+
+      let stoppedEarly = false;
+      void (async () => {
+        try {
+          setBaseResourcePath(new URL('/out/resources', location.href).href);
+          dataCache.setStore({
+            load: async (path) => {
+              const response = await fetch(getResourcePath(`cache/${path}`));
+              if (!response.ok) {
+                return Promise.reject(response.statusText);
+              }
+              return new Uint8Array(await response.arrayBuffer());
+            },
+          });
+          const loader = new DefaultTestFileLoader();
+          const logger = new Logger();
+          const filterQuery = parseQuery(query);
+          const testcases = await loader.loadCases(filterQuery);
+          cts.status = 'running';
+          updateOutput();
+          for (const testcase of testcases) {
+            if (limit > 0 && cts.done >= limit) break;
+            const name = testcase.query.toString();
+            cts.current = name;
+            const [rec, res] = logger.record(name);
+            let status;
+            let logs = [];
+            let timedOut = false;
+            try {
+              await withTimeout(testcase.run(rec), caseTimeoutMs);
+              status = res.status;
+              logs = res.logs || [];
+            } catch (error) {
+              status = 'timeout';
+              logs = res.logs || [];
+              timedOut = true;
+              cts.errors.push(`case ${name}: ${String(error && (error.stack || error))}`);
+            }
+            const record = {
+              name,
+              status,
+              timems: Number.isFinite(res.timems) ? res.timems : null,
+              logs: status === 'pass' ? [] : logs.map(summarizeLog),
+            };
+            cts.results.push(record);
+            cts.counts[status] = (cts.counts[status] || 0) + 1;
+            cts.done++;
+            updateOutput();
+            if (timedOut) {
+              // The timed-out case keeps running and holds its pooled device,
+              // so stop here rather than failing every following case with
+              // "Device was in use on DevicePool.acquire".
+              stoppedEarly = true;
+              break;
+            }
+            if (failfast && status !== 'pass' && status !== 'skip') {
+              stoppedEarly = true;
+              break;
+            }
+          }
+          cts.status = 'finished';
+          cts.stoppedEarly = stoppedEarly;
+          updateOutput();
+        } catch (error) {
+          cts.status = 'failed';
+          cts.errors.push(String(error && (error.stack || error)));
+          updateOutput();
+        }
+      })();
+    </script>
+  </body>
+</html>

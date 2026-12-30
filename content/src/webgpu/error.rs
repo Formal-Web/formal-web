@@ -42,6 +42,34 @@ pub(crate) struct GpuInternalError {
     message: String,
 }
 
+/// <https://www.w3.org/TR/webgpu/#gpudevicelostinfo>
+#[gc_struct]
+pub(crate) struct GpuDeviceLostInfo {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevicelostinfo-reason>
+    #[ignore_trace]
+    reason: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevicelostinfo-message>
+    #[ignore_trace]
+    message: String,
+}
+
+impl GpuDeviceLostInfo {
+    /// <https://www.w3.org/TR/webgpu/#gpudevicelostinfo>
+    pub(crate) fn new(reason: String, message: String) -> Self {
+        Self { reason, message }
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevicelostinfo-reason>
+    pub(crate) fn reason(&self) -> String {
+        self.reason.clone()
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpudevicelostinfo-message>
+    pub(crate) fn message(&self) -> String {
+        self.message.clone()
+    }
+}
+
 impl GpuError {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuerror-message>
     pub(crate) fn message(&self) -> String {

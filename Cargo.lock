@@ -2495,6 +2495,7 @@ dependencies = [
  "vello",
  "verification",
  "wgpu",
+ "wgpu-naga-bridge",
  "wgpu-types",
  "wgpu_context",
 ]

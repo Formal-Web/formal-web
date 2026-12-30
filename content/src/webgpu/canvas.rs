@@ -156,14 +156,32 @@ impl GpuCanvasContext {
         // Step 8: Set this.[[textureDescriptor]] to descriptor.
         // Step 9: Replace the drawing buffer of this.
         // Step 10: Issue the subsequent steps on the Device timeline of device.
-        // Note: the device-timeline descriptor validation runs when the canvas
-        // texture is created in get_current_texture.
+        // Step 1 (Device timeline): If any of the following requirements are unmet, generate a validation error and return.
+        // Note: the device-timeline descriptor validation runs in graphics
+        // handle_configure_canvas; the remaining texture descriptor validation
+        // runs when get_current_texture creates the canvas texture.
+        let (width, height) = self.dimensions();
+        let (width, height) = (width.max(1), height.max(1));
+        let device = configuration.device;
+        let client = configuration.client;
+        let format = configuration.format;
+        let view_formats = configuration.view_formats.clone();
         let mut state = self.state.borrow_mut();
         state.current_texture = None;
         state.next_generation += 1;
         state.configuration = Some(configuration);
         drop(state);
-        let _ = ec;
+        send_call(
+            ec,
+            client,
+            Call::ConfigureCanvas {
+                device,
+                format,
+                view_formats,
+                width,
+                height,
+            },
+        )?;
         Ok(())
     }
 

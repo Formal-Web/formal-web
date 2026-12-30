@@ -14,7 +14,8 @@ use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::adapter::{GpuAdapter, WgslLanguageFeatures};
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::{
-    add_pending, send_call, trace_promise_call_without_device, trace_promise_settled,
+    add_pending, send_call, trace_adapter_created, trace_promise_call_without_device,
+    trace_promise_settled,
 };
 use crate::webidl::bindings::create_interface_value;
 
@@ -80,7 +81,7 @@ impl Gpu {
         // Step 3: Issue the initialization steps on the Device timeline of this.
         let request = self.allocate_request();
         let adapter = self.allocate_object();
-        trace_promise_call_without_device(ec, "RequestAdapter", self.client, request);
+        trace_promise_call_without_device(ec, "RequestAdapter", self.client, request, adapter);
         add_pending(
             ec,
             WebGpuPending::Adapter {
@@ -127,7 +128,6 @@ impl Gpu {
             return Ok(());
         };
         let gpu = Gpu::from_shared(client, next_object, next_request);
-        trace_promise_settled(ec, client, request);
         // Step 1 (Content timeline): If adapter is not null:
         let value = if let Some(reply) = adapter {
             // Step 1.1 (Content timeline): Resolve promise with a new GPUAdapter encapsulating adapter.
@@ -138,11 +138,14 @@ impl Gpu {
                 Rc::clone(&gpu.next_request),
                 reply,
             );
-            create_interface_value::<Types, GpuAdapter>(adapter, ec)?
+            let value = create_interface_value::<Types, GpuAdapter>(adapter, ec)?;
+            trace_adapter_created(ec, client, request, adapter_id);
+            value
         } else {
             // Step 1.2 (Content timeline): Resolve promise with null.
             ec.value_null()
         };
+        trace_promise_settled(ec, client, request);
         resolvers.resolve(value, ec).map(|_| ())
     }
 

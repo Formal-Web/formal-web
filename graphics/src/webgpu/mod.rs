@@ -1,8 +1,11 @@
 //! WebGPU backend: the WebGPU thread, its per-client object tables, error
 //! scopes, buffer mapping and command replay on top of `wgpu`.
 
+mod limits;
+mod shader_validation;
 mod trace;
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -16,23 +19,26 @@ use ipc_messages::content::CanvasId;
 use ipc_messages::webgpu::{
     AdapterOptions, AdapterReply, BindGroupDescriptor, BindGroupLayoutDescriptor,
     BindGroupResourceDescriptor, Call, CanvasAlphaMode, CanvasPresentationData, ClientId,
-    CompilationMessageData, CompilationMessageKind, ComputeOp, ComputePipelineDescriptor,
-    ComputePipelineResult, DeviceRequestError, EncoderOp, ErrorFilter, ErrorScopeResult,
-    GpuErrorData, GpuErrorKind, MapResult, ObjectId, PipelineLayoutDescriptor, RenderOp,
-    RenderPassDescriptorData, RenderPipelineDescriptor, RenderPipelineResult, RequestId,
-    ShaderModuleDescriptor, WebGpuCommand, WebGpuReply, WebGpuReplyBody,
+    CommandEncoderAction, CompilationMessageData, CompilationMessageKind, ComputeOp,
+    ComputePipelineDescriptor, ComputePipelineResult, DebugGroupAction, DeviceRequestError,
+    EncoderOp, ErrorFilter, ErrorScopeResult, GpuErrorData, GpuErrorKind, MapResult, ObjectId,
+    PipelineLayoutDescriptor, RenderBundleEncoderAction, RenderBundleEncoderDescriptorData,
+    RenderOp, RenderPassDescriptorData, RenderPassTimestampWritesData, RenderPipelineDescriptor,
+    RenderPipelineResult, RequestId, ShaderModuleDescriptor, VertexBufferLayoutData, WebGpuCommand,
+    WebGpuReply, WebGpuReplyBody,
 };
 use log::{error, info};
 use verification::TraceSender;
+use wgpu::naga;
 use wgpu::{
-    Backends, BindingType, ExternalTexture, ExternalTextureDescriptor, ExternalTextureFormat,
-    ExternalTextureTransferFunction, Features, Instance, InstanceDescriptor, InstanceFlags,
-    MapMode, PipelineCompilationOptions, PollType, RequestAdapterOptions, TextureAspect,
-    TextureDimension, TextureFormat, TextureUsages, TextureViewDimension,
+    Backends, BindGroupLayoutEntry, BindingType, ExternalTexture, ExternalTextureDescriptor,
+    ExternalTextureFormat, ExternalTextureTransferFunction, Features, Instance, InstanceDescriptor,
+    InstanceFlags, MapMode, PipelineCompilationOptions, PollType, RequestAdapterOptions,
+    TextureAspect, TextureDimension, TextureFormat, TextureUsages, TextureViewDimension,
 };
 use wgpu_types::{
-    BufferDescriptor, Color, DeviceDescriptor as WgpuDeviceDescriptor, DeviceLostReason, Limits,
-    LoadOp, QuerySetDescriptor, SamplerDescriptor, StoreOp, TexelCopyTextureInfo,
+    BufferDescriptor, Color, DeviceLostReason, DownlevelFlags, IndexFormat, Limits, LoadOp,
+    QuerySetDescriptor, QueryType, SamplerDescriptor, StoreOp, TexelCopyTextureInfo,
     TextureDescriptor, TextureFormatFeatureFlags, TextureViewDescriptor,
 };
 
@@ -45,7 +51,7 @@ pub struct WebGpuIncoming {
 
 /// A message on the graphics event loop's channel to the WebGPU thread.
 enum WebGpuInput {
-    Command(WebGpuIncoming),
+    Command(Box<WebGpuIncoming>),
     SetTraceSender(Option<TraceSender>),
 }
 
@@ -188,6 +194,12 @@ enum BackendEvent {
         queue_id: ObjectId,
         /// The device limits.
         limits: Box<Limits>,
+        /// The device features.
+        features: Features,
+        /// The internal features the device was created with.
+        internal_features: Features,
+        /// The adapter's downlevel capabilities.
+        downlevel_flags: DownlevelFlags,
         /// The operation result.
         result: Result<Box<(wgpu::Device, wgpu::Queue)>, String>,
     },
@@ -326,10 +338,13 @@ impl WebGpuRuntime {
     }
 
     pub fn send(&self, command: WebGpuCommand, shmem_regions: HashMap<usize, IpcSharedRegion>) {
-        if let Err(send_error) = self.sender.send(WebGpuInput::Command(WebGpuIncoming {
-            command,
-            shmem_regions,
-        })) {
+        if let Err(send_error) = self
+            .sender
+            .send(WebGpuInput::Command(Box::new(WebGpuIncoming {
+                command,
+                shmem_regions,
+            })))
+        {
             error!("[webgpu] failed to forward command to WebGPU thread: {send_error}");
         }
     }
@@ -455,7 +470,7 @@ impl CommandBufferResources {
 
 enum Resource {
     Invalid,
-    Adapter(AdapterResource),
+    Adapter(Box<AdapterResource>),
     Device(Rc<RefCell<DeviceState>>),
     Queue {
         /// The backend device object id.
@@ -469,10 +484,10 @@ enum Resource {
     BindGroupLayout(BindGroupLayoutResource),
     PipelineLayout(PipelineLayoutResource),
     BindGroup(wgpu::BindGroup, Vec<ExternalTexture>, Vec<ResourceUse>),
-    ComputePipeline(wgpu::ComputePipeline),
-    RenderPipeline(wgpu::RenderPipeline),
+    ComputePipeline(ComputePipelineResource),
+    RenderPipeline(RenderPipelineResource),
     QuerySet(QuerySetResource),
-    RenderBundle(Vec<RenderOp>),
+    RenderBundle(RenderBundleResource),
     CommandBuffer {
         /// The backend device object id.
         device: ObjectId,
@@ -481,6 +496,54 @@ enum Resource {
         /// The resources the command buffer uses, checked at submit.
         resources: CommandBufferResources,
     },
+    CommandEncoder(CommandEncoderResource),
+    RenderBundleEncoder(RenderBundleEncoderResource),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandEncoderState {
+    Open,
+    Locked,
+    Ended,
+}
+
+enum OpenPassResource {
+    Compute {
+        id: ObjectId,
+        operations: Vec<ComputeOp>,
+        timestamp_writes: Option<RenderPassTimestampWritesData>,
+        valid: bool,
+        debug_group_depth: u32,
+    },
+    Render {
+        id: ObjectId,
+        descriptor: RenderPassDescriptorData,
+        operations: Vec<RenderOp>,
+        valid: bool,
+        debug_group_depth: u32,
+    },
+}
+
+struct CommandEncoderResource {
+    device: ObjectId,
+    state: CommandEncoderState,
+    valid: bool,
+    debug_group_depth: u32,
+    operations: Vec<EncoderOp>,
+    pass: Option<OpenPassResource>,
+}
+
+struct RenderBundleEncoderResource {
+    device: ObjectId,
+    operations: Vec<RenderOp>,
+    finished: bool,
+    valid: bool,
+    debug_group_depth: u32,
+    color_formats: Vec<Option<TextureFormat>>,
+    depth_stencil_format: Option<TextureFormat>,
+    sample_count: u32,
+    depth_read_only: bool,
+    stencil_read_only: bool,
 }
 
 struct QuerySetResource {
@@ -488,6 +551,10 @@ struct QuerySetResource {
     device: ObjectId,
     /// The backend query set.
     query_set: wgpu::QuerySet,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-type>
+    ty: QueryType,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-count>
+    count: u32,
     /// Whether the resource was destroyed.
     destroyed: bool,
 }
@@ -497,6 +564,27 @@ struct ShaderModuleResource {
     device: ObjectId,
     /// The backend shader module.
     module: wgpu::ShaderModule,
+    /// The original WGSL source.
+    source: String,
+    /// The parsed and validated shader module.
+    parsed: Result<Rc<shader_validation::ParsedShaderModule>, String>,
+}
+
+struct RenderBundleResource {
+    /// The backend device object id.
+    device: ObjectId,
+    /// The recorded render operations.
+    operations: Vec<RenderOp>,
+    /// The color formats the bundle was created with.
+    color_formats: Vec<Option<TextureFormat>>,
+    /// The depth-stencil format the bundle was created with.
+    depth_stencil_format: Option<TextureFormat>,
+    /// The sample count the bundle was created with.
+    sample_count: u32,
+    /// Whether the bundle was created with depthReadOnly.
+    depth_read_only: bool,
+    /// Whether the bundle was created with stencilReadOnly.
+    stencil_read_only: bool,
 }
 
 struct TextureResource {
@@ -551,6 +639,8 @@ struct BindGroupLayoutResource {
     device: ObjectId,
     /// The backend bind group layout.
     layout: wgpu::BindGroupLayout,
+    /// The binding indices the layout declares.
+    bindings: Vec<u32>,
     /// The binding indices that are external textures.
     external_texture_bindings: Vec<u32>,
 }
@@ -560,6 +650,30 @@ struct PipelineLayoutResource {
     device: ObjectId,
     /// The backend pipeline layout.
     layout: wgpu::PipelineLayout,
+    /// The bind group layout object ids declared by the layout.
+    bind_group_layouts: Vec<Option<ObjectId>>,
+    /// The immediate data size declared by the layout.
+    immediate_size: u32,
+}
+
+struct RenderPipelineResource {
+    /// The backend render pipeline.
+    pipeline: wgpu::RenderPipeline,
+    /// The vertex buffer layouts the pipeline expects, indexed by slot.
+    vertex_buffers: Vec<Option<VertexBufferLayoutData>>,
+    /// The immediate data slots required by the pipeline's shader stages.
+    immediate_slots_used: naga::valid::ImmediateSlots,
+    /// The immediate data size of the pipeline's layout.
+    immediate_size: u32,
+}
+
+struct ComputePipelineResource {
+    /// The backend compute pipeline.
+    pipeline: wgpu::ComputePipeline,
+    /// The immediate data slots required by the compute shader entry point.
+    immediate_slots_used: naga::valid::ImmediateSlots,
+    /// The immediate data size of the pipeline's layout.
+    immediate_size: u32,
 }
 
 #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
@@ -604,8 +718,16 @@ struct AdapterResource {
     adapter: wgpu::Adapter,
     /// Whether the adapter has been consumed.
     consumed: bool,
-    /// The adapter features.
+    /// The script-visible adapter features.
     features: Features,
+    /// The script-visible adapter limits.
+    limits: Limits,
+    /// The raw adapter features, before WebGPU masking and bucketing.
+    raw_features: Features,
+    /// The raw adapter limits, before WebGPU masking and bucketing.
+    raw_limits: Limits,
+    /// The adapter's downlevel capabilities.
+    downlevel_flags: DownlevelFlags,
 }
 
 struct BufferResource {
@@ -643,8 +765,14 @@ struct DeviceState {
     device: wgpu::Device,
     /// The backend queue.
     queue: wgpu::Queue,
-    /// The device limits.
-    limits: Limits,
+    /// The script-visible device limits.
+    webgpu_limits: Limits,
+    /// The script-visible device features.
+    webgpu_features: Features,
+    /// The features the internal wgpu device was created with.
+    internal_features: Features,
+    /// The adapter's downlevel capabilities.
+    downlevel_flags: DownlevelFlags,
     /// The command buffers held until flush.
     held: Vec<wgpu::CommandBuffer>,
     /// The pending timeline-event listeners keyed by event request id, in
@@ -661,6 +789,8 @@ struct DeviceState {
     poll_request_tx: Option<Sender<WebGpuPollRequest>>,
     /// The canvas blit pipelines.
     blit: Option<BlitPipelines>,
+    /// A non-empty zero-filled buffer bound when a vertex buffer slice is empty.
+    empty_vertex_buffer: wgpu::Buffer,
 }
 
 impl Drop for DeviceState {
@@ -676,7 +806,7 @@ fn run_webgpu_thread(
 ) {
     let instance = Instance::new(InstanceDescriptor {
         backends: Backends::all(),
-        flags: InstanceFlags::default() | InstanceFlags::STRICT_WEBGPU_COMPLIANCE,
+        flags: InstanceFlags::default(),
         ..InstanceDescriptor::new_without_display_handle()
     });
     let (event_tx, event_rx) = unbounded::<BackendEvent>();
@@ -689,7 +819,7 @@ fn run_webgpu_thread(
             recv(command_rx) -> incoming => {
                 let Ok(input) = incoming else { break };
                 let incoming = match input {
-                    WebGpuInput::Command(incoming) => incoming,
+                    WebGpuInput::Command(incoming) => *incoming,
                     WebGpuInput::SetTraceSender(sender) => {
                         for client in clients.values_mut() {
                             client.trace_sender = sender.clone();
@@ -846,10 +976,26 @@ fn handle_incoming(
                 return;
             };
             let finish_resources = match &call {
-                Call::Finish { operations, .. } => Some(collect_command_buffer_resources(
-                    &client_state.objects,
-                    operations,
-                )),
+                Call::Finish { encoder, .. } => match client_state.objects.get(encoder) {
+                    Some(Resource::CommandEncoder(encoder)) => {
+                        Some(collect_command_buffer_resources(
+                            &client_state.objects,
+                            &encoder.operations,
+                        ))
+                    }
+                    _ => None,
+                },
+                Call::FinishRenderBundle { encoder, .. } => {
+                    match client_state.objects.get(encoder) {
+                        Some(Resource::RenderBundleEncoder(encoder)) => {
+                            Some(collect_render_bundle_resources(
+                                &client_state.objects,
+                                &encoder.operations,
+                            ))
+                        }
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
             let mapped_at_creation_buffer = match &call {
@@ -980,6 +1126,7 @@ fn handle_backend_event(
                         "AdapterReady",
                         vec![
                             trace::request_id(client_state.client, request),
+                            trace::trace_id(client_state.client, adapter_id),
                             String::from("null"),
                         ],
                     );
@@ -989,30 +1136,38 @@ fn handle_backend_event(
                     });
                     return;
                 };
-                let features = adapter.features() & Features::all_webgpu_mask();
-                let limits = adapter.limits();
+                let raw_features = adapter.features();
+                let raw_limits = adapter.limits();
+                let downlevel_flags = adapter.get_downlevel_capabilities().flags;
+                let features = raw_features & Features::all_webgpu_mask();
+                let limits = limits::webgpu_adapter_limits(&raw_limits, raw_features);
                 let info = adapter.get_info();
                 let is_fallback_adapter =
                     info.device_type == wgpu::DeviceType::Cpu || force_fallback_adapter;
                 let reply = AdapterReply {
                     features,
-                    limits,
+                    limits: limits.clone(),
                     info,
                     is_fallback_adapter,
                 };
                 client_state.objects.insert(
                     adapter_id,
-                    Resource::Adapter(AdapterResource {
+                    Resource::Adapter(Box::new(AdapterResource {
                         adapter,
                         consumed: false,
                         features,
-                    }),
+                        limits,
+                        raw_features,
+                        raw_limits,
+                        downlevel_flags,
+                    })),
                 );
                 trace_event(
                     client_state,
                     "AdapterReady",
                     vec![
                         trace::request_id(client_state.client, request),
+                        trace::trace_id(client_state.client, adapter_id),
                         String::from("adapter"),
                     ],
                 );
@@ -1029,6 +1184,9 @@ fn handle_backend_event(
             device_id,
             queue_id,
             limits,
+            features,
+            internal_features,
+            downlevel_flags,
             result,
         } => {
             if let Some(client_state) = clients.get_mut(&client) {
@@ -1044,6 +1202,7 @@ fn handle_backend_event(
                     vec![
                         trace::request_id(client_state.client, request),
                         trace::trace_id(client_state.client, device_id),
+                        trace::trace_id(client_state.client, queue_id),
                         String::from(outcome),
                     ],
                 );
@@ -1063,6 +1222,9 @@ fn handle_backend_event(
                             device,
                             queue,
                             limits.clone(),
+                            features,
+                            internal_features,
+                            downlevel_flags,
                         );
                         client_state
                             .objects
@@ -1233,7 +1395,9 @@ fn handle_call(
             adapter,
             device,
             queue,
-            descriptor,
+            label,
+            required_features,
+            required_limits,
         } => handle_request_device(
             event_tx,
             future_pool,
@@ -1242,14 +1406,15 @@ fn handle_call(
             adapter,
             device,
             queue,
-            &descriptor,
+            label,
+            required_features,
+            required_limits,
         ),
         Call::CreateBuffer {
             device,
             buffer,
             descriptor,
-            invalid_usage,
-        } => handle_create_buffer(client, device, buffer, descriptor, invalid_usage),
+        } => handle_create_buffer(client, device, buffer, descriptor),
         Call::DestroyBuffer { buffer } => handle_destroy_buffer(client, buffer),
         Call::MapAsync {
             device,
@@ -1311,11 +1476,17 @@ fn handle_call(
             group,
             descriptor,
         } => handle_create_bind_group(client, device, group, descriptor),
+        Call::CreateCommandEncoder { device, encoder } => {
+            handle_create_command_encoder(client, device, encoder)
+        }
+        Call::CommandEncoderAction { encoder, action } => {
+            handle_command_encoder_action(client, encoder, action)
+        }
         Call::Finish {
             device,
             command_buffer,
-            operations,
-        } => handle_finish(client, device, command_buffer, operations),
+            encoder,
+        } => handle_finish(client, device, command_buffer, encoder),
         Call::Submit {
             queue,
             command_buffers,
@@ -1326,15 +1497,16 @@ fn handle_call(
         Call::PushErrorScope { device, filter } => handle_push_error_scope(client, device, filter),
         Call::PopErrorScope { device, request } => handle_pop_error_scope(client, device, request),
         Call::DestroyDevice { device } => handle_destroy_device(client, device),
-        Call::ReportValidationError { device, message } => {
+        Call::MapAsyncEarlyReject { device, buffer } => {
             if let Some(state) = device_state(client, device) {
+                let _ = buffer;
                 dispatch_one_error(
                     client,
                     device,
                     &state,
                     GpuErrorData {
                         kind: GpuErrorKind::Validation,
-                        message,
+                        message: String::from("buffer map state is not unmapped"),
                     },
                 );
             }
@@ -1349,15 +1521,22 @@ fn handle_call(
             device,
             texture,
             descriptor,
-            invalid_usage,
-        } => handle_create_texture(client, device, texture, descriptor, invalid_usage, None),
+        } => handle_create_texture(client, device, texture, descriptor, None),
         Call::DestroyTexture { texture } => handle_destroy_texture(client, texture),
         Call::CreateTextureView {
             device,
             texture,
             view,
             descriptor,
-        } => handle_create_texture_view(client, device, texture, view, descriptor),
+            swizzle,
+        } => handle_create_texture_view(client, device, texture, view, descriptor, swizzle),
+        Call::ConfigureCanvas {
+            device,
+            format,
+            view_formats,
+            width,
+            height,
+        } => handle_configure_canvas(client, device, format, view_formats, width, height),
         Call::CreateSampler {
             device,
             sampler,
@@ -1412,7 +1591,6 @@ fn handle_call(
             device,
             texture,
             descriptor,
-            false,
             Some((canvas_id, alpha_mode)),
         ),
         Call::Present { presentations } => {
@@ -1442,19 +1620,19 @@ fn handle_call(
                 );
             }
         }
-        Call::CreateRenderBundle {
+        Call::CreateRenderBundleEncoder {
             device,
-            bundle,
-            operations,
-        } => {
-            if device_state(client, device).is_some() {
-                client
-                    .objects
-                    .insert(bundle, Resource::RenderBundle(operations));
-            } else {
-                client.objects.insert(bundle, Resource::Invalid);
-            }
+            encoder,
+            descriptor,
+        } => handle_create_render_bundle_encoder(client, device, encoder, descriptor),
+        Call::RenderBundleEncoderAction { encoder, action } => {
+            handle_render_bundle_encoder_action(client, encoder, action)
         }
+        Call::FinishRenderBundle {
+            device,
+            encoder,
+            bundle,
+        } => handle_finish_render_bundle(client, device, encoder, bundle),
     }
 }
 
@@ -1482,11 +1660,19 @@ fn handle_request_adapter(
     // Note: step 2 (optionally downgrading options.featureLevel to "core") is
     // not implemented; the converted feature level is not applied to adapter
     // selection.
+    trace_event(
+        client,
+        "RequestAdapterDevice",
+        vec![
+            trace::request_id(client.client, request),
+            trace::trace_id(client.client, adapter_id),
+        ],
+    );
     let adapter_options = RequestAdapterOptions {
         power_preference: options.power_preference.unwrap_or_default(),
         force_fallback_adapter: options.force_fallback_adapter,
         compatible_surface: None,
-        apply_limit_buckets: true,
+        apply_limit_buckets: false,
     };
     let client_id = client.client;
     let force_fallback_adapter = options.force_fallback_adapter;
@@ -1522,7 +1708,9 @@ fn handle_request_device(
     adapter_id: ObjectId,
     device_id: ObjectId,
     queue_id: ObjectId,
-    descriptor: &WgpuDeviceDescriptor<String>,
+    label: String,
+    required_features: Features,
+    required_limits: Vec<(String, u64)>,
 ) {
     let Some(Resource::Adapter(adapter_resource)) = client.objects.get(&adapter_id) else {
         client.reply(WebGpuReplyBody::Device {
@@ -1537,11 +1725,15 @@ fn handle_request_device(
     };
     let adapter = adapter_resource.adapter.clone();
     let adapter_features = adapter_resource.features;
+    let adapter_limits = adapter_resource.limits.clone();
+    let raw_features = adapter_resource.raw_features;
+    let raw_limits = adapter_resource.raw_limits.clone();
+    let downlevel_flags = adapter_resource.downlevel_flags;
     let consumed = adapter_resource.consumed;
 
     // Step 1 (Device timeline): If any of the following requirements are unmet: The set of values in descriptor.requiredFeatures must be a subset of those in adapter.[[features]]. Then issue the following steps on contentTimeline and return:
     // Step 1.1 (Content timeline): Reject promise with a TypeError.
-    if !adapter_features.contains(descriptor.required_features) {
+    if !adapter_features.contains(required_features) {
         client.reply(WebGpuReplyBody::Device {
             request,
             device: device_id,
@@ -1552,10 +1744,9 @@ fn handle_request_device(
         });
         return;
     }
+    // Step 2 (Device timeline): All of the requirements in the following steps must be met.
     // Step 2.1 (Device timeline): adapter.[[state]] must not be "consumed".
     // Step 2.3 (Device timeline): Reject promise with an OperationError.
-    // Note: step 2.2 (requiredLimits validation) runs in content before the
-    // request reaches the backend.
     if consumed {
         client.reply(WebGpuReplyBody::Device {
             request,
@@ -1567,23 +1758,99 @@ fn handle_request_device(
         });
         return;
     }
+    // Step 2.2 (Device timeline): For each [key, value] in descriptor.requiredLimits for which value is not undefined:
+    let mut device_limits = Limits::defaults();
+    if raw_features.contains(Features::IMMEDIATES) && raw_limits.max_immediate_size > 0 {
+        device_limits.max_immediate_size =
+            limits::WEBGPU_DEFAULT_MAX_IMMEDIATE_SIZE.min(raw_limits.max_immediate_size);
+    }
+    for (name, requested_value) in &required_limits {
+        // Step 2.2.1 (Device timeline): key must be the name of a member of supported limits.
+        let Some(adapter_value) = limits::value(&adapter_limits, name) else {
+            client.reply(WebGpuReplyBody::Device {
+                request,
+                device: device_id,
+                queue: queue_id,
+                result: Err(DeviceRequestError::OperationError(String::from(
+                    "requiredLimits contains an unknown or invalid limit",
+                ))),
+            });
+            return;
+        };
+        let alignment = limits::is_alignment_limit(name);
+        // Step 2.2.3 (Device timeline): If key’s class is alignment, value must be a power of 2 less than 2^32.
+        if alignment
+            && (*requested_value == 0
+                || *requested_value >= (1u64 << 32)
+                || !requested_value.is_power_of_two())
+        {
+            client.reply(WebGpuReplyBody::Device {
+                request,
+                device: device_id,
+                queue: queue_id,
+                result: Err(DeviceRequestError::OperationError(String::from(
+                    "requiredLimits contains an invalid alignment limit",
+                ))),
+            });
+            return;
+        }
+        // Step 2.2.2 (Device timeline): value must be no better than adapter.[[limits]][key].
+        let better = if alignment {
+            *requested_value < adapter_value
+        } else {
+            *requested_value > adapter_value
+        };
+        if better {
+            client.reply(WebGpuReplyBody::Device {
+                request,
+                device: device_id,
+                queue: queue_id,
+                result: Err(DeviceRequestError::OperationError(String::from(
+                    "requiredLimits requests a limit beyond the adapter",
+                ))),
+            });
+            return;
+        }
+        if !limits::apply_requested_limit(&mut device_limits, name, *requested_value) {
+            client.reply(WebGpuReplyBody::Device {
+                request,
+                device: device_id,
+                queue: queue_id,
+                result: Err(DeviceRequestError::OperationError(String::from(
+                    "requiredLimits contains an invalid limit",
+                ))),
+            });
+            return;
+        }
+    }
 
-    let external_texture_feature = if adapter.features().contains(Features::EXTERNAL_TEXTURE) {
+    trace_event(
+        client,
+        "RequestDeviceDevice",
+        vec![
+            trace::request_id(client.client, request),
+            trace::trace_id(client.client, adapter_id),
+            trace::trace_id(client.client, device_id),
+            trace::trace_id(client.client, queue_id),
+        ],
+    );
+    let external_texture_feature = if raw_features.contains(Features::EXTERNAL_TEXTURE) {
         Features::EXTERNAL_TEXTURE
     } else {
         Features::empty()
     };
-    let device_limits = descriptor.required_limits.clone();
-    let label = descriptor.label.clone();
-    let required_features = descriptor.required_features | external_texture_feature;
+    let internal_features =
+        limits::internal_features(required_features | external_texture_feature, raw_features);
+    let internal_limits =
+        limits::internal_device_limits(&device_limits, &raw_limits, internal_features);
     let client_id = client.client;
     let event_tx = event_tx.clone();
     future_pool.spawn(move || {
         // Step 3.4 (Device timeline): Let device be the result of creating a new device from adapter with descriptor.
         let device_descriptor = wgpu::DeviceDescriptor {
             label: Some(label.as_str()),
-            required_features,
-            required_limits: device_limits.clone(),
+            required_features: internal_features,
+            required_limits: internal_limits,
             ..Default::default()
         };
         let result = pollster::block_on(adapter.request_device(&device_descriptor))
@@ -1599,6 +1866,9 @@ fn handle_request_device(
             device_id,
             queue_id,
             limits: Box::new(device_limits),
+            features: required_features,
+            internal_features,
+            downlevel_flags,
             result,
         }) {
             error!("[webgpu] failed to deliver device result: {send_error}");
@@ -1606,6 +1876,7 @@ fn handle_request_device(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_device_state(
     event_tx: &Sender<BackendEvent>,
     poll_request_tx: Sender<WebGpuPollRequest>,
@@ -1613,7 +1884,10 @@ fn create_device_state(
     device_id: ObjectId,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    limits: Limits,
+    webgpu_limits: Limits,
+    webgpu_features: Features,
+    internal_features: Features,
+    downlevel_flags: DownlevelFlags,
 ) -> DeviceState {
     let (uncaptured_errors_tx, uncaptured_errors_rx) = unbounded::<wgpu::Error>();
     let errors_tx = event_tx.clone();
@@ -1638,10 +1912,19 @@ fn create_device_state(
         }
     });
 
+    let empty_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("webgpu empty vertex buffer binding placeholder"),
+        size: 4,
+        usage: wgpu::BufferUsages::VERTEX,
+        mapped_at_creation: false,
+    });
     DeviceState {
         device,
         queue,
-        limits,
+        webgpu_limits,
+        webgpu_features,
+        internal_features,
+        downlevel_flags,
         held: Vec::new(),
         timeline_listeners: Vec::new(),
         error_scopes: Vec::new(),
@@ -1649,6 +1932,7 @@ fn create_device_state(
         lost: false,
         poll_request_tx: Some(poll_request_tx),
         blit: None,
+        empty_vertex_buffer,
     }
 }
 
@@ -1709,8 +1993,8 @@ fn collect_command_buffer_resources(
         while let Some(operation) = pending.pop_front() {
             match operation {
                 RenderOp::ExecuteBundle(bundle_id) => {
-                    if let Some(Resource::RenderBundle(ops)) = objects.get(&bundle_id) {
-                        for op in ops.iter().rev() {
+                    if let Some(Resource::RenderBundle(bundle)) = objects.get(&bundle_id) {
+                        for op in bundle.operations.iter().rev() {
                             pending.push_front(op.clone());
                         }
                     }
@@ -1831,6 +2115,47 @@ fn collect_command_buffer_resources(
     resources
 }
 
+fn collect_render_bundle_resources(
+    objects: &HashMap<ObjectId, Resource>,
+    operations: &[RenderOp],
+) -> CommandBufferResources {
+    let mut resources = CommandBufferResources::default();
+    let mut pending: std::collections::VecDeque<RenderOp> = operations.iter().cloned().collect();
+    while let Some(operation) = pending.pop_front() {
+        match operation {
+            RenderOp::ExecuteBundle(bundle_id) => {
+                if let Some(Resource::RenderBundle(bundle)) = objects.get(&bundle_id) {
+                    for op in bundle.operations.iter().rev() {
+                        pending.push_front(op.clone());
+                    }
+                }
+            }
+            RenderOp::SetBindGroup { group, .. } => {
+                if let Some(group_id) = group
+                    && let Some(Resource::BindGroup(_, _, used_resources)) = objects.get(&group_id)
+                {
+                    for resource in used_resources {
+                        resources.record(*resource);
+                    }
+                }
+            }
+            RenderOp::SetVertexBuffer {
+                buffer: Some(buffer),
+                ..
+            }
+            | RenderOp::DrawIndirect { buffer, .. }
+            | RenderOp::DrawIndexedIndirect { buffer, .. } => {
+                resources.record_buffer(buffer);
+            }
+            RenderOp::SetIndexBuffer { buffer, .. } => {
+                resources.record_buffer(buffer);
+            }
+            _ => {}
+        }
+    }
+    resources
+}
+
 fn queue_device(client: &ClientState, queue_id: ObjectId) -> Option<Rc<RefCell<DeviceState>>> {
     match client.objects.get(&queue_id) {
         Some(Resource::Queue { device }) => device_state(client, *device),
@@ -1844,23 +2169,42 @@ fn handle_create_buffer(
     device_id: ObjectId,
     buffer_id: ObjectId,
     descriptor: BufferDescriptor<String>,
-    invalid_usage: bool,
 ) {
     // Step 1 (Device timeline): If any of the following requirements are unmet, generate a validation error, invalidate b and return.
-    // Note: content checks the usage requirements and passes the result as
-    // invalid_usage; the maxBufferSize limit is not checked in this handler.
     let Some(state) = device_state(client, device_id) else {
         client.objects.insert(buffer_id, Resource::Invalid);
         return;
     };
-    if invalid_usage {
+    let (lost, max_buffer_size) = {
+        let state = state.borrow();
+        (state.lost, state.webgpu_limits.max_buffer_size)
+    };
+    let usage_bits = descriptor.usage.bits();
+    let map_read = 0x0001;
+    let map_write = 0x0002;
+    let copy_src = 0x0004;
+    let copy_dst = 0x0008;
+    let invalid_usage = usage_bits == 0
+        || usage_bits & !0x03ff != 0
+        || (usage_bits & map_read != 0 && usage_bits & !(copy_dst | map_read) != 0)
+        || (usage_bits & map_write != 0 && usage_bits & !(copy_src | map_write) != 0);
+    let validation_message = if lost {
+        Some(String::from("device is lost"))
+    } else if invalid_usage {
+        Some(String::from("buffer usage is invalid"))
+    } else if descriptor.size > max_buffer_size {
+        Some(String::from("buffer size exceeds maxBufferSize"))
+    } else {
+        None
+    };
+    if let Some(message) = validation_message {
         dispatch_one_error(
             client,
             device_id,
             &state,
             GpuErrorData {
                 kind: GpuErrorKind::Validation,
-                message: String::from("buffer usage is invalid"),
+                message,
             },
         );
         client.objects.insert(buffer_id, Resource::Invalid);
@@ -2237,6 +2581,11 @@ fn handle_unmap(
     data_len: usize,
     shmem_regions: &HashMap<usize, IpcSharedRegion>,
 ) {
+    trace_event(
+        client,
+        "UnmapDevice",
+        vec![trace::trace_id(client.client, buffer_id)],
+    );
     let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
         return;
     };
@@ -2428,19 +2777,56 @@ fn handle_create_shader_module(
     };
     // Step 1 (Device timeline): Let error be any error that results from shader module creation with the WGSL source descriptor.code, or null if no errors occurred.
     // Step 2 (Device timeline): If any of the following requirements are unmet, generate a validation error, invalidate sm, and return.
-    // Note: wgpu compiles the WGSL source and surfaces creation errors as
-    // device errors / getCompilationInfo messages; this handler does not
-    // invalidate the module on a shader-creation error here.
-    let device = state.borrow().device.clone();
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(descriptor.label.as_str()),
-        source: wgpu::ShaderSource::Wgsl(descriptor.code.into()),
-    });
+    // Note: WGSL errors are reported through getCompilationInfo and at
+    // pipeline creation; this handler does not dispatch them as device errors
+    // during shader module creation.
+    let (device, internal_features, downlevel_flags) = {
+        let state = state.borrow();
+        (
+            state.device.clone(),
+            state.internal_features,
+            state.downlevel_flags,
+        )
+    };
+    let parsed = shader_validation::parse_shader_module(
+        &descriptor.code,
+        internal_features,
+        downlevel_flags,
+    )
+    .map(Rc::new);
+    let module = {
+        let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = match &parsed {
+            Ok(parsed) => device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(descriptor.label.as_str()),
+                source: wgpu::ShaderSource::Naga(Cow::Owned(parsed.module.clone())),
+            }),
+            Err(_) => device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(descriptor.label.as_str()),
+                source: wgpu::ShaderSource::Wgsl(descriptor.code.clone().into()),
+            }),
+        };
+        drop(guard);
+        module
+    };
+    if let Err(error) = &parsed {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: format!("shader module creation failed: {error}"),
+            },
+        );
+    }
     client.objects.insert(
         module_id,
         Resource::ShaderModule(ShaderModuleResource {
             device: device_id,
             module,
+            source: descriptor.code,
+            parsed,
         }),
     );
 }
@@ -2461,7 +2847,7 @@ fn handle_get_compilation_info(
         return;
     };
     let device_id = module_resource.device;
-    let module = module_resource.module.clone();
+    let source = module_resource.source.clone();
     let Some(state) = device_state(client, device_id) else {
         client.reply(WebGpuReplyBody::CompilationInfo {
             request,
@@ -2469,13 +2855,29 @@ fn handle_get_compilation_info(
         });
         return;
     };
+    trace_event(
+        client,
+        "GetCompilationInfoDevice",
+        vec![
+            trace::request_id(client.client, request),
+            trace::trace_id(client.client, device_id),
+            trace::trace_id(client.client, module_id),
+        ],
+    );
     let client_id = client.client;
     let reply = client.reply_sender();
     // Step 1 (Device timeline): Let event occur upon the (successful or unsuccessful) completion of shader module creation for this.
     // Note: the future worker waits for compilation and sends the completion
     // through BackendEvent::TimelineEvent.
+    let device = state.borrow().device.clone();
     let event_tx = event_tx.clone();
     future_pool.spawn(move || {
+        let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        drop(guard);
         let info = pollster::block_on(module.get_compilation_info());
         let messages = info
             .messages
@@ -2532,6 +2934,159 @@ fn handle_get_compilation_info(
     );
 }
 
+struct ResolvedPipelineLayout {
+    layout: Option<wgpu::PipelineLayout>,
+    bindings: Option<Vec<Option<Vec<u32>>>>,
+    immediate_size: Option<u32>,
+    bind_group_count: usize,
+}
+
+fn resolve_pipeline_layout(
+    client: &ClientState,
+    device_id: ObjectId,
+    layout_id: Option<ObjectId>,
+) -> Result<ResolvedPipelineLayout, String> {
+    let Some(layout_id) = layout_id else {
+        return Ok(ResolvedPipelineLayout {
+            layout: None,
+            bindings: None,
+            immediate_size: None,
+            bind_group_count: 0,
+        });
+    };
+    let Some(Resource::PipelineLayout(layout)) = client.objects.get(&layout_id) else {
+        return Err(String::from("pipeline layout is invalid"));
+    };
+    if layout.device != device_id {
+        return Err(String::from("pipeline layout belongs to another device"));
+    }
+    let mut bindings = Vec::with_capacity(layout.bind_group_layouts.len());
+    for bind_group_layout_id in &layout.bind_group_layouts {
+        match bind_group_layout_id {
+            None => bindings.push(None),
+            Some(id) => match client.objects.get(id) {
+                Some(Resource::BindGroupLayout(bgl)) if bgl.device == device_id => {
+                    bindings.push(Some(bgl.bindings.clone()));
+                }
+                _ => {
+                    return Err(String::from("pipeline layout bind group layout is invalid"));
+                }
+            },
+        }
+    }
+    Ok(ResolvedPipelineLayout {
+        layout: Some(layout.layout.clone()),
+        bindings: Some(bindings),
+        immediate_size: Some(layout.immediate_size),
+        bind_group_count: layout.bind_group_layouts.len(),
+    })
+}
+
+fn parsed_shader_module(
+    client: &ClientState,
+    module_id: ObjectId,
+    device_id: ObjectId,
+) -> Result<Rc<shader_validation::ParsedShaderModule>, String> {
+    match client.objects.get(&module_id) {
+        Some(Resource::ShaderModule(module)) if module.device == device_id => module
+            .parsed
+            .clone()
+            .map_err(|error| format!("shader module is invalid: {error}")),
+        Some(Resource::ShaderModule(_)) => Err(String::from(
+            "pipeline shader module belongs to another device",
+        )),
+        _ => Err(String::from("pipeline shader module is invalid")),
+    }
+}
+
+fn wgpu_shader_module(
+    client: &ClientState,
+    module_id: ObjectId,
+    device_id: ObjectId,
+) -> Result<wgpu::ShaderModule, String> {
+    match client.objects.get(&module_id) {
+        Some(Resource::ShaderModule(module)) if module.device == device_id => {
+            Ok(module.module.clone())
+        }
+        Some(Resource::ShaderModule(_)) => Err(String::from(
+            "pipeline shader module belongs to another device",
+        )),
+        _ => Err(String::from("pipeline shader module is invalid")),
+    }
+}
+
+fn round_up_4(value: u32) -> u32 {
+    value.next_multiple_of(4)
+}
+
+fn layout_reflection<'a>(
+    layout: &'a ResolvedPipelineLayout,
+) -> Option<shader_validation::LayoutReflection<'a>> {
+    layout
+        .bindings
+        .as_ref()
+        .map(|bindings| shader_validation::LayoutReflection {
+            bind_group_layouts: bindings,
+            immediate_size: layout.immediate_size.unwrap_or(0),
+        })
+}
+
+struct PreparedComputePipeline {
+    module: wgpu::ShaderModule,
+    layout: Option<wgpu::PipelineLayout>,
+    reflection: shader_validation::PipelineReflection,
+    immediate_size: u32,
+}
+
+fn prepare_compute_pipeline(
+    client: &ClientState,
+    state: &Rc<RefCell<DeviceState>>,
+    device_id: ObjectId,
+    descriptor: &ComputePipelineDescriptor,
+) -> Result<PreparedComputePipeline, GpuErrorData> {
+    let validation_error = |message: String| GpuErrorData {
+        kind: GpuErrorKind::Validation,
+        message,
+    };
+    let parsed =
+        parsed_shader_module(client, descriptor.module, device_id).map_err(validation_error)?;
+    let module =
+        wgpu_shader_module(client, descriptor.module, device_id).map_err(validation_error)?;
+    let layout =
+        resolve_pipeline_layout(client, device_id, descriptor.layout).map_err(validation_error)?;
+    let reflection = shader_validation::reflect_entry_point(
+        &parsed,
+        naga::ShaderStage::Compute,
+        descriptor.entry_point.as_deref(),
+        &descriptor.constants,
+    )
+    .map_err(validation_error)?;
+    let limits = state.borrow().webgpu_limits.clone();
+    shader_validation::validate_compute_workgroup(&reflection, &limits)
+        .map_err(validation_error)?;
+    let reflection_layout = layout_reflection(&layout);
+    shader_validation::validate_shader_bindings(
+        &[&reflection],
+        reflection_layout.as_ref(),
+        limits.max_bind_groups,
+    )
+    .map_err(validation_error)?;
+    shader_validation::validate_storage_texture_access(
+        &[&reflection],
+        state.borrow().webgpu_features,
+    )
+    .map_err(validation_error)?;
+    let immediate_size = layout
+        .immediate_size
+        .unwrap_or_else(|| round_up_4(reflection.immediate_required_size));
+    Ok(PreparedComputePipeline {
+        module,
+        layout: layout.layout,
+        reflection,
+        immediate_size,
+    })
+}
+
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipeline>
 fn handle_create_compute_pipeline(
     client: &mut ClientState,
@@ -2545,61 +3100,17 @@ fn handle_create_compute_pipeline(
     };
     // Step 1 (Device timeline): Let layout be a new default pipeline layout for pipeline if descriptor.layout is "auto", and descriptor.layout otherwise.
     // Step 2 (Device timeline): All of the requirements in the following steps must be met. If any are unmet, generate a validation error, invalidate pipeline and return.
-    // Note: the module and layout validity checks below cover part of step 2;
-    // the workgroup storage limit of step 2.4 is not checked when overridden
-    // constants raise it (see graphics/README.md), and wgpu validates the
-    // pipeline descriptor and reports errors through the device error handler.
+    // Note: the shader-module, layout, workgroup and binding checks run
+    // through shader reflection before wgpu pipeline creation.
+    let prepared = match prepare_compute_pipeline(client, &state, device_id, &descriptor) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            dispatch_one_error(client, device_id, &state, error);
+            client.objects.insert(pipeline_id, Resource::Invalid);
+            return;
+        }
+    };
     let device = state.borrow().device.clone();
-    let Some(Resource::ShaderModule(module_resource)) = client.objects.get(&descriptor.module)
-    else {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("pipeline shader module is invalid"),
-            },
-        );
-        client.objects.insert(pipeline_id, Resource::Invalid);
-        return;
-    };
-    if module_resource.device != device_id {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("pipeline shader module belongs to another device"),
-            },
-        );
-        client.objects.insert(pipeline_id, Resource::Invalid);
-        return;
-    }
-    let module = &module_resource.module;
-    let layout = match descriptor.layout {
-        Some(layout_id) => match client.objects.get(&layout_id) {
-            Some(Resource::PipelineLayout(layout)) if layout.device == device_id => {
-                Some(layout.layout.clone())
-            }
-            _ => {
-                dispatch_one_error(
-                    client,
-                    device_id,
-                    &state,
-                    GpuErrorData {
-                        kind: GpuErrorKind::Validation,
-                        message: String::from("pipeline layout is invalid"),
-                    },
-                );
-                client.objects.insert(pipeline_id, Resource::Invalid);
-                return;
-            }
-        },
-        None => None,
-    };
-    let module = module.clone();
     let constants: Vec<(&str, f64)> = descriptor
         .constants
         .iter()
@@ -2607,8 +3118,8 @@ fn handle_create_compute_pipeline(
         .collect();
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(descriptor.label.as_str()),
-        layout: layout.as_ref(),
-        module: &module,
+        layout: prepared.layout.as_ref(),
+        module: &prepared.module,
         entry_point: descriptor.entry_point.as_deref(),
         compilation_options: PipelineCompilationOptions {
             constants: &constants,
@@ -2620,9 +3131,14 @@ fn handle_create_compute_pipeline(
     // Step 4 (Device timeline): Set pipeline.[[layout]] to layout.
     // Note: uncaptured errors from pipeline creation are delivered to the
     // device's error handler and dispatched by dispatch_all_errors.
-    client
-        .objects
-        .insert(pipeline_id, Resource::ComputePipeline(pipeline));
+    client.objects.insert(
+        pipeline_id,
+        Resource::ComputePipeline(ComputePipelineResource {
+            pipeline,
+            immediate_slots_used: prepared.reflection.immediate_slots_used,
+            immediate_size: prepared.immediate_size,
+        }),
+    );
 }
 
 /// Creates the wgpu compute pipeline for device-timeline step 1 of
@@ -2633,42 +3149,13 @@ fn create_compute_pipeline_capturing_error(
     state: &Rc<RefCell<DeviceState>>,
     device_id: ObjectId,
     descriptor: &ComputePipelineDescriptor,
-) -> Result<wgpu::ComputePipeline, ComputePipelineResult> {
+) -> Result<ComputePipelineResource, ComputePipelineResult> {
     if state.borrow().lost {
         return Err(ComputePipelineResult::Lost);
     }
+    let prepared = prepare_compute_pipeline(client, state, device_id, descriptor)
+        .map_err(ComputePipelineResult::ValidationError)?;
     let device = state.borrow().device.clone();
-    let module = match client.objects.get(&descriptor.module) {
-        Some(Resource::ShaderModule(module_resource)) => {
-            if module_resource.device != device_id {
-                return Err(ComputePipelineResult::ValidationError(GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message: String::from("pipeline shader module belongs to another device"),
-                }));
-            }
-            module_resource.module.clone()
-        }
-        _ => {
-            return Err(ComputePipelineResult::ValidationError(GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("pipeline shader module is invalid"),
-            }));
-        }
-    };
-    let layout = match descriptor.layout {
-        Some(layout_id) => match client.objects.get(&layout_id) {
-            Some(Resource::PipelineLayout(layout)) if layout.device == device_id => {
-                Some(layout.layout.clone())
-            }
-            _ => {
-                return Err(ComputePipelineResult::ValidationError(GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message: String::from("pipeline layout is invalid"),
-                }));
-            }
-        },
-        None => None,
-    };
     let constants: Vec<(&str, f64)> = descriptor
         .constants
         .iter()
@@ -2676,8 +3163,8 @@ fn create_compute_pipeline_capturing_error(
         .collect();
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(descriptor.label.as_str()),
-        layout: layout.as_ref(),
-        module: &module,
+        layout: prepared.layout.as_ref(),
+        module: &prepared.module,
         entry_point: descriptor.entry_point.as_deref(),
         compilation_options: PipelineCompilationOptions {
             constants: &constants,
@@ -2691,7 +3178,11 @@ fn create_compute_pipeline_capturing_error(
             first,
         )));
     }
-    Ok(pipeline)
+    Ok(ComputePipelineResource {
+        pipeline,
+        immediate_slots_used: prepared.reflection.immediate_slots_used,
+        immediate_size: prepared.immediate_size,
+    })
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
@@ -2795,8 +3286,12 @@ fn handle_get_bind_group_layout(
     // Note: the index < limits.maxBindGroups check is not performed here; an
     // unknown pipeline id is reported as a validation error.
     let layout = match client.objects.get(&pipeline_id) {
-        Some(Resource::ComputePipeline(pipeline)) => Some(pipeline.get_bind_group_layout(index)),
-        Some(Resource::RenderPipeline(pipeline)) => Some(pipeline.get_bind_group_layout(index)),
+        Some(Resource::ComputePipeline(pipeline)) => {
+            Some(pipeline.pipeline.get_bind_group_layout(index))
+        }
+        Some(Resource::RenderPipeline(pipeline)) => {
+            Some(pipeline.pipeline.get_bind_group_layout(index))
+        }
         _ => None,
     };
     let Some(layout) = layout else {
@@ -2818,6 +3313,7 @@ fn handle_get_bind_group_layout(
         Resource::BindGroupLayout(BindGroupLayoutResource {
             device: device_id,
             layout,
+            bindings: Vec::new(),
             external_texture_bindings: Vec::new(),
         }),
     );
@@ -3088,13 +3584,45 @@ fn handle_create_texture(
     device_id: ObjectId,
     texture_id: ObjectId,
     descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
-    invalid_usage: bool,
     canvas: Option<(CanvasId, CanvasAlphaMode)>,
 ) {
     let Some(state) = device_state(client, device_id) else {
         client.objects.insert(texture_id, Resource::Invalid);
         return;
     };
+    let (device, limits) = {
+        let state = state.borrow();
+        (state.device.clone(), state.webgpu_limits.clone())
+    };
+    let usage_bits = descriptor.usage.bits();
+    let invalid_usage = usage_bits == 0
+        || usage_bits & !0x3f != 0
+        || (usage_bits & 0x20 != 0 && usage_bits != (0x20 | 0x10));
+    let size = descriptor.size;
+    let invalid_size = match descriptor.dimension {
+        wgpu::TextureDimension::D1 => {
+            size.width > limits.max_texture_dimension_1d
+                || size.height != 1
+                || size.depth_or_array_layers != 1
+        }
+        wgpu::TextureDimension::D2 => {
+            size.width > limits.max_texture_dimension_2d
+                || size.height > limits.max_texture_dimension_2d
+                || size.depth_or_array_layers > limits.max_texture_array_layers
+        }
+        wgpu::TextureDimension::D3 => {
+            size.width > limits.max_texture_dimension_3d
+                || size.height > limits.max_texture_dimension_3d
+                || size.depth_or_array_layers > limits.max_texture_dimension_3d
+        }
+    };
+    // Step 1 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate t and return.
+    // Step 2 (Device timeline): Set t.[[viewFormats]] to descriptor.viewFormats.
+    // Step 3 (Device timeline): Create a device allocation for t where each block has an equivalent texel representation to a block with a bit representation of zero. If the allocation fails without side-effects, generate an out-of-memory error, invalidate t, and return.
+    // Note: this handler checks the usage and size requirements; the
+    // remaining GPUTextureDescriptor validation is delegated to wgpu, whose
+    // validation and out-of-memory errors surface through the device error
+    // handler.
     if invalid_usage {
         dispatch_one_error(
             client,
@@ -3108,17 +3636,22 @@ fn handle_create_texture(
         client.objects.insert(texture_id, Resource::Invalid);
         return;
     }
-    // Step 1 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate t and return.
-    // Step 2 (Device timeline): Set t.[[viewFormats]] to descriptor.viewFormats.
-    // Step 3 (Device timeline): Create a device allocation for t where each block has an equivalent texel representation to a block with a bit representation of zero. If the allocation fails without side-effects, generate an out-of-memory error, invalidate t, and return.
-    // Note: content checks the usage rules and passes invalid_usage; the
-    // remaining GPUTextureDescriptor validation is delegated to wgpu, whose
-    // validation and out-of-memory errors surface through the device error
-    // handler.
-    let device = state.borrow().device.clone();
+    if invalid_size {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from("texture size exceeds device limits"),
+            },
+        );
+        client.objects.insert(texture_id, Resource::Invalid);
+        return;
+    }
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(descriptor.label.as_str()),
-        size: descriptor.size,
+        size,
         mip_level_count: descriptor.mip_level_count,
         sample_count: descriptor.sample_count,
         dimension: descriptor.dimension,
@@ -3171,6 +3704,7 @@ fn handle_create_texture_view(
     texture_id: ObjectId,
     view_id: ObjectId,
     descriptor: TextureViewDescriptor<String>,
+    swizzle: String,
 ) {
     let Some(state) = device_state(client, device_id) else {
         client.objects.insert(view_id, Resource::Invalid);
@@ -3217,9 +3751,22 @@ fn handle_create_texture_view(
         // Step 1 (Device timeline): Set descriptor to the result of resolving GPUTextureViewDescriptor defaults for this with descriptor.
         // Step 2 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate view and return.
         // Note: this handler resolves format, dimension, usage and mipLevelCount
-        // and checks the usage subset; the remaining step 2 checks (aspect,
-        // format/viewFormats, dimension/array-layer rules) are left to wgpu's
-        // texture-view validation.
+        // and checks the swizzle feature and usage subset; the remaining step 2
+        // checks (aspect, format/viewFormats, dimension/array-layer rules) are
+        // left to wgpu's texture-view validation.
+        if swizzle != "rgba" {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("texture-component-swizzle feature is not enabled"),
+                },
+            );
+            client.objects.insert(view_id, Resource::Invalid);
+            return;
+        }
         let format = descriptor.format.unwrap_or(texture.descriptor.format);
         let dimension = descriptor.dimension.unwrap_or(default_dimension);
         let usage = match descriptor.usage {
@@ -3289,6 +3836,47 @@ fn handle_create_texture_view(
         .insert(view_id, Resource::TextureView(view_resource));
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-configure>
+fn handle_configure_canvas(
+    client: &mut ClientState,
+    device_id: ObjectId,
+    format: TextureFormat,
+    view_formats: Vec<TextureFormat>,
+    width: u32,
+    height: u32,
+) {
+    let Some(state) = device_state(client, device_id) else {
+        return;
+    };
+    // Step 1 (Device timeline): If any of the following requirements are unmet, generate a validation error and return.
+    let max_texture_dimension_2d = state.borrow().webgpu_limits.max_texture_dimension_2d;
+    let mut validation_message = None;
+    for view_format in &view_formats {
+        if !texture_view_format_compatible(format, *view_format) {
+            validation_message = Some(String::from(
+                "canvas viewFormats are not compatible with format",
+            ));
+            break;
+        }
+    }
+    if validation_message.is_none()
+        && (width > max_texture_dimension_2d || height > max_texture_dimension_2d)
+    {
+        validation_message = Some(String::from("canvas size exceeds maxTextureDimension2D"));
+    }
+    if let Some(message) = validation_message {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message,
+            },
+        );
+    }
+}
+
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createsampler>
 fn handle_create_sampler(
     client: &mut ClientState,
@@ -3343,26 +3931,33 @@ fn handle_create_bind_group_layout(
         return;
     };
     // Step 1 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate layout and return.
-    // Note: content computes the "exactly one of buffer, sampler, texture,
-    // storageTexture, and externalTexture is provided" check and passes it as
-    // validation_error; the remaining step 1 checks are validated by
+    // Note: this handler checks that each entry provides exactly one binding
+    // type; the remaining step 1 checks are validated by
     // wgpu::Device::create_bind_group_layout and surface through the device
     // error handler.
-    if let Some(message) = descriptor.validation_error {
+    if descriptor
+        .entries
+        .iter()
+        .any(|entry| entry.binding_type_count != 1)
+    {
         dispatch_one_error(
             client,
             device_id,
             &state,
             GpuErrorData {
                 kind: GpuErrorKind::Validation,
-                message,
+                message: String::from(
+                    "exactly one of buffer, sampler, texture, storageTexture, or externalTexture must be specified",
+                ),
             },
         );
         client.objects.insert(layout_id, Resource::Invalid);
         return;
     }
-    let external_texture_bindings = descriptor
-        .entries
+    let entries: Vec<BindGroupLayoutEntry> =
+        descriptor.entries.iter().map(|entry| entry.entry).collect();
+    let bindings = entries.iter().map(|entry| entry.binding).collect();
+    let external_texture_bindings = entries
         .iter()
         .filter(|entry| matches!(entry.ty, BindingType::ExternalTexture))
         .map(|entry| entry.binding)
@@ -3376,13 +3971,14 @@ fn handle_create_bind_group_layout(
     // binding ids are tracked separately.
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(descriptor.label.as_str()),
-        entries: &descriptor.entries,
+        entries: &entries,
     });
     client.objects.insert(
         layout_id,
         Resource::BindGroupLayout(BindGroupLayoutResource {
             device: device_id,
             layout,
+            bindings,
             external_texture_bindings,
         }),
     );
@@ -3405,8 +4001,8 @@ fn handle_create_pipeline_layout(
     // Note: this handler checks the bindGroupLayouts size, layout validity and
     // immediateSize; the binding-slot and exclusivePipeline requirements of
     // step 5 are left to wgpu's pipeline-layout validation.
-    let max_bind_groups = state.borrow().limits.max_bind_groups as usize;
-    let max_immediate_size = state.borrow().limits.max_immediate_size;
+    let max_bind_groups = state.borrow().webgpu_limits.max_bind_groups as usize;
+    let max_immediate_size = state.borrow().webgpu_limits.max_immediate_size;
     if !descriptor.immediate_size.is_multiple_of(4)
         || descriptor.immediate_size > max_immediate_size
     {
@@ -3470,33 +4066,161 @@ fn handle_create_pipeline_layout(
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(descriptor.label.as_str()),
         bind_group_layouts: &layout_refs,
-        immediate_size: 0,
+        immediate_size: descriptor.immediate_size,
     });
     client.objects.insert(
         layout_id,
         Resource::PipelineLayout(PipelineLayoutResource {
             device: device_id,
             layout,
+            bind_group_layouts: descriptor.bind_group_layouts,
+            immediate_size: descriptor.immediate_size,
         }),
     );
 }
 
-/// Builds the wgpu render pipeline for device-timeline steps 1-2 of
-/// GPUDevice.createRenderPipeline and device-timeline step 1 of
-/// GPUDevice.createRenderPipelineAsync, returning validation errors instead of
-/// dispatching them.
+/// <https://www.w3.org/TR/webgpu/#dom-gputexturedescriptor-viewformats>
+fn texture_view_format_compatible(format: TextureFormat, view_format: TextureFormat) -> bool {
+    // Two GPUTextureFormats format and viewFormat are texture view format compatible on a given device if:
+    // Step 1: format equals viewFormat, or
+    if format == view_format {
+        return true;
+    }
+    // Step 2: format and viewFormat differ only in whether they are srgb formats (have the -srgb suffix) and device.[[features]] contains "core-features-and-limits".
+    // Note: formal-web devices expose "core-features-and-limits".
+    matches!(
+        (format, view_format),
+        (TextureFormat::Rgba8Unorm, TextureFormat::Rgba8UnormSrgb)
+            | (TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgba8Unorm)
+            | (TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb)
+            | (TextureFormat::Bgra8UnormSrgb, TextureFormat::Bgra8Unorm)
+    )
+}
+
+/// <https://www.w3.org/TR/webgpu/#plain-color-formats>
+fn texture_format_is_color_renderable(format: TextureFormat) -> bool {
+    format.target_pixel_byte_cost().is_some()
+        && !matches!(
+            format,
+            TextureFormat::R8Snorm | TextureFormat::Rg8Snorm | TextureFormat::Rgba8Snorm
+        )
+}
+
+/// <https://www.w3.org/TR/webgpu/#abstract-opdef-calculating-color-attachment-bytes-per-sample>
+fn color_attachment_bytes_per_sample(formats: &[Option<TextureFormat>]) -> u32 {
+    // Step 1: Let total be 0.
+    let mut total = 0u32;
+    // Step 2: For each non-null format in formats
+    for format in formats.iter().flatten() {
+        // Step 2.1: Assert: format is a color renderable format.
+        let Some(byte_cost) = format.target_pixel_byte_cost() else {
+            continue;
+        };
+        let alignment = format.target_component_alignment().unwrap_or(1);
+        // Step 2.2: Let renderTargetPixelByteCost be the render target pixel byte cost of format.
+        // Step 2.3: Let renderTargetComponentAlignment be the render target component alignment of format.
+        // Step 2.4: Round total up to the smallest multiple of renderTargetComponentAlignment greater than or equal to total.
+        total = total.div_ceil(alignment) * alignment;
+        // Step 2.5: Add renderTargetPixelByteCost to total.
+        total = total.saturating_add(byte_cost);
+    }
+    // Step 3: Return total.
+    total
+}
+
+struct PreparedRenderPipeline {
+    pipeline: wgpu::RenderPipeline,
+    immediate_slots_used: naga::valid::ImmediateSlots,
+    immediate_size: u32,
+}
+
+fn alpha_to_coverage_format_has_alpha(format: TextureFormat) -> bool {
+    matches!(
+        format,
+        TextureFormat::Rgba8Unorm
+            | TextureFormat::Rgba8UnormSrgb
+            | TextureFormat::Rgba8Snorm
+            | TextureFormat::Rgba8Uint
+            | TextureFormat::Rgba8Sint
+            | TextureFormat::Bgra8Unorm
+            | TextureFormat::Bgra8UnormSrgb
+            | TextureFormat::Rgb10a2Unorm
+            | TextureFormat::Rgb10a2Uint
+            | TextureFormat::Rgba16Uint
+            | TextureFormat::Rgba16Sint
+            | TextureFormat::Rgba16Float
+            | TextureFormat::Rgba32Uint
+            | TextureFormat::Rgba32Sint
+            | TextureFormat::Rgba32Float
+    )
+}
+
+fn derived_bind_group_count(reflections: &[&shader_validation::PipelineReflection]) -> usize {
+    reflections
+        .iter()
+        .flat_map(|reflection| reflection.resources.iter())
+        .map(|resource| resource.group as usize + 1)
+        .max()
+        .unwrap_or(0)
+}
+
 fn build_render_pipeline(
     client: &ClientState,
+    state: &Rc<RefCell<DeviceState>>,
     device_id: ObjectId,
-    device: &wgpu::Device,
     descriptor: &RenderPipelineDescriptor,
-) -> Result<wgpu::RenderPipeline, GpuErrorData> {
+) -> Result<PreparedRenderPipeline, GpuErrorData> {
+    let validation_error = |message: String| GpuErrorData {
+        kind: GpuErrorKind::Validation,
+        message,
+    };
+    let (device, limits, features) = {
+        let state = state.borrow();
+        (
+            state.device.clone(),
+            state.webgpu_limits.clone(),
+            state.webgpu_features,
+        )
+    };
+    if descriptor.vertex.buffers.len() as u32 > limits.max_vertex_buffers {
+        return Err(validation_error(String::from(
+            "vertex state exceeds maxVertexBuffers",
+        )));
+    }
+    if descriptor.multisample.count != 1 && descriptor.multisample.count != 4 {
+        return Err(validation_error(String::from(
+            "multisample.count must be 1 or 4",
+        )));
+    }
+    if let Some(fragment) = &descriptor.fragment {
+        let non_null_targets = fragment
+            .targets
+            .iter()
+            .filter(|target| target.is_some())
+            .count() as u32;
+        if non_null_targets > limits.max_color_attachments {
+            return Err(validation_error(String::from(
+                "fragment state exceeds maxColorAttachments",
+            )));
+        }
+        let formats: Vec<Option<TextureFormat>> = fragment
+            .targets
+            .iter()
+            .map(|target| target.as_ref().map(|target| target.format))
+            .collect();
+        if color_attachment_bytes_per_sample(&formats)
+            > limits.max_color_attachment_bytes_per_sample
+        {
+            return Err(validation_error(String::from(
+                "fragment state exceeds maxColorAttachmentBytesPerSample",
+            )));
+        }
+    }
     if descriptor.multisample.alpha_to_coverage_enabled {
         if descriptor.multisample.count <= 1 {
-            return Err(GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("alphaToCoverage requires multisample.count greater than 1"),
-            });
+            return Err(validation_error(String::from(
+                "alphaToCoverage requires multisample.count greater than 1",
+            )));
         }
         let has_first_target = descriptor
             .fragment
@@ -3504,12 +4228,9 @@ fn build_render_pipeline(
             .and_then(|fragment| fragment.targets.first())
             .is_some_and(Option::is_some);
         if !has_first_target {
-            return Err(GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from(
-                    "alphaToCoverage requires a fragment stage with a first color target",
-                ),
-            });
+            return Err(validation_error(String::from(
+                "alphaToCoverage requires a fragment stage with a first color target",
+            )));
         }
         if let Some(format) = descriptor
             .fragment
@@ -3519,94 +4240,125 @@ fn build_render_pipeline(
             .map(|target| target.format)
         {
             let blendable = format
-                .guaranteed_format_features(device.features())
+                .guaranteed_format_features(features)
                 .flags
                 .contains(TextureFormatFeatureFlags::BLENDABLE);
-            let has_alpha = matches!(
-                format,
-                TextureFormat::Rgba8Unorm
-                    | TextureFormat::Rgba8UnormSrgb
-                    | TextureFormat::Rgba8Snorm
-                    | TextureFormat::Rgba8Uint
-                    | TextureFormat::Rgba8Sint
-                    | TextureFormat::Bgra8Unorm
-                    | TextureFormat::Bgra8UnormSrgb
-                    | TextureFormat::Rgb10a2Unorm
-                    | TextureFormat::Rgb10a2Uint
-                    | TextureFormat::Rgba16Uint
-                    | TextureFormat::Rgba16Sint
-                    | TextureFormat::Rgba16Float
-                    | TextureFormat::Rgba32Uint
-                    | TextureFormat::Rgba32Sint
-                    | TextureFormat::Rgba32Float
-            );
-            if !blendable || !has_alpha {
-                return Err(GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message: String::from(
-                        "alphaToCoverage requires a blendable first target format with alpha",
-                    ),
-                });
+            if !blendable || !alpha_to_coverage_format_has_alpha(format) {
+                return Err(validation_error(String::from(
+                    "alphaToCoverage requires a blendable first target format with alpha",
+                )));
             }
         }
     }
-    let module = match client.objects.get(&descriptor.vertex.module) {
-        Some(Resource::ShaderModule(module_resource)) => {
-            if module_resource.device != device_id {
-                return Err(GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message: String::from("vertex shader module belongs to another device"),
-                });
-            }
-            module_resource.module.clone()
-        }
-        _ => {
-            return Err(GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("vertex shader module is invalid"),
-            });
-        }
+
+    let vertex_parsed = parsed_shader_module(client, descriptor.vertex.module, device_id)
+        .map_err(validation_error)?;
+    let vertex_module = wgpu_shader_module(client, descriptor.vertex.module, device_id)
+        .map_err(validation_error)?;
+    let vertex_reflection = shader_validation::reflect_entry_point(
+        &vertex_parsed,
+        naga::ShaderStage::Vertex,
+        descriptor.vertex.entry_point.as_deref(),
+        &descriptor.vertex.constants,
+    )
+    .map_err(validation_error)?;
+
+    let fragment_parsed = match &descriptor.fragment {
+        Some(fragment) => Some(
+            parsed_shader_module(client, fragment.module, device_id).map_err(validation_error)?,
+        ),
+        None => None,
     };
     let fragment_module = match &descriptor.fragment {
-        Some(fragment) => match client.objects.get(&fragment.module) {
-            Some(Resource::ShaderModule(module_resource)) => {
-                if module_resource.device != device_id {
-                    return Err(GpuErrorData {
-                        kind: GpuErrorKind::Validation,
-                        message: String::from("fragment shader module belongs to another device"),
-                    });
-                }
-                Some(module_resource.module.clone())
-            }
-            _ => {
-                return Err(GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message: String::from("fragment shader module is invalid"),
-                });
-            }
-        },
+        Some(fragment) => {
+            Some(wgpu_shader_module(client, fragment.module, device_id).map_err(validation_error)?)
+        }
         None => None,
     };
-    let layout = match descriptor.layout {
-        Some(layout_id) => match client.objects.get(&layout_id) {
-            Some(Resource::PipelineLayout(layout)) if layout.device == device_id => {
-                Some(layout.layout.clone())
-            }
-            _ => {
-                return Err(GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message: String::from("pipeline layout is invalid"),
-                });
-            }
-        },
-        None => None,
+    let fragment_reflection = match (&descriptor.fragment, &fragment_parsed) {
+        (Some(fragment), Some(parsed)) => Some(
+            shader_validation::reflect_entry_point(
+                parsed,
+                naga::ShaderStage::Fragment,
+                fragment.entry_point.as_deref(),
+                &fragment.constants,
+            )
+            .map_err(validation_error)?,
+        ),
+        _ => None,
     };
+
+    let layout =
+        resolve_pipeline_layout(client, device_id, descriptor.layout).map_err(validation_error)?;
+    let mut reflections = vec![&vertex_reflection];
+    if let Some(fragment_reflection) = &fragment_reflection {
+        reflections.push(fragment_reflection);
+    }
+    let reflection_layout = layout_reflection(&layout);
+    shader_validation::validate_shader_bindings(
+        &reflections,
+        reflection_layout.as_ref(),
+        limits.max_bind_groups,
+    )
+    .map_err(validation_error)?;
+    shader_validation::validate_storage_texture_access(&reflections, features)
+        .map_err(validation_error)?;
+
+    let vertex_buffer_count = descriptor
+        .vertex
+        .buffers
+        .iter()
+        .rposition(|buffer| buffer.is_some())
+        .map_or(0, |index| index + 1) as u32;
+    let bind_group_count = match descriptor.layout {
+        Some(_) => layout.bind_group_count as u32,
+        None => derived_bind_group_count(&reflections) as u32,
+    };
+    if bind_group_count + vertex_buffer_count > limits.max_bind_groups_plus_vertex_buffers {
+        return Err(validation_error(String::from(
+            "bind groups plus vertex buffers exceed maxBindGroupsPlusVertexBuffers",
+        )));
+    }
+
+    if let (Some(fragment), Some(fragment_reflection)) =
+        (&descriptor.fragment, &fragment_reflection)
+    {
+        shader_validation::validate_fragment_outputs(
+            fragment_reflection,
+            &fragment.targets,
+            limits.max_color_attachments,
+            features,
+        )
+        .map_err(validation_error)?;
+        if descriptor.multisample.alpha_to_coverage_enabled
+            && fragment_reflection.has_builtin_output(naga::BuiltIn::SampleMask)
+        {
+            return Err(validation_error(String::from(
+                "alphaToCoverage cannot be used with a sample_mask shader output",
+            )));
+        }
+        if fragment_reflection.has_builtin_output(naga::BuiltIn::FragDepth)
+            && !descriptor
+                .depth_stencil
+                .as_ref()
+                .is_some_and(|depth_stencil| depth_stencil.format.has_depth_aspect())
+        {
+            return Err(validation_error(String::from(
+                "frag_depth output requires a depthStencil format with a depth aspect",
+            )));
+        }
+        shader_validation::validate_inter_stage(&vertex_reflection, fragment_reflection, &limits)
+            .map_err(validation_error)?;
+        let _ = fragment;
+    }
+
+    let layout_for_wgpu = layout.layout.clone();
     let vertex_buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> = descriptor
         .vertex
         .buffers
         .iter()
         .map(|buffer| {
-            Some(wgpu::VertexBufferLayout {
+            buffer.as_ref().map(|buffer| wgpu::VertexBufferLayout {
                 array_stride: buffer.array_stride,
                 step_mode: buffer.step_mode,
                 attributes: &buffer.attributes,
@@ -3630,7 +4382,7 @@ fn build_render_pipeline(
                 .collect()
         })
         .unwrap_or_default();
-    let fragment = descriptor
+    let fragment_state = descriptor
         .fragment
         .as_ref()
         .map(|fragment| wgpu::FragmentState {
@@ -3642,27 +4394,60 @@ fn build_render_pipeline(
             },
             targets: &fragment.targets,
         });
-    Ok(
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(descriptor.label.as_str()),
-            layout: layout.as_ref(),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: descriptor.vertex.entry_point.as_deref(),
-                compilation_options: PipelineCompilationOptions {
-                    constants: &vertex_constants,
-                    zero_initialize_workgroup_memory: true,
-                },
-                buffers: &vertex_buffers,
+    let wgpu_pipeline_descriptor = wgpu::RenderPipelineDescriptor {
+        label: Some(descriptor.label.as_str()),
+        layout: layout_for_wgpu.as_ref(),
+        vertex: wgpu::VertexState {
+            module: &vertex_module,
+            entry_point: descriptor.vertex.entry_point.as_deref(),
+            compilation_options: PipelineCompilationOptions {
+                constants: &vertex_constants,
+                zero_initialize_workgroup_memory: true,
             },
-            primitive: descriptor.primitive,
-            depth_stencil: descriptor.depth_stencil.clone(),
-            multisample: descriptor.multisample,
-            fragment,
-            multiview_mask: None,
-            cache: None,
-        }),
-    )
+            buffers: &vertex_buffers,
+        },
+        primitive: descriptor.primitive,
+        depth_stencil: descriptor.depth_stencil.clone(),
+        multisample: descriptor.multisample,
+        fragment: fragment_state,
+        multiview_mask: None,
+        cache: None,
+    };
+    let has_snorm_10_10_10_2 = descriptor
+        .vertex
+        .buffers
+        .iter()
+        .flatten()
+        .any(|buffer| !buffer.snorm_10_10_10_2_locations.is_empty());
+    let pipeline = if has_snorm_10_10_10_2 {
+        let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipeline = device.create_render_pipeline(&wgpu_pipeline_descriptor);
+        if let Some(error) = pollster::block_on(guard.pop()) {
+            return Err(describe_wgpu_error(error));
+        }
+        drop(pipeline);
+        return Err(validation_error(String::from(
+            "snorm10-10-10-2 vertex format is not supported by the backend",
+        )));
+    } else {
+        device.create_render_pipeline(&wgpu_pipeline_descriptor)
+    };
+    let immediate_slots_used = reflections.iter().fold(
+        naga::valid::ImmediateSlots::default(),
+        |used, reflection| used | reflection.immediate_slots_used,
+    );
+    let immediate_size = layout.immediate_size.unwrap_or_else(|| {
+        reflections
+            .iter()
+            .map(|reflection| round_up_4(reflection.immediate_required_size))
+            .max()
+            .unwrap_or(0)
+    });
+    Ok(PreparedRenderPipeline {
+        pipeline,
+        immediate_slots_used,
+        immediate_size,
+    })
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipeline>
@@ -3678,13 +4463,10 @@ fn handle_create_render_pipeline(
     };
     // Step 1 (Device timeline): Let layout be a new default pipeline layout for pipeline if descriptor.layout is "auto", and descriptor.layout otherwise.
     // Step 2 (Device timeline): All of the requirements in the following steps must be met. If any are unmet, generate a validation error, invalidate pipeline, and return.
-    // Note: the module and layout validity checks below cover part of step 2;
-    // step 2.4 (bind groups + vertex buffers ≤ maxBindGroupsPlusVertexBuffers)
-    // is not checked here, and wgpu validates the pipeline descriptor and
-    // reports errors through the device error handler.
-    let device = state.borrow().device.clone();
-    let pipeline = match build_render_pipeline(client, device_id, &device, &descriptor) {
-        Ok(pipeline) => pipeline,
+    // Note: step 2.4 (maxBindGroupsPlusVertexBuffers) and the shader
+    // validation rules run in build_render_pipeline before wgpu creation.
+    let prepared = match build_render_pipeline(client, &state, device_id, &descriptor) {
+        Ok(prepared) => prepared,
         Err(error) => {
             dispatch_one_error(client, device_id, &state, error);
             client.objects.insert(pipeline_id, Resource::Invalid);
@@ -3700,9 +4482,16 @@ fn handle_create_render_pipeline(
     // Step 9 (Device timeline): Set pipeline.[[layout]] to layout.
     // Note: writesDepth, writesStencil and [[descriptor]] are held by the wgpu
     // pipeline.
-    client
-        .objects
-        .insert(pipeline_id, Resource::RenderPipeline(pipeline));
+    let vertex_buffers = descriptor.vertex.buffers.clone();
+    client.objects.insert(
+        pipeline_id,
+        Resource::RenderPipeline(RenderPipelineResource {
+            pipeline: prepared.pipeline,
+            vertex_buffers,
+            immediate_slots_used: prepared.immediate_slots_used,
+            immediate_size: prepared.immediate_size,
+        }),
+    );
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
@@ -3731,23 +4520,27 @@ fn handle_create_render_pipeline_async(
     let creation = if state.borrow().lost {
         Err(RenderPipelineResult::Lost)
     } else {
-        let device = state.borrow().device.clone();
-        match build_render_pipeline(client, device_id, &device, &descriptor) {
-            Ok(pipeline) => {
+        match build_render_pipeline(client, &state, device_id, &descriptor) {
+            Ok(prepared) => {
                 let errors = drain_wgpu_errors(&state);
                 match errors.into_iter().next() {
                     Some(first) => Err(RenderPipelineResult::ValidationError(describe_wgpu_error(
                         first,
                     ))),
-                    None => Ok(pipeline),
+                    None => Ok(prepared),
                 }
             }
             Err(error) => Err(RenderPipelineResult::ValidationError(error)),
         }
     };
     let (resource, result) = match creation {
-        Ok(pipeline) => (
-            Resource::RenderPipeline(pipeline),
+        Ok(prepared) => (
+            Resource::RenderPipeline(RenderPipelineResource {
+                pipeline: prepared.pipeline,
+                vertex_buffers: descriptor.vertex.buffers.clone(),
+                immediate_slots_used: prepared.immediate_slots_used,
+                immediate_size: prepared.immediate_size,
+            }),
             RenderPipelineResult::Created,
         ),
         Err(result) => (Resource::Invalid, result),
@@ -3818,10 +4611,33 @@ fn handle_create_query_set(
         return;
     };
     // Step 1 (Device timeline): If any of the following requirements are unmet, generate a validation error, invalidate q and return.
+    let (lost, count_valid) = {
+        let state = state.borrow();
+        (state.lost, descriptor.count <= 4096)
+    };
+    let validation_message = if lost {
+        Some(String::from("device is lost"))
+    } else if !count_valid {
+        Some(String::from("query set count exceeds 4096"))
+    } else {
+        None
+    };
+    if let Some(message) = validation_message {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message,
+            },
+        );
+        client.objects.insert(query_set_id, Resource::Invalid);
+        return;
+    }
     // Step 2 (Device timeline): Create a device allocation for q where each entry in the query set is zero. If the allocation fails without side-effects, generate an out-of-memory error, invalidate q, and return.
-    // Note: content records whether descriptor.count ≤ 4096; this handler clamps
-    // the wgpu query count to at least 1 and leaves allocation errors to wgpu's
-    // device error handler.
+    // Note: this handler clamps the wgpu query count to at least 1 and leaves
+    // allocation errors to wgpu's device error handler.
     let device = state.borrow().device.clone();
     let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
         label: Some(descriptor.label.as_str()),
@@ -3833,6 +4649,8 @@ fn handle_create_query_set(
         Resource::QuerySet(QuerySetResource {
             device: device_id,
             query_set,
+            ty: descriptor.ty,
+            count: descriptor.count,
             destroyed: false,
         }),
     );
@@ -4425,12 +5243,686 @@ fn handle_present(
     }
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcommandencoder>
+fn handle_create_command_encoder(
+    client: &mut ClientState,
+    device_id: ObjectId,
+    encoder_id: ObjectId,
+) {
+    let Some(state) = device_state(client, device_id) else {
+        client.objects.insert(encoder_id, Resource::Invalid);
+        return;
+    };
+    // Step 1 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate e and return.
+    if state.borrow().lost {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from("device is lost"),
+            },
+        );
+        client.objects.insert(encoder_id, Resource::Invalid);
+        return;
+    }
+    client.objects.insert(
+        encoder_id,
+        Resource::CommandEncoder(CommandEncoderResource {
+            device: device_id,
+            state: CommandEncoderState::Open,
+            valid: true,
+            debug_group_depth: 0,
+            operations: Vec::new(),
+            pass: None,
+        }),
+    );
+}
+
+enum EncoderStateCheck {
+    Open,
+    Invalidated,
+    Ended,
+}
+
+fn check_encoder_state(encoder: &mut CommandEncoderResource) -> EncoderStateCheck {
+    // Step 1 (Device timeline): If encoder.[[state]] is:
+    match encoder.state {
+        // "open": Return true.
+        CommandEncoderState::Open => EncoderStateCheck::Open,
+        // "locked": Invalidate encoder and return false.
+        CommandEncoderState::Locked => {
+            encoder.valid = false;
+            EncoderStateCheck::Invalidated
+        }
+        // "ended": Generate a validation error, and return false.
+        CommandEncoderState::Ended => EncoderStateCheck::Ended,
+    }
+}
+
+fn timestamp_writes_valid(
+    client: &ClientState,
+    device_id: ObjectId,
+    timestamp_writes: &RenderPassTimestampWritesData,
+) -> bool {
+    let Some(Resource::QuerySet(query_set)) = client.objects.get(&timestamp_writes.query_set)
+    else {
+        return false;
+    };
+    if query_set.device != device_id || !matches!(query_set.ty, QueryType::Timestamp) {
+        return false;
+    }
+    if timestamp_writes.beginning_of_pass_write_index.is_none()
+        && timestamp_writes.end_of_pass_write_index.is_none()
+    {
+        return false;
+    }
+    if timestamp_writes.beginning_of_pass_write_index == timestamp_writes.end_of_pass_write_index {
+        return false;
+    }
+    let count = query_set.count;
+    timestamp_writes
+        .beginning_of_pass_write_index
+        .is_none_or(|index| index < count)
+        && timestamp_writes
+            .end_of_pass_write_index
+            .is_none_or(|index| index < count)
+}
+
+fn handle_command_encoder_action(
+    client: &mut ClientState,
+    encoder_id: ObjectId,
+    action: CommandEncoderAction,
+) {
+    let Some(device_id) = (match client.objects.get(&encoder_id) {
+        Some(Resource::CommandEncoder(encoder)) => Some(encoder.device),
+        _ => None,
+    }) else {
+        return;
+    };
+    let Some(state) = device_state(client, device_id) else {
+        return;
+    };
+    let timestamp_writes_invalid = match &action {
+        CommandEncoderAction::BeginComputePass {
+            timestamp_writes: Some(timestamp_writes),
+            ..
+        } => !timestamp_writes_valid(client, device_id, timestamp_writes),
+        CommandEncoderAction::BeginRenderPass { descriptor, .. } => descriptor
+            .timestamp_writes
+            .as_ref()
+            .is_some_and(|timestamp_writes| {
+                !timestamp_writes_valid(client, device_id, timestamp_writes)
+            }),
+        _ => false,
+    };
+    let max_bind_groups = state.borrow().webgpu_limits.max_bind_groups;
+    let mut error_message = None;
+    {
+        let Some(Resource::CommandEncoder(encoder)) = client.objects.get_mut(&encoder_id) else {
+            return;
+        };
+        match action {
+            CommandEncoderAction::BeginComputePass {
+                pass,
+                timestamp_writes,
+            } => match check_encoder_state(encoder) {
+                EncoderStateCheck::Open => {
+                    // Step 2 (Device timeline): Set this.[[state]] to "locked".
+                    encoder.state = CommandEncoderState::Locked;
+                    // Step 3 (Device timeline): If any of the following requirements are unmet, invalidate pass and return.
+                    let valid = !timestamp_writes_invalid;
+                    // Step 4 (Device timeline): If descriptor.timestampWrites is provided: ...
+                    encoder.pass = Some(OpenPassResource::Compute {
+                        id: pass,
+                        operations: Vec::new(),
+                        timestamp_writes,
+                        valid,
+                        debug_group_depth: 0,
+                    });
+                }
+                EncoderStateCheck::Invalidated => {}
+                EncoderStateCheck::Ended => {
+                    error_message = Some(String::from("command encoder state is ended"));
+                }
+            },
+            CommandEncoderAction::BeginRenderPass { pass, descriptor } => {
+                match check_encoder_state(encoder) {
+                    EncoderStateCheck::Open => {
+                        // Step 2 (Device timeline): Set this.[[state]] to "locked".
+                        encoder.state = CommandEncoderState::Locked;
+                        let valid = !timestamp_writes_invalid;
+                        encoder.pass = Some(OpenPassResource::Render {
+                            id: pass,
+                            descriptor: *descriptor,
+                            operations: Vec::new(),
+                            valid,
+                            debug_group_depth: 0,
+                        });
+                    }
+                    EncoderStateCheck::Invalidated => {}
+                    EncoderStateCheck::Ended => {
+                        error_message = Some(String::from("command encoder state is ended"));
+                    }
+                }
+            }
+            CommandEncoderAction::EndComputePass { pass } => {
+                let matches_pass = matches!(
+                    &encoder.pass,
+                    Some(OpenPassResource::Compute { id, .. }) if *id == pass
+                );
+                if matches_pass && encoder.state == CommandEncoderState::Locked {
+                    let Some(OpenPassResource::Compute {
+                        operations,
+                        timestamp_writes,
+                        valid,
+                        debug_group_depth,
+                        ..
+                    }) = encoder.pass.take()
+                    else {
+                        unreachable!("compute pass checked above");
+                    };
+                    // Step 3 (Device timeline): Set this.[[state]] to "ended".
+                    // Step 4 (Device timeline): Set parentEncoder.[[state]] to "open".
+                    encoder.state = CommandEncoderState::Open;
+                    // Step 6 (Device timeline): If any of the following requirements are unmet, invalidate parentEncoder and return.
+                    if !valid || debug_group_depth != 0 {
+                        encoder.valid = false;
+                    }
+                    // Step 7 (Device timeline): Extend parentEncoder.[[commands]] with this.[[commands]].
+                    encoder.operations.push(EncoderOp::ComputePass {
+                        operations,
+                        timestamp_query_set: timestamp_writes.map(|writes| writes.query_set),
+                    });
+                } else {
+                    error_message = Some(String::from("compute pass encoder has already ended"));
+                }
+            }
+            CommandEncoderAction::EndRenderPass { pass } => {
+                let matches_pass = matches!(
+                    &encoder.pass,
+                    Some(OpenPassResource::Render { id, .. }) if *id == pass
+                );
+                if matches_pass && encoder.state == CommandEncoderState::Locked {
+                    let Some(OpenPassResource::Render {
+                        descriptor,
+                        operations,
+                        valid,
+                        debug_group_depth,
+                        ..
+                    }) = encoder.pass.take()
+                    else {
+                        unreachable!("render pass checked above");
+                    };
+                    // Step 3 (Device timeline): Set this.[[state]] to "ended".
+                    // Step 4 (Device timeline): Set parentEncoder.[[state]] to "open".
+                    encoder.state = CommandEncoderState::Open;
+                    // Step 6 (Device timeline): If any of the following requirements are unmet, invalidate parentEncoder and return.
+                    if !valid || debug_group_depth != 0 {
+                        encoder.valid = false;
+                    }
+                    // Step 7 (Device timeline): Extend parentEncoder.[[commands]] with this.[[commands]].
+                    encoder.operations.push(EncoderOp::RenderPass {
+                        descriptor,
+                        operations,
+                    });
+                } else {
+                    error_message = Some(String::from("render pass encoder has already ended"));
+                }
+            }
+            CommandEncoderAction::ComputeOp { pass, op } => {
+                let matches_pass = matches!(
+                    &encoder.pass,
+                    Some(OpenPassResource::Compute { id, .. }) if *id == pass
+                );
+                if matches_pass && encoder.state == CommandEncoderState::Locked {
+                    if let Some(OpenPassResource::Compute {
+                        operations, valid, ..
+                    }) = encoder.pass.as_mut()
+                    {
+                        if matches!(&op, ComputeOp::SetBindGroup { index, .. } if *index >= max_bind_groups)
+                        {
+                            *valid = false;
+                        } else {
+                            operations.push(op);
+                        }
+                    }
+                } else {
+                    error_message = Some(String::from("compute pass encoder has ended"));
+                }
+            }
+            CommandEncoderAction::RenderOp { pass, op } => {
+                let matches_pass = matches!(
+                    &encoder.pass,
+                    Some(OpenPassResource::Render { id, .. }) if *id == pass
+                );
+                if matches_pass && encoder.state == CommandEncoderState::Locked {
+                    if let Some(OpenPassResource::Render {
+                        operations, valid, ..
+                    }) = encoder.pass.as_mut()
+                    {
+                        if matches!(&op, RenderOp::SetBindGroup { index, .. } if *index >= max_bind_groups)
+                        {
+                            *valid = false;
+                        } else {
+                            operations.push(op);
+                        }
+                    }
+                } else {
+                    error_message = Some(String::from("render pass encoder has ended"));
+                }
+            }
+            CommandEncoderAction::RecordOp(op) => match check_encoder_state(encoder) {
+                EncoderStateCheck::Open => encoder.operations.push(op),
+                EncoderStateCheck::Invalidated => {}
+                EncoderStateCheck::Ended => {
+                    error_message = Some(String::from("command encoder state is ended"));
+                }
+            },
+            CommandEncoderAction::PushDebugGroup => match check_encoder_state(encoder) {
+                EncoderStateCheck::Open => encoder.debug_group_depth += 1,
+                EncoderStateCheck::Invalidated => {}
+                EncoderStateCheck::Ended => {
+                    error_message = Some(String::from("command encoder state is ended"));
+                }
+            },
+            CommandEncoderAction::PopDebugGroup => match check_encoder_state(encoder) {
+                EncoderStateCheck::Open => {
+                    if encoder.debug_group_depth == 0 {
+                        encoder.valid = false;
+                    } else {
+                        encoder.debug_group_depth -= 1;
+                    }
+                }
+                EncoderStateCheck::Invalidated => {}
+                EncoderStateCheck::Ended => {
+                    error_message = Some(String::from("command encoder state is ended"));
+                }
+            },
+            CommandEncoderAction::InsertDebugMarker => {
+                if let EncoderStateCheck::Ended = check_encoder_state(encoder) {
+                    error_message = Some(String::from("command encoder state is ended"));
+                }
+            }
+            CommandEncoderAction::PassDebugGroup { pass, action } => {
+                let active = matches!(
+                    &encoder.pass,
+                    Some(OpenPassResource::Compute { id, .. }) if *id == pass
+                ) && encoder.state == CommandEncoderState::Locked;
+                let active_render = matches!(
+                    &encoder.pass,
+                    Some(OpenPassResource::Render { id, .. }) if *id == pass
+                ) && encoder.state == CommandEncoderState::Locked;
+                if active || active_render {
+                    let (debug_group_depth, valid) = match encoder.pass.as_mut() {
+                        Some(OpenPassResource::Compute {
+                            debug_group_depth,
+                            valid,
+                            ..
+                        })
+                        | Some(OpenPassResource::Render {
+                            debug_group_depth,
+                            valid,
+                            ..
+                        }) => (debug_group_depth, valid),
+                        None => unreachable!("pass checked above"),
+                    };
+                    match action {
+                        // Step 2 (Device timeline): Push groupLabel onto this.[[debug_group_stack]].
+                        DebugGroupAction::Push => *debug_group_depth += 1,
+                        // Step 2 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+                        // Step 3 (Device timeline): Pop an entry off of this.[[debug_group_stack]].
+                        DebugGroupAction::Pop => {
+                            if *debug_group_depth == 0 {
+                                *valid = false;
+                            } else {
+                                *debug_group_depth -= 1;
+                            }
+                        }
+                        DebugGroupAction::Insert => {}
+                    }
+                } else {
+                    error_message = Some(String::from("pass encoder has ended"));
+                }
+            }
+        }
+    }
+    if let Some(message) = error_message {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message,
+            },
+        );
+    }
+}
+
+/// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderbundleencoder>
+fn handle_create_render_bundle_encoder(
+    client: &mut ClientState,
+    device_id: ObjectId,
+    encoder_id: ObjectId,
+    descriptor: RenderBundleEncoderDescriptorData,
+) {
+    let Some(state) = device_state(client, device_id) else {
+        client.objects.insert(encoder_id, Resource::Invalid);
+        return;
+    };
+    // Step 1 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate e and return.
+    let (lost, limits) = {
+        let state = state.borrow();
+        (state.lost, state.webgpu_limits.clone())
+    };
+    let mut validation_message = if lost {
+        Some(String::from("device is lost"))
+    } else if descriptor.color_formats.len() as u32 > limits.max_color_attachments {
+        Some(String::from(
+            "render bundle encoder colorFormats exceed maxColorAttachments",
+        ))
+    } else if descriptor
+        .color_formats
+        .iter()
+        .flatten()
+        .any(|format| !texture_format_is_color_renderable(*format))
+    {
+        Some(String::from(
+            "render bundle encoder colorFormat is not color renderable",
+        ))
+    } else if color_attachment_bytes_per_sample(&descriptor.color_formats)
+        > limits.max_color_attachment_bytes_per_sample
+    {
+        Some(String::from(
+            "render bundle encoder exceeds maxColorAttachmentBytesPerSample",
+        ))
+    } else if descriptor
+        .depth_stencil_format
+        .is_some_and(|format| !format.is_depth_stencil_format())
+    {
+        Some(String::from(
+            "render bundle encoder depthStencilFormat is not a depth or stencil format",
+        ))
+    } else if descriptor.color_formats.iter().all(Option::is_none)
+        && descriptor.depth_stencil_format.is_none()
+    {
+        Some(String::from("render bundle encoder has no attachments"))
+    } else {
+        None
+    };
+    if let Some(message) = validation_message.take() {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message,
+            },
+        );
+        client.objects.insert(encoder_id, Resource::Invalid);
+        return;
+    }
+    // Step 2 (Device timeline): Set e.[[layout]] to a copy of descriptor’s included GPURenderPassLayout interface.
+    // Step 3 (Device timeline): Set e.[[depthReadOnly]] to descriptor.depthReadOnly.
+    // Step 4 (Device timeline): Set e.[[stencilReadOnly]] to descriptor.stencilReadOnly.
+    // Step 5 (Device timeline): Set e.[[state]] to "open".
+    // Step 6 (Device timeline): Set e.[[drawCount]] to 0.
+    client.objects.insert(
+        encoder_id,
+        Resource::RenderBundleEncoder(RenderBundleEncoderResource {
+            device: device_id,
+            operations: Vec::new(),
+            finished: false,
+            valid: true,
+            debug_group_depth: 0,
+            color_formats: descriptor.color_formats,
+            depth_stencil_format: descriptor.depth_stencil_format,
+            sample_count: descriptor.sample_count,
+            depth_read_only: descriptor.depth_read_only,
+            stencil_read_only: descriptor.stencil_read_only,
+        }),
+    );
+}
+
+fn handle_render_bundle_encoder_action(
+    client: &mut ClientState,
+    encoder_id: ObjectId,
+    action: RenderBundleEncoderAction,
+) {
+    let Some(device_id) = (match client.objects.get(&encoder_id) {
+        Some(Resource::RenderBundleEncoder(encoder)) => Some(encoder.device),
+        _ => None,
+    }) else {
+        return;
+    };
+    let Some(state) = device_state(client, device_id) else {
+        return;
+    };
+    let limits = state.borrow().webgpu_limits.clone();
+    let mut error_message = None;
+    {
+        let Some(Resource::RenderBundleEncoder(encoder)) = client.objects.get_mut(&encoder_id)
+        else {
+            return;
+        };
+        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
+        if encoder.finished {
+            error_message = Some(String::from("render bundle encoder has finished"));
+        } else {
+            match action {
+                RenderBundleEncoderAction::Record(op) => match &op {
+                    RenderOp::SetBindGroup { index, .. } if *index >= limits.max_bind_groups => {
+                        // Step 3 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+                        encoder.valid = false;
+                    }
+                    RenderOp::SetVertexBuffer { slot, .. }
+                        if *slot >= limits.max_vertex_buffers =>
+                    {
+                        // Step 4 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+                        encoder.valid = false;
+                    }
+                    RenderOp::SetImmediates { offset, data } => {
+                        let end = u64::from(*offset).saturating_add(data.len() as u64);
+                        if !offset.is_multiple_of(4)
+                            || !data.len().is_multiple_of(4)
+                            || end > u64::from(limits.max_immediate_size)
+                        {
+                            encoder.valid = false;
+                        } else {
+                            encoder.operations.push(op.clone());
+                        }
+                    }
+                    _ => encoder.operations.push(op),
+                },
+                RenderBundleEncoderAction::DebugGroup(action) => match action {
+                    DebugGroupAction::Push => {
+                        // Step 2 (Device timeline): Push groupLabel onto this.[[debug_group_stack]].
+                        if encoder.valid {
+                            encoder.debug_group_depth += 1;
+                        }
+                    }
+                    DebugGroupAction::Pop => {
+                        // Step 2 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
+                        // Step 3 (Device timeline): Pop an entry off of this.[[debug_group_stack]].
+                        if encoder.valid {
+                            if encoder.debug_group_depth == 0 {
+                                encoder.valid = false;
+                            } else {
+                                encoder.debug_group_depth -= 1;
+                            }
+                        }
+                    }
+                    DebugGroupAction::Insert => {}
+                },
+            }
+        }
+    }
+    if let Some(message) = error_message {
+        dispatch_one_error(
+            client,
+            device_id,
+            &state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message,
+            },
+        );
+    }
+}
+
+/// <https://www.w3.org/TR/webgpu/#dom-gpurenderbundleencoder-finish>
+fn handle_finish_render_bundle(
+    client: &mut ClientState,
+    device_id: ObjectId,
+    encoder_id: ObjectId,
+    bundle_id: ObjectId,
+) {
+    let Some(state) = device_state(client, device_id) else {
+        client.objects.insert(bundle_id, Resource::Invalid);
+        return;
+    };
+    let mut validation_error = None;
+    let mut bundle_resource = None;
+    match client.objects.get_mut(&encoder_id) {
+        Some(Resource::RenderBundleEncoder(encoder)) if encoder.device == device_id => {
+            // Step 1 (Device timeline): Let validationSucceeded be true if all of the following requirements are met, and false otherwise.
+            let was_finished = encoder.finished;
+            let validation_succeeded =
+                !was_finished && encoder.valid && encoder.debug_group_depth == 0;
+            // Step 2 (Device timeline): Set this.[[state]] to "ended".
+            encoder.finished = true;
+            if validation_succeeded {
+                // Step 4 (Device timeline): Set renderBundle.[[command_list]] to this.[[commands]].
+                // Step 5 (Device timeline): Set renderBundle.[[used_bind_groups]] to this.[[used_bind_groups]].
+                // Step 6 (Device timeline): Set renderBundle.[[usage scope]] to this.[[usage scope]].
+                // Step 7 (Device timeline): Set renderBundle.[[drawCount]] to this.[[drawCount]].
+                bundle_resource = Some(RenderBundleResource {
+                    device: device_id,
+                    operations: std::mem::take(&mut encoder.operations),
+                    color_formats: encoder.color_formats.clone(),
+                    depth_stencil_format: encoder.depth_stencil_format,
+                    sample_count: encoder.sample_count,
+                    depth_read_only: encoder.depth_read_only,
+                    stencil_read_only: encoder.stencil_read_only,
+                });
+            } else {
+                // Step 3 (Device timeline): If validationSucceeded is false, then:
+                // Step 3.1 (Device timeline): Generate a validation error.
+                // Step 3.2 (Device timeline): Return an invalidated GPURenderBundle.
+                validation_error = Some(String::from("render bundle encoder is invalid"));
+            }
+        }
+        _ => {
+            validation_error = Some(String::from("render bundle encoder is invalid"));
+        }
+    }
+    if let Some(bundle) = bundle_resource {
+        client
+            .objects
+            .insert(bundle_id, Resource::RenderBundle(bundle));
+    } else {
+        if let Some(message) = validation_error {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message,
+                },
+            );
+        }
+        client.objects.insert(bundle_id, Resource::Invalid);
+    }
+}
+
+#[derive(Clone)]
+struct ImmediateReplayState {
+    data: Vec<u8>,
+    slots: u64,
+}
+
+impl ImmediateReplayState {
+    fn new(max_size: u32) -> Self {
+        Self {
+            data: vec![0u8; max_size as usize],
+            slots: 0,
+        }
+    }
+
+    fn reset_slots(&mut self) {
+        self.slots = 0;
+        self.data.fill(0);
+    }
+
+    fn validate_and_record(
+        &mut self,
+        offset: u32,
+        data: &[u8],
+        max_size: u32,
+    ) -> Result<(), String> {
+        if !offset.is_multiple_of(4) || !data.len().is_multiple_of(4) {
+            return Err(String::from("setImmediates range is not 4-byte aligned"));
+        }
+        let end = u64::from(offset).saturating_add(data.len() as u64);
+        if end > u64::from(max_size) {
+            return Err(String::from("setImmediates range exceeds maxImmediateSize"));
+        }
+        let start = offset as usize;
+        let end = start + data.len();
+        if end > self.data.len() {
+            return Err(String::from("setImmediates range exceeds maxImmediateSize"));
+        }
+        self.data[start..end].copy_from_slice(data);
+        let first_slot = offset / 4;
+        let slot_count = data.len() / 4;
+        for index in 0..slot_count {
+            let slot = first_slot + index as u32;
+            if slot >= 64 {
+                return Err(String::from("setImmediates range exceeds maxImmediateSize"));
+            }
+            self.slots |= 1u64 << slot;
+        }
+        Ok(())
+    }
+
+    fn contains(&self, required: naga::valid::ImmediateSlots) -> bool {
+        naga::valid::ImmediateSlots::from_raw(self.slots).contains(required)
+    }
+
+    fn apply_to(&self, layout_immediate_size: u32, mut apply: impl FnMut(u32, &[u8])) {
+        let slot_limit = (layout_immediate_size / 4).min(64);
+        let mut slot = 0u32;
+        while slot < slot_limit {
+            if self.slots & (1u64 << slot) == 0 {
+                slot += 1;
+                continue;
+            }
+            let start_slot = slot;
+            while slot < slot_limit && self.slots & (1u64 << slot) != 0 {
+                slot += 1;
+            }
+            let start = (start_slot * 4) as usize;
+            let end = (slot * 4) as usize;
+            if start < self.data.len() {
+                let end = end.min(self.data.len());
+                if end > start {
+                    apply(start_slot * 4, &self.data[start..end]);
+                }
+            }
+        }
+    }
+}
+
 /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-finish>
 fn handle_finish(
     client: &mut ClientState,
     device_id: ObjectId,
     command_buffer_id: ObjectId,
-    operations: Vec<EncoderOp>,
+    encoder_id: ObjectId,
 ) {
     let Some(state) = device_state(client, device_id) else {
         client.objects.insert(command_buffer_id, Resource::Invalid);
@@ -4441,13 +5933,53 @@ fn handle_finish(
         client.objects.insert(command_buffer_id, Resource::Invalid);
         return;
     }
+    let (validation_succeeded, operations, validation_error) =
+        match client.objects.get_mut(&encoder_id) {
+            Some(Resource::CommandEncoder(encoder)) if encoder.device == device_id => {
+                // Step 1 (Device timeline): Let validationSucceeded be true if all of the following requirements are met, and false otherwise.
+                let validation_succeeded = encoder.valid
+                    && encoder.state == CommandEncoderState::Open
+                    && encoder.debug_group_depth == 0;
+                // Step 2 (Device timeline): Set this.[[state]] to "ended".
+                encoder.state = CommandEncoderState::Ended;
+                encoder.pass = None;
+                let operations = if validation_succeeded {
+                    std::mem::take(&mut encoder.operations)
+                } else {
+                    Vec::new()
+                };
+                (
+                    validation_succeeded,
+                    operations,
+                    (!validation_succeeded).then(|| String::from("command encoder is invalid")),
+                )
+            }
+            _ => (
+                false,
+                Vec::new(),
+                Some(String::from("command encoder is invalid")),
+            ),
+        };
+    if !validation_succeeded {
+        if let Some(message) = validation_error {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message,
+                },
+            );
+        }
+        client.objects.insert(command_buffer_id, Resource::Invalid);
+        return;
+    }
+    // Step 3 (Device timeline): If validationSucceeded is false, then: Generate a validation error. Return an invalidated GPUCommandBuffer.
     // Step 4 (Device timeline): Set commandBuffer.[[command_list]] to this.[[commands]].
-    // Note: content runs the content-timeline steps and device-timeline steps
-    // 1-3 (validationSucceeded, state ended, validation error) and sends
-    // Call::Finish only when validation succeeded there. This handler encodes
-    // the recorded operations into a wgpu command buffer; command validation
-    // that would happen at recording time is performed here, and an error
-    // generated here leaves the command buffer invalid (graphics/README.md).
+    // Note: the recorded operations are encoded into a wgpu command buffer;
+    // any error generated here leaves the command buffer invalid
+    // (graphics/README.md).
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut resources = CommandBufferResources::default();
     for operation in operations {
@@ -4473,23 +6005,52 @@ fn handle_finish(
                     }
                 }
                 let mut pass = encoder.begin_compute_pass(&Default::default());
+                let mut immediate_state =
+                    ImmediateReplayState::new(state.borrow().webgpu_limits.max_immediate_size);
+                let mut current_pipeline: Option<(naga::valid::ImmediateSlots, u32)> = None;
+                let mut wgpu_immediate_dirty = false;
                 for op in ops {
                     match op {
                         ComputeOp::SetPipeline(pipeline_id) => {
                             match client.objects.get(&pipeline_id) {
                                 Some(Resource::ComputePipeline(pipeline)) => {
-                                    pass.set_pipeline(pipeline);
+                                    pass.set_pipeline(&pipeline.pipeline);
+                                    current_pipeline = Some((
+                                        pipeline.immediate_slots_used,
+                                        pipeline.immediate_size,
+                                    ));
+                                    wgpu_immediate_dirty = true;
                                 }
-                                _ => dispatch_one_error(
+                                _ => {
+                                    current_pipeline = None;
+                                    dispatch_one_error(
+                                        client,
+                                        device_id,
+                                        &state,
+                                        GpuErrorData {
+                                            kind: GpuErrorKind::Validation,
+                                            message: String::from("compute pipeline is invalid"),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        ComputeOp::SetImmediates { offset, data } => {
+                            let max_size = state.borrow().webgpu_limits.max_immediate_size;
+                            if let Err(message) =
+                                immediate_state.validate_and_record(offset, &data, max_size)
+                            {
+                                dispatch_one_error(
                                     client,
                                     device_id,
                                     &state,
                                     GpuErrorData {
                                         kind: GpuErrorKind::Validation,
-                                        message: String::from("compute pipeline is invalid"),
+                                        message,
                                     },
-                                ),
+                                );
                             }
+                            wgpu_immediate_dirty = true;
                         }
                         ComputeOp::SetBindGroup {
                             index,
@@ -4522,9 +6083,53 @@ fn handle_finish(
                             pass.set_bind_group(index, bind_group.as_ref(), &offsets);
                         }
                         ComputeOp::Dispatch { x, y, z } => {
+                            if let Some((required, immediate_size)) = current_pipeline {
+                                if !immediate_state.contains(required) {
+                                    dispatch_one_error(
+                                        client,
+                                        device_id,
+                                        &state,
+                                        GpuErrorData {
+                                            kind: GpuErrorKind::Validation,
+                                            message: String::from(
+                                                "required immediate data has not been set",
+                                            ),
+                                        },
+                                    );
+                                    continue;
+                                }
+                                if wgpu_immediate_dirty {
+                                    immediate_state.apply_to(immediate_size, |offset, data| {
+                                        pass.set_immediates(offset, data);
+                                    });
+                                    wgpu_immediate_dirty = false;
+                                }
+                            }
                             pass.dispatch_workgroups(x, y, z);
                         }
                         ComputeOp::DispatchIndirect { buffer, offset } => {
+                            if let Some((required, immediate_size)) = current_pipeline {
+                                if !immediate_state.contains(required) {
+                                    dispatch_one_error(
+                                        client,
+                                        device_id,
+                                        &state,
+                                        GpuErrorData {
+                                            kind: GpuErrorKind::Validation,
+                                            message: String::from(
+                                                "required immediate data has not been set",
+                                            ),
+                                        },
+                                    );
+                                    continue;
+                                }
+                                if wgpu_immediate_dirty {
+                                    immediate_state.apply_to(immediate_size, |offset, data| {
+                                        pass.set_immediates(offset, data);
+                                    });
+                                    wgpu_immediate_dirty = false;
+                                }
+                            }
                             let Some(Resource::Buffer(buffer_resource)) =
                                 client.objects.get(&buffer)
                             else {
@@ -4806,9 +6411,7 @@ fn handle_finish(
                     );
                     continue;
                 };
-                let size = size
-                    .unwrap_or_else(|| buffer_size.saturating_sub(offset))
-                    .min(buffer_size.saturating_sub(offset));
+                let size = size.unwrap_or_else(|| buffer_size.saturating_sub(offset));
                 let valid = offset.is_multiple_of(4)
                     && size.is_multiple_of(4)
                     && offset
@@ -4906,6 +6509,37 @@ fn handle_render_pass(
         load_op: LoadOp<()>,
         store_op: StoreOp,
     }
+    let mut pass_color_formats: Vec<Option<TextureFormat>> =
+        Vec::with_capacity(descriptor.color_attachments.len());
+    let mut pass_sample_count: Option<u32> = None;
+    for attachment in &descriptor.color_attachments {
+        let info =
+            attachment
+                .as_ref()
+                .and_then(|attachment| match client.objects.get(&attachment.view) {
+                    Some(Resource::TextureView(view)) => Some((view.format, view.sample_count)),
+                    _ => None,
+                });
+        match info {
+            Some((format, sample_count)) => {
+                pass_color_formats.push(Some(format));
+                pass_sample_count.get_or_insert(sample_count);
+            }
+            None => pass_color_formats.push(None),
+        }
+    }
+    let mut pass_depth_stencil_format = None;
+    let mut pass_depth_read_only = false;
+    let mut pass_stencil_read_only = false;
+    if let Some(attachment) = &descriptor.depth_stencil_attachment {
+        pass_depth_read_only = attachment.depth_read_only;
+        pass_stencil_read_only = attachment.stencil_read_only;
+        if let Some(Resource::TextureView(view)) = client.objects.get(&attachment.view) {
+            pass_depth_stencil_format = Some(view.format);
+            pass_sample_count.get_or_insert(view.sample_count);
+        }
+    }
+    let pass_sample_count = pass_sample_count.unwrap_or(1);
     let mut colors: Vec<Option<ResolvedColor>> =
         Vec::with_capacity(descriptor.color_attachments.len());
     for attachment in &descriptor.color_attachments {
@@ -5125,13 +6759,60 @@ fn handle_render_pass(
         occlusion_query_set: occlusion_query_set.as_ref(),
         multiview_mask: None,
     });
-    let mut pending: std::collections::VecDeque<RenderOp> = operations.into();
-    while let Some(operation) = pending.pop_front() {
+    let empty_vertex_buffer = state.borrow().empty_vertex_buffer.clone();
+    let mut current_index_buffer: Option<(u64, u64)> = None;
+    let mut current_vertex_buffers: Vec<Option<VertexBufferLayoutData>> = Vec::new();
+    let mut bound_vertex_buffers: HashMap<u32, u64> = HashMap::new();
+    let mut draw_count: u64 = 0;
+    let max_immediate_size = state.borrow().webgpu_limits.max_immediate_size;
+    let mut immediate_state = ImmediateReplayState::new(max_immediate_size);
+    let mut current_pipeline: Option<(naga::valid::ImmediateSlots, u32)> = None;
+    let mut wgpu_immediate_dirty = false;
+    enum RenderReplayOp {
+        Op(RenderOp),
+        ResetImmediateState,
+    }
+    let mut pending: std::collections::VecDeque<RenderReplayOp> =
+        operations.into_iter().map(RenderReplayOp::Op).collect();
+    while let Some(replay_op) = pending.pop_front() {
+        let operation = match replay_op {
+            RenderReplayOp::ResetImmediateState => {
+                immediate_state.reset_slots();
+                wgpu_immediate_dirty = true;
+                continue;
+            }
+            RenderReplayOp::Op(operation) => operation,
+        };
         match operation {
             RenderOp::ExecuteBundle(bundle_id) => match client.objects.get(&bundle_id) {
-                Some(Resource::RenderBundle(ops)) => {
-                    for op in ops.iter().rev() {
-                        pending.push_front(op.clone());
+                Some(Resource::RenderBundle(bundle)) => {
+                    let compatible = bundle.device == device_id
+                        && render_pass_layouts_equal(
+                            &pass_color_formats,
+                            &bundle.color_formats,
+                            pass_depth_stencil_format == bundle.depth_stencil_format,
+                            pass_sample_count == bundle.sample_count,
+                        )
+                        && (!pass_depth_read_only || bundle.depth_read_only)
+                        && (!pass_stencil_read_only || bundle.stencil_read_only);
+                    if compatible {
+                        pending.push_front(RenderReplayOp::ResetImmediateState);
+                        for op in bundle.operations.iter().rev() {
+                            pending.push_front(RenderReplayOp::Op(op.clone()));
+                        }
+                        pending.push_front(RenderReplayOp::ResetImmediateState);
+                    } else {
+                        dispatch_one_error(
+                            client,
+                            device_id,
+                            state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from(
+                                    "render bundle is not compatible with the render pass",
+                                ),
+                            },
+                        );
                     }
                 }
                 _ => dispatch_one_error(
@@ -5151,17 +6832,42 @@ fn handle_render_pass(
                 pass.end_occlusion_query();
             }
             RenderOp::SetPipeline(pipeline_id) => match client.objects.get(&pipeline_id) {
-                Some(Resource::RenderPipeline(pipeline)) => pass.set_pipeline(pipeline),
-                _ => dispatch_one_error(
-                    client,
-                    device_id,
-                    state,
-                    GpuErrorData {
-                        kind: GpuErrorKind::Validation,
-                        message: String::from("render pipeline is invalid"),
-                    },
-                ),
+                Some(Resource::RenderPipeline(pipeline)) => {
+                    pass.set_pipeline(&pipeline.pipeline);
+                    current_vertex_buffers = pipeline.vertex_buffers.clone();
+                    current_pipeline =
+                        Some((pipeline.immediate_slots_used, pipeline.immediate_size));
+                    wgpu_immediate_dirty = true;
+                }
+                _ => {
+                    current_pipeline = None;
+                    dispatch_one_error(
+                        client,
+                        device_id,
+                        state,
+                        GpuErrorData {
+                            kind: GpuErrorKind::Validation,
+                            message: String::from("render pipeline is invalid"),
+                        },
+                    );
+                }
             },
+            RenderOp::SetImmediates { offset, data } => {
+                if let Err(message) =
+                    immediate_state.validate_and_record(offset, &data, max_immediate_size)
+                {
+                    dispatch_one_error(
+                        client,
+                        device_id,
+                        state,
+                        GpuErrorData {
+                            kind: GpuErrorKind::Validation,
+                            message,
+                        },
+                    );
+                }
+                wgpu_immediate_dirty = true;
+            }
             RenderOp::SetBindGroup {
                 index,
                 group,
@@ -5195,19 +6901,24 @@ fn handle_render_pass(
                 offset,
                 size,
             } => {
-                if let Some(buffer_id) = buffer {
-                    with_buffer_slice(
+                bound_vertex_buffers.remove(&slot);
+                if let Some(buffer_id) = buffer
+                    && let Some(slice_size) = with_buffer_slice(
                         client,
                         state,
                         device_id,
                         buffer_id,
                         offset,
                         size,
+                        4,
                         resources,
-                        |slice| {
-                            pass.set_vertex_buffer(slot, slice);
+                        |slice| match slice {
+                            Some(slice) => pass.set_vertex_buffer(slot, slice),
+                            None => pass.set_vertex_buffer(slot, empty_vertex_buffer.slice(0..4)),
                         },
-                    );
+                    )
+                {
+                    bound_vertex_buffers.insert(slot, slice_size);
                 }
             }
             RenderOp::SetIndexBuffer {
@@ -5216,18 +6927,27 @@ fn handle_render_pass(
                 offset,
                 size,
             } => {
-                with_buffer_slice(
+                let index_size = match format {
+                    IndexFormat::Uint16 => 2,
+                    IndexFormat::Uint32 => 4,
+                };
+                if let Some(slice_size) = with_buffer_slice(
                     client,
                     state,
                     device_id,
                     buffer,
                     offset,
                     size,
+                    index_size,
                     resources,
                     |slice| {
-                        pass.set_index_buffer(slice, format);
+                        if let Some(slice) = slice {
+                            pass.set_index_buffer(slice, format);
+                        }
                     },
-                );
+                ) {
+                    current_index_buffer = Some((slice_size, index_size));
+                }
             }
             RenderOp::Draw {
                 vertex_count,
@@ -5235,6 +6955,45 @@ fn handle_render_pass(
                 first_vertex,
                 first_instance,
             } => {
+                if let Some((required, immediate_size)) = current_pipeline {
+                    if !immediate_state.contains(required) {
+                        dispatch_one_error(
+                            client,
+                            device_id,
+                            state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("required immediate data has not been set"),
+                            },
+                        );
+                        continue;
+                    }
+                    if wgpu_immediate_dirty {
+                        immediate_state.apply_to(immediate_size, |offset, data| {
+                            pass.set_immediates(offset, data);
+                        });
+                        wgpu_immediate_dirty = false;
+                    }
+                }
+                if vertex_buffers_out_of_bounds(
+                    &current_vertex_buffers,
+                    &bound_vertex_buffers,
+                    true,
+                    first_vertex as u64 + vertex_count as u64,
+                    first_instance as u64 + instance_count as u64,
+                ) {
+                    dispatch_one_error(
+                        client,
+                        device_id,
+                        state,
+                        GpuErrorData {
+                            kind: GpuErrorKind::Validation,
+                            message: String::from("vertex buffer is out of bounds"),
+                        },
+                    );
+                    continue;
+                }
+                draw_count += 1;
                 pass.draw(
                     first_vertex..first_vertex.saturating_add(vertex_count),
                     first_instance..first_instance.saturating_add(instance_count),
@@ -5247,6 +7006,65 @@ fn handle_render_pass(
                 base_vertex,
                 first_instance,
             } => {
+                if let Some((required, immediate_size)) = current_pipeline {
+                    if !immediate_state.contains(required) {
+                        dispatch_one_error(
+                            client,
+                            device_id,
+                            state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("required immediate data has not been set"),
+                            },
+                        );
+                        continue;
+                    }
+                    if wgpu_immediate_dirty {
+                        immediate_state.apply_to(immediate_size, |offset, data| {
+                            pass.set_immediates(offset, data);
+                        });
+                        wgpu_immediate_dirty = false;
+                    }
+                }
+                if let Some((buffer_size, index_size)) = current_index_buffer {
+                    let required = (first_index as u64)
+                        .checked_add(index_count as u64)
+                        .and_then(|count| count.checked_mul(index_size));
+                    if required.is_none_or(|end| end > buffer_size) {
+                        dispatch_one_error(
+                            client,
+                            device_id,
+                            state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("drawIndexed range exceeds index buffer"),
+                            },
+                        );
+                        continue;
+                    }
+                    if buffer_size == 0 {
+                        continue;
+                    }
+                }
+                if vertex_buffers_out_of_bounds(
+                    &current_vertex_buffers,
+                    &bound_vertex_buffers,
+                    false,
+                    0,
+                    first_instance as u64 + instance_count as u64,
+                ) {
+                    dispatch_one_error(
+                        client,
+                        device_id,
+                        state,
+                        GpuErrorData {
+                            kind: GpuErrorKind::Validation,
+                            message: String::from("instance vertex buffer is out of bounds"),
+                        },
+                    );
+                    continue;
+                }
+                draw_count += 1;
                 pass.draw_indexed(
                     first_index..first_index.saturating_add(index_count),
                     base_vertex,
@@ -5254,16 +7072,58 @@ fn handle_render_pass(
                 );
             }
             RenderOp::DrawIndirect { buffer, offset } => {
+                if let Some((required, immediate_size)) = current_pipeline {
+                    if !immediate_state.contains(required) {
+                        dispatch_one_error(
+                            client,
+                            device_id,
+                            state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("required immediate data has not been set"),
+                            },
+                        );
+                        continue;
+                    }
+                    if wgpu_immediate_dirty {
+                        immediate_state.apply_to(immediate_size, |offset, data| {
+                            pass.set_immediates(offset, data);
+                        });
+                        wgpu_immediate_dirty = false;
+                    }
+                }
                 if let Some((buffer, _)) =
                     buffer_for_indirect(client, state, device_id, buffer, offset, 16, resources)
                 {
+                    draw_count += 1;
                     pass.draw_indirect(&buffer, offset);
                 }
             }
             RenderOp::DrawIndexedIndirect { buffer, offset } => {
+                if let Some((required, immediate_size)) = current_pipeline {
+                    if !immediate_state.contains(required) {
+                        dispatch_one_error(
+                            client,
+                            device_id,
+                            state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("required immediate data has not been set"),
+                            },
+                        );
+                        continue;
+                    }
+                    if wgpu_immediate_dirty {
+                        immediate_state.apply_to(immediate_size, |offset, data| {
+                            pass.set_immediates(offset, data);
+                        });
+                        wgpu_immediate_dirty = false;
+                    }
+                }
                 if let Some((buffer, _)) =
                     buffer_for_indirect(client, state, device_id, buffer, offset, 20, resources)
                 {
+                    draw_count += 1;
                     pass.draw_indexed_indirect(&buffer, offset);
                 }
             }
@@ -5298,6 +7158,74 @@ fn handle_render_pass(
             }
         }
     }
+    if draw_count > descriptor.max_draw_count {
+        dispatch_one_error(
+            client,
+            device_id,
+            state,
+            GpuErrorData {
+                kind: GpuErrorKind::Validation,
+                message: String::from("render pass draw count exceeds maxDrawCount"),
+            },
+        );
+    }
+}
+
+fn render_pass_layouts_equal(
+    pass_colors: &[Option<TextureFormat>],
+    bundle_colors: &[Option<TextureFormat>],
+    same_depth_stencil_format: bool,
+    same_sample_count: bool,
+) -> bool {
+    if !same_depth_stencil_format || !same_sample_count {
+        return false;
+    }
+    let trimmed = |formats: &[Option<TextureFormat>]| {
+        let mut end = formats.len();
+        while end > 0 && formats[end - 1].is_none() {
+            end -= 1;
+        }
+        formats[..end].to_vec()
+    };
+    trimmed(pass_colors) == trimmed(bundle_colors)
+}
+
+fn vertex_buffers_out_of_bounds(
+    vertex_buffers: &[Option<VertexBufferLayoutData>],
+    bound_sizes: &HashMap<u32, u64>,
+    validate_vertex_step: bool,
+    vertex_stride_count: u64,
+    instance_stride_count: u64,
+) -> bool {
+    for (slot, layout) in vertex_buffers.iter().enumerate() {
+        let Some(layout) = layout else {
+            continue;
+        };
+        let stride_count = match layout.step_mode {
+            wgpu::VertexStepMode::Vertex if !validate_vertex_step => continue,
+            wgpu::VertexStepMode::Vertex => vertex_stride_count,
+            wgpu::VertexStepMode::Instance => instance_stride_count,
+        };
+        if stride_count == 0 {
+            continue;
+        }
+        let Some(buffer_size) = bound_sizes.get(&(slot as u32)) else {
+            continue;
+        };
+        let last_stride = layout
+            .attributes
+            .iter()
+            .map(|attribute| attribute.offset + attribute.format.size())
+            .max()
+            .unwrap_or(0);
+        let required = (stride_count - 1)
+            .saturating_mul(layout.array_stride)
+            .saturating_add(last_stride);
+        if required > *buffer_size {
+            return true;
+        }
+    }
+    false
 }
 
 fn depth_load_store<T: Copy>(
@@ -5326,9 +7254,10 @@ fn with_buffer_slice(
     buffer_id: ObjectId,
     offset: u64,
     size: Option<u64>,
+    offset_alignment: u64,
     resources: &mut CommandBufferResources,
-    f: impl FnOnce(wgpu::BufferSlice<'_>),
-) -> bool {
+    f: impl FnOnce(Option<wgpu::BufferSlice<'_>>),
+) -> Option<u64> {
     let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
         dispatch_one_error(
             client,
@@ -5339,7 +7268,7 @@ fn with_buffer_slice(
                 message: String::from("vertex/index buffer is invalid"),
             },
         );
-        return false;
+        return None;
     };
     let end = size
         .map(|size| offset.saturating_add(size))
@@ -5347,8 +7276,7 @@ fn with_buffer_slice(
     if offset > buffer_resource.size
         || end > buffer_resource.size
         || offset > end
-        || !offset.is_multiple_of(4)
-        || size.is_some_and(|size| !size.is_multiple_of(4))
+        || !offset.is_multiple_of(offset_alignment)
     {
         dispatch_one_error(
             client,
@@ -5359,12 +7287,14 @@ fn with_buffer_slice(
                 message: String::from("vertex/index buffer range is invalid"),
             },
         );
-        return false;
+        return None;
     }
     resources.record_buffer(buffer_id);
     let buffer = buffer_resource.buffer.clone();
-    f(buffer.slice(offset..end));
-    true
+    let slice_size = end - offset;
+    let slice = (slice_size > 0).then(|| buffer.slice(offset..end));
+    f(slice);
+    Some(slice_size)
 }
 
 fn buffer_for_indirect(
@@ -5562,6 +7492,14 @@ fn handle_on_submitted_work_done(
         return;
     };
     flush_device(&state);
+    trace_event(
+        client,
+        "OnSubmittedWorkDoneDevice",
+        vec![
+            trace::request_id(client.client, request),
+            trace::trace_id(client.client, device_id),
+        ],
+    );
     let client_id = client.client;
     let reply = client.reply_sender();
     // Step 1 (Device timeline): Let event occur upon the completion of all currently-enqueued operations.
@@ -5746,10 +7684,17 @@ fn lose_device(
         state.held.clear();
         std::mem::take(&mut state.timeline_listeners)
     };
+    let reason_name = match reason {
+        DeviceLostReason::Destroyed => "destroyed",
+        DeviceLostReason::Unknown => "unknown",
+    };
     trace_event(
         client,
         "LoseDevice",
-        vec![trace::trace_id(client.client, device_id)],
+        vec![
+            trace::trace_id(client.client, device_id),
+            String::from(reason_name),
+        ],
     );
     // Step 2 (Device timeline): Issue the following steps on the content timeline of device.[[content device]]:
     // Step 2.1 (Content timeline): Resolve device.lost with a new GPUDeviceLostInfo with reason set to reason and message set to an implementation-defined value.

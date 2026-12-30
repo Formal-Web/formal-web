@@ -1,4 +1,4 @@
-use wgpu_types::Limits;
+use wgpu_types::{Features, Limits};
 
 pub(crate) fn is_alignment_limit(name: &str) -> bool {
     matches!(
@@ -140,4 +140,49 @@ pub(crate) fn apply_requested_limit(limits: &mut Limits, name: &str, value: u64)
         return false;
     }
     true
+}
+
+/// Builds the internal wgpu feature set: the script-visible WebGPU features plus
+/// implementation-only features the adapter exposes.
+pub(crate) fn internal_features(webgpu_features: Features, raw_features: Features) -> Features {
+    let mut features = webgpu_features;
+    if raw_features.contains(Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
+        features |= Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+    }
+    if raw_features.contains(Features::IMMEDIATES) {
+        features |= Features::IMMEDIATES;
+    }
+    features
+}
+
+/// The WebGPU default for `maxImmediateSize`.
+pub(crate) const WEBGPU_DEFAULT_MAX_IMMEDIATE_SIZE: u32 = 64;
+
+/// Builds the script-visible adapter limits from the raw adapter capabilities.
+pub(crate) fn webgpu_adapter_limits(raw_limits: &Limits, raw_features: Features) -> Limits {
+    let mut limits = raw_limits.clone();
+    limits.zero_native_only();
+    limits.max_immediate_size = if raw_features.contains(Features::IMMEDIATES) {
+        raw_limits.max_immediate_size
+    } else {
+        0
+    };
+    limits
+}
+
+/// Builds the internally requested device limits. The script-visible limits are
+/// validated separately; these may be broader where wgpu needs the headroom.
+pub(crate) fn internal_device_limits(
+    webgpu_limits: &Limits,
+    raw_limits: &Limits,
+    internal_features: Features,
+) -> Limits {
+    let mut limits = webgpu_limits.clone();
+    limits.max_bind_groups = limits.max_bind_groups.max(raw_limits.max_bind_groups);
+    if internal_features.contains(Features::IMMEDIATES) {
+        limits.max_immediate_size = limits.max_immediate_size.max(raw_limits.max_immediate_size);
+    }
+    limits.max_buffers_and_acceleration_structures_per_shader_stage =
+        raw_limits.max_buffers_and_acceleration_structures_per_shader_stage;
+    limits
 }

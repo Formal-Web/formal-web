@@ -180,8 +180,8 @@ fn setup_realm(
     };
     use crate::webgpu::device::GpuDevice;
     use crate::webgpu::error::{
-        GpuError, GpuInternalError, GpuOutOfMemoryError, GpuPipelineError, GpuUncapturedErrorEvent,
-        GpuValidationError,
+        GpuDeviceLostInfo, GpuError, GpuInternalError, GpuOutOfMemoryError, GpuPipelineError,
+        GpuUncapturedErrorEvent, GpuValidationError,
     };
     use crate::webgpu::gpu::Gpu;
     use crate::webgpu::pipeline::{
@@ -356,6 +356,7 @@ fn setup_realm(
     reg!(GpuRenderPassEncoder);
     reg!(GpuCanvasContext);
     reg!(GpuError);
+    reg!(GpuDeviceLostInfo);
     reg!(GpuValidationError);
     reg!(GpuOutOfMemoryError);
     reg!(GpuInternalError);
@@ -787,8 +788,8 @@ fn setup_worker_realm(
     };
     use crate::webgpu::device::GpuDevice;
     use crate::webgpu::error::{
-        GpuError, GpuInternalError, GpuOutOfMemoryError, GpuPipelineError, GpuUncapturedErrorEvent,
-        GpuValidationError,
+        GpuDeviceLostInfo, GpuError, GpuInternalError, GpuOutOfMemoryError, GpuPipelineError,
+        GpuUncapturedErrorEvent, GpuValidationError,
     };
     use crate::webgpu::gpu::Gpu;
     use crate::webgpu::pipeline::{
@@ -969,6 +970,7 @@ fn setup_worker_realm(
     reg!(GpuRenderPassEncoder);
     reg!(GpuCanvasContext);
     reg!(GpuError);
+    reg!(GpuDeviceLostInfo);
     reg!(GpuValidationError);
     reg!(GpuOutOfMemoryError);
     reg!(GpuInternalError);

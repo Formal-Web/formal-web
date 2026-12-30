@@ -49,8 +49,9 @@ log = "0.4"
 env_logger = "0.11"
 crossbeam-channel = "0.5"
 wgpu_context = { git = "https://github.com/DioxusLabs/anyrender", rev = "f749ad59226ddf0529eca739ad67c842a4f3bcb5" }
-wgpu = "30"
+wgpu = { version = "30", features = ["naga-ir"] }
 wgpu-types = { version = "30", features = ["serde"] }
+wgpu-naga-bridge = "30"
 vello = "0.12"
 pollster = "0.4"
 

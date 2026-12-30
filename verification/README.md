@@ -28,13 +28,35 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 
 ### WebGPU scope
 
-`WebGPU.tla` states the constraints formal-web's device-timeline backend
-maintains: object invalidity, resource lifecycle and mapping state,
-command-buffer used resources and submission, queue-operation validation,
-error scopes, promise ordering, and device loss. It does not model descriptor
-validation, limits, shader compilation, or wgpu's internal execution; trace
-validation reports whether the content and graphics processes kept each
-constraint in the recorded run.
+`WebGPU.tla` models the WebGPU timelines and object lifecycle:
+
+- Content timeline: script-visible WebGPU objects live in `scriptObjects`
+  (`scriptKinds`, `scriptDevices`, `scriptDeviceAdapter`). Script calls are
+  enabled by conditions on script objects alone and append a message to
+  `deviceTimelineQueue`. The `requestAdapter` and `requestDevice` content
+  resolution steps create the GPUAdapter, GPUDevice and GPUQueue wrappers from
+  steps issued on `contentTimelineQueue`.
+- Device timeline: consumes messages from `deviceTimelineQueue`, creates and
+  updates internal objects (`owners`, `kinds`, `invalid`, `lost`,
+  `destroyed`, `unavailable`, `dependencies`), and calls into wgpu by
+  appending a job to `queueTimelineQueue`.
+- Queue timeline (wgpu): jobs handed to wgpu live in `queueTimelineQueue`.
+  Their completions remove the job and issue the resulting device-timeline
+  continuation, including the steps the device timeline sends back to content
+  (`AdapterReady`/`DeviceReady`/`PipelineComplete` resolution steps and map or
+  work-done promise steps).
+
+Adapter, device, queue and resource creation, script method calls
+(`destroy`, `unmap`, `pushErrorScope`, queue writes and submits, buffer
+mapping, shader compilation info, async pipeline creation), and device loss
+are separate traced actions. A script method can run only after the content
+timeline created its target object, and a device-timeline action can run only
+after the backend object exists.
+
+The model does not describe descriptor validation, limits, shader compilation,
+or GPU execution; an `errored` outcome means the device timeline generated a
+validation error. Trace validation reports whether the content and graphics
+processes kept each constraint in the recorded run.
 
 | Invariant | Constraint |
 |---|---|
@@ -46,28 +68,38 @@ constraint in the recorded run.
 | `SubmitCommandBuffersUnique` | a submit listing the same command buffer twice generates an error |
 | `ErrorScopesFollowSpec` | an error is captured by the current matching scope, a pop returns an error from the popped scope or null, and an empty stack rejects with OperationError |
 | `LostDeviceGeneratesNoError` | no error is generated for a device that is lost |
-| `TypeOK` | buffer unavailable/destroyed states are disjoint and every tracked resource, command buffer, and completed request belongs to a created object/call |
+| `TypeOK` | buffer unavailable/destroyed states are disjoint, every tracked resource, command buffer and completed request belongs to a created object/call, every owned resource belongs to a backend device, and every script device/queue belongs to a created content device |
 | `SettledOnce`, `AllPromisesSettled`, `AllUncapturedErrorsDelivered` | each traced promise settles exactly once, every promise settles, and every uncaptured error is delivered |
 
-Content traces promise calls and settlements (`MapAsync`, `OnSubmittedWorkDone`,
-`RequestAdapter`, `RequestDevice`, `CreateComputePipelineAsync`,
-`CreateRenderPipelineAsync`, `GetCompilationInfo`, `PopErrorScopeCall`, and
-`Settle`), plus `UncapturedError`. Graphics traces `Create`, `Finish`, `Submit`,
-`WriteBuffer`, `WriteTexture`, `MapAsyncDevice`, `State`, `PushErrorScope`,
-`PopErrorScope`, `Error` and `LoseDevice`, and records each asynchronous wgpu
-completion when its reply or callback arrives (`AdapterReady`, `DeviceReady`,
-`PipelineComplete`, `MapComplete`, `WorkDoneComplete`,
+Content traces script calls and settlements (`MapAsync`, `MapAsyncRejected`,
+`OnSubmittedWorkDone`, `RequestAdapter`, `RequestDevice`,
+`CreateComputePipelineAsync`, `CreateRenderPipelineAsync`,
+`GetCompilationInfo`, `PopErrorScopeCall`, `CreateObject`, `ResolveObject`,
+`AdapterCreated`, `DeviceCreated`, `BufferUnmapCall`, `BufferDestroyCall`,
+`TextureDestroyCall`, `QuerySetDestroyCall`, `DeviceDestroyCall`,
+`PushErrorScopeCall`, `QueueSubmitCall`, `QueueWriteBufferCall`,
+`QueueWriteTextureCall`, `Settle`, `UncapturedError` and
+`DeviceLostResolved`). Graphics traces device-timeline calls (`Create`,
+`Finish`, `Submit`, `WriteBuffer`, `WriteTexture`, `MapAsyncDevice`,
+`UnmapDevice`, `RequestAdapterDevice`, `RequestDeviceDevice`,
+`OnSubmittedWorkDoneDevice`, `GetCompilationInfoDevice`, `State`,
+`LoseDevice`, `DeviceLostResolved`, `PushErrorScope`,
+`PopErrorScope`, and `Error`) and queue-timeline completions (`AdapterReady`,
+`DeviceReady`, `PipelineComplete`, `MapComplete`, `WorkDoneComplete`,
 `CompilationInfoComplete`). The model comments map each action to the
 corresponding WebGPU algorithm steps.
 
-`CreateRenderBundle` is traced without the objects its recorded operations
-name, so contagion into a render bundle before it is executed is unchecked.
-Content-side promise rejections that return before reaching graphics are not
-traced, nor are graphics-side early rejections that reply without a backend
-completion event (an invalid `featureLevel`, a missing or consumed adapter);
-the promise call and its settlement are still recorded. The trace page runs
-only in a window; a dedicated-worker page and a submit that writes to a mapped
-buffer remain uncovered.
+`Finish` and `FinishRenderBundle` trace the objects named by the recorded
+operations as dependencies. Content-side promise rejections that return
+before reaching graphics are not traced, nor are graphics-side early
+rejections that reply without a backend completion event (an invalid
+`featureLevel`, a missing or consumed adapter, or a rejected `requestDevice`
+required feature or limit); the promise call and its settlement are still
+recorded. Encoder recording methods, `copyExternalImageToTexture`, canvas
+presentation, a dedicated worker page, and a submit that writes to a mapped
+buffer are not traced, so a validation error generated by a recording method
+appears as an `Error` event without a traced call that caused it. The trace
+page runs only in a window.
 
 ### Navigation scope
 

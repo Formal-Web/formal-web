@@ -10,7 +10,7 @@ use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
-use crate::webgpu::send_call;
+use crate::webgpu::{send_call, trace_create_object, trace_method_call};
 
 /// <https://www.w3.org/TR/webgpu/#gpuqueryset>
 #[gc_struct]
@@ -21,18 +21,12 @@ pub(crate) struct GpuQuerySet {
     /// The IPC handle for the backend query set object.
     #[ignore_trace]
     pub(crate) handle: ObjectHandle,
-    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
-    #[ignore_trace]
-    device: ObjectId,
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-type>
     #[ignore_trace]
     ty: QueryType,
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-count>
     #[ignore_trace]
     count: u32,
-    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-valid-slot>
-    #[ignore_trace]
-    valid: bool,
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-destroyed-slot>
     #[ignore_trace]
     destroyed: Rc<Cell<bool>>,
@@ -50,28 +44,17 @@ impl GpuObjectBase for GpuQuerySet {
 impl GpuQuerySet {
     pub(crate) fn new(
         client: ClientId,
-        device: ObjectId,
         handle: ObjectHandle,
         descriptor: &QuerySetDescriptor<String>,
     ) -> Self {
         Self {
             client,
             handle,
-            device,
             ty: descriptor.ty,
             count: descriptor.count,
-            valid: descriptor.count <= 4096,
             destroyed: Rc::new(Cell::new(false)),
             label: Rc::new(RefCell::new(descriptor.label.clone())),
         }
-    }
-
-    pub(crate) fn device(&self) -> ObjectId {
-        self.device
-    }
-
-    pub(crate) fn is_valid(&self) -> bool {
-        self.valid
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-type>
@@ -95,13 +78,9 @@ impl GpuQuerySet {
         if self.destroyed.replace(true) {
             return Ok(());
         }
-        send_call(
-            ec,
-            self.client,
-            Call::DestroyQuerySet {
-                query_set: self.handle.id(),
-            },
-        )
+        let query_set = self.handle.id();
+        trace_method_call(ec, self.client, "QuerySetDestroyCall", vec![query_set]);
+        send_call(ec, self.client, Call::DestroyQuerySet { query_set })
     }
 
     pub(crate) fn create(
@@ -116,6 +95,7 @@ impl GpuQuerySet {
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(id))
         })?;
+        trace_create_object(ec, client, id, device, "querySet");
         send_call(
             ec,
             client,
@@ -125,6 +105,6 @@ impl GpuQuerySet {
                 descriptor: descriptor.clone(),
             },
         )?;
-        Ok(GpuQuerySet::new(client, device, handle, &descriptor))
+        Ok(GpuQuerySet::new(client, handle, &descriptor))
     }
 }

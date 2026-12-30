@@ -410,11 +410,29 @@ An operation that completes synchronously on the WebGPU thread (pipeline
 creation in `createComputePipelineAsync` and `createRenderPipelineAsync`)
 issues its subsequent steps directly without registering a listener.
 
-Command-buffer validation runs in two stages: `handle_finish` validates the
-recording rules and captures every used buffer, texture and query set in the
-command buffer's `resources`; `handle_submit` rechecks those resources' state
-(buffer available, texture and query set not destroyed) at submit. Never reject
-a destroyed or mapped resource in `handle_finish`.
+Content sends each command-encoder and render-bundle-encoder action as it
+happens and carries raw descriptor observations (such as binding-type counts)
+on the wire; graphics owns the encoder state, runs the device-timeline
+validation steps, and reports validation errors to content through the reply
+channel. Command-buffer validation runs in two stages: `handle_finish` runs
+the finish steps, encodes the recorded operations, and captures every used
+buffer, texture and query set in the command buffer's `resources`;
+`handle_submit` rechecks those resources' state (buffer available, texture and
+query set not destroyed) at submit. Never reject a destroyed or mapped
+resource in `handle_finish`.
+
+Script-visible adapter and device features and limits are stored separately
+from the internal wgpu device capabilities (`limits.rs`). The internal device
+may enable shadow features the adapter exposes — `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`,
+`IMMEDIATES`, `EXTERNAL_TEXTURE` — and may request broader internal limits
+(`max_bind_groups`, `max_immediate_size`, `max_buffers_and_acceleration_structures_per_shader_stage`)
+so wgpu does not reject a valid descriptor before the WebGPU check runs. Never
+read `DeviceState.internal_features` or a wgpu device limit in validation; every
+rule uses `webgpu_features` / `webgpu_limits`. Shader modules are parsed,
+normalized (interpolation sampling defaults), and reflected in
+`shader_validation.rs`; pipeline validation uses that reflection for entry
+points, bind group indices and layout slots, immediate slots, workgroup rules,
+fragment outputs, inter-stage interfaces, and storage-texture access.
 
 ## Open risks and questions
 
@@ -424,24 +442,13 @@ a destroyed or mapped resource in `handle_finish`.
   groups and views that reference destroyed resources, while WebGPU keeps them
   valid to use with the device and reports their state as a submit error. The
   wgpu allocation is freed when the object is released or its client closes.
-- **WebGPU workgroup storage limits are not enforced when overridden constants
-  raise them.** Pipeline compilation does not check the computed
-  `workgroupStorageUsed` against `maxComputeWorkgroupStorageSize` when overrides
-  change a shader's workgroup storage; the remaining compute-pipeline CTS
-  failures are these workgroup-limit cases.
-- **WebGPU render-bundle compatibility metadata is not checked.** Executing a
-  render bundle does not compare its color formats, depth/stencil formats or
-  read-only flags with the enclosing render pass, so the CTS render-bundle
-  mismatch cases fail.
-- **WebGPU immediate data is validation-only.** `GPUSupportedLimits` exposes
-  `maxImmediateSize` and `createPipelineLayout` validates `immediateSize`, but
-  the encoders expose no `setImmediates` method and wgpu pipeline layouts are
-  created with `immediate_size: 0`; the CTS immediate-data suites still fail.
-- **Multisampled optional-format render pipelines are limited by wgpu.** The
-  wgpu device rejects `sampleCount: 4` for formats such as `r32uint` without
-  `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, although the WebGPU CTS expects
-  them to be multisample-capable; `multisample_state` and
-  `maxColorAttachmentBytesPerSample` still fail on those cases.
+- **`snorm10-10-10-2` is not a `VertexFormat` in the pinned wgpu-types.** The
+  binding maps the spelling onto `unorm10-10-10-2` plus an IPC flag so the
+  WebGPU validation rules run, then rejects every pipeline containing it with
+  a validation error because the backend cannot receive the format. Valid
+  `snorm10-10-10-2` pipelines therefore still fail; the remaining CTS failures
+  are the valid-pipeline cases in
+  `webgpu:api,validation,render_pipeline,vertex_state:*` for that format.
 
 - **The graphics process's physical footprint reached gigabytes during a full
   WPT run.** Activity Monitor reported 2.45 GB / 2.23 GB for the run's

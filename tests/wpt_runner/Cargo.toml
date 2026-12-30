@@ -19,6 +19,10 @@ path = "src/lib.rs"
 name = "formal-web-wpt"
 path = "src/main.rs"
 
+[[bin]]
+name = "formal-web-cts"
+path = "src/bin/formal-web-cts.rs"
+
 [dev-dependencies]
 codspeed = "6.1"
 

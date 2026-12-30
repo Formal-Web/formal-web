@@ -7,12 +7,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wgpu_types::{
     AdapterInfo, AddressMode, BindGroupLayoutEntry, BlendFactor, BlendOperation, BufferDescriptor,
-    Color, ColorTargetState, CompareFunction, DepthStencilState,
-    DeviceDescriptor as WgpuDeviceDescriptor, DeviceLostReason, Extent3d, FeatureLevel, Features,
-    FilterMode, IndexFormat, Limits, LoadOp, MipmapFilterMode, MultisampleState, PowerPreference,
-    PrimitiveState, QuerySetDescriptor, SamplerDescriptor, StoreOp, TexelCopyBufferInfo,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDescriptor, TextureFormat,
-    TextureViewDescriptor, VertexAttribute, VertexFormat, VertexStepMode,
+    Color, ColorTargetState, CompareFunction, DepthStencilState, DeviceLostReason, Extent3d,
+    FeatureLevel, Features, FilterMode, IndexFormat, Limits, LoadOp, MipmapFilterMode,
+    MultisampleState, PowerPreference, PrimitiveState, QuerySetDescriptor, SamplerDescriptor,
+    StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDescriptor,
+    TextureFormat, TextureViewDescriptor, VertexAttribute, VertexFormat, VertexStepMode,
 };
 
 /// <https://www.w3.org/TR/webgpu/#gpu-interface>
@@ -58,15 +57,23 @@ pub struct AdapterReply {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuadapterinfo-isfallbackadapter>
     pub is_fallback_adapter: bool,
 }
+/// One converted GPUBindGroupLayoutEntry together with how many of the
+/// optional binding-type members were present in the script descriptor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BindGroupLayoutEntryData {
+    /// The converted entry.
+    pub entry: BindGroupLayoutEntry,
+    /// The number of provided binding-type members.
+    pub binding_type_count: u8,
+}
+
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpubindgrouplayoutdescriptor>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BindGroupLayoutDescriptor {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
     pub label: String,
     /// <https://www.w3.org/TR/webgpu/#dom-gpubindgrouplayoutdescriptor-entries>
-    pub entries: Vec<BindGroupLayoutEntry>,
-    /// The validation error the backend reported for the descriptor, if any.
-    pub validation_error: Option<String>,
+    pub entries: Vec<BindGroupLayoutEntryData>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpupipelinelayoutdescriptor>
@@ -113,6 +120,9 @@ pub struct VertexBufferLayoutData {
     pub step_mode: VertexStepMode,
     /// <https://www.w3.org/TR/webgpu/#dom-gpuvertexbufferlayout-attributes>
     pub attributes: Vec<VertexAttribute>,
+    /// The shader locations whose WebGPU format is `snorm10-10-10-2`, which
+    /// has no corresponding `wgpu_types::VertexFormat` variant.
+    pub snorm_10_10_10_2_locations: Vec<u32>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpuvertexstate>
@@ -125,7 +135,7 @@ pub struct VertexStateData {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuprogrammablestage-constants>
     pub constants: Vec<(String, f64)>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpuvertexstate-buffers>
-    pub buffers: Vec<VertexBufferLayoutData>,
+    pub buffers: Vec<Option<VertexBufferLayoutData>>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpufragmentstate>
@@ -225,6 +235,12 @@ pub enum ComputeOp {
         /// The byte offset within the buffer.
         offset: u64,
     },
+    SetImmediates {
+        /// The byte offset within the immediate data range.
+        offset: u32,
+        /// The bytes to write.
+        data: Vec<u8>,
+    },
 }
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpasscolorattachment>
@@ -290,6 +306,88 @@ pub struct RenderPassDescriptorData {
     pub occlusion_query_set: Option<ObjectId>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdescriptor-timestampwrites>
     pub timestamp_writes: Option<RenderPassTimestampWritesData>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassdescriptor-maxdrawcount>
+    pub max_draw_count: u64,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderbundleencoderdescriptor>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderBundleEncoderDescriptorData {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
+    pub label: String,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasslayout-colorformats>
+    pub color_formats: Vec<Option<TextureFormat>>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasslayout-depthstencilformat>
+    pub depth_stencil_format: Option<TextureFormat>,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpasslayout-samplecount>
+    pub sample_count: u32,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderbundleencoderdescriptor-depthreadonly>
+    pub depth_read_only: bool,
+    /// <https://www.w3.org/TR/webgpu/#dom-gpurenderbundleencoderdescriptor-stencilreadonly>
+    pub stencil_read_only: bool,
+}
+
+/// A debug-group command on an encoder or pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DebugGroupAction {
+    Push,
+    Pop,
+    Insert,
+}
+
+/// A device-timeline action on a GPUCommandEncoder or one of its pass
+/// encoders.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CommandEncoderAction {
+    BeginComputePass {
+        /// The pass encoder's backend object id.
+        pass: ObjectId,
+        /// The timestamp writes for the pass.
+        timestamp_writes: Option<RenderPassTimestampWritesData>,
+    },
+    EndComputePass {
+        /// The pass encoder's backend object id.
+        pass: ObjectId,
+    },
+    ComputeOp {
+        /// The pass encoder's backend object id.
+        pass: ObjectId,
+        /// The compute command.
+        op: ComputeOp,
+    },
+    BeginRenderPass {
+        /// The pass encoder's backend object id.
+        pass: ObjectId,
+        /// The render pass descriptor.
+        descriptor: Box<RenderPassDescriptorData>,
+    },
+    EndRenderPass {
+        /// The pass encoder's backend object id.
+        pass: ObjectId,
+    },
+    RenderOp {
+        /// The pass encoder's backend object id.
+        pass: ObjectId,
+        /// The render command.
+        op: RenderOp,
+    },
+    RecordOp(EncoderOp),
+    PushDebugGroup,
+    PopDebugGroup,
+    InsertDebugMarker,
+    PassDebugGroup {
+        /// The pass encoder's backend object id.
+        pass: ObjectId,
+        /// The debug-group action.
+        action: DebugGroupAction,
+    },
+}
+
+/// A device-timeline action on a GPURenderBundleEncoder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RenderBundleEncoderAction {
+    Record(RenderOp),
+    DebugGroup(DebugGroupAction),
 }
 
 /// A render pass command in the wire command batch.
@@ -387,6 +485,12 @@ pub enum RenderOp {
     BeginOcclusionQuery(u32),
     EndOcclusionQuery,
     ExecuteBundle(ObjectId),
+    SetImmediates {
+        /// The byte offset within the immediate data range.
+        offset: u32,
+        /// The bytes to write.
+        data: Vec<u8>,
+    },
 }
 /// A command-encoder operation in the wire command batch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -555,8 +659,12 @@ pub enum Call {
         device: ObjectId,
         /// The `queue` field.
         queue: ObjectId,
-        /// The descriptor carried by the operation.
-        descriptor: Box<WgpuDeviceDescriptor<String>>,
+        /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectdescriptorbase-label>
+        label: String,
+        /// <https://www.w3.org/TR/webgpu/#dom-gpudevicedescriptor-requiredfeatures>
+        required_features: Features,
+        /// <https://www.w3.org/TR/webgpu/#dom-gpudevicedescriptor-requiredlimits>
+        required_limits: Vec<(String, u64)>,
     },
     CreateBuffer {
         /// The `device` field.
@@ -565,8 +673,6 @@ pub enum Call {
         buffer: ObjectId,
         /// The descriptor carried by the operation.
         descriptor: BufferDescriptor<String>,
-        /// The `invalid_usage` field.
-        invalid_usage: bool,
     },
     DestroyBuffer {
         /// The backend buffer object id.
@@ -656,13 +762,25 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: BindGroupDescriptor,
     },
+    CreateCommandEncoder {
+        /// The `device` field.
+        device: ObjectId,
+        /// The backend command encoder object id.
+        encoder: ObjectId,
+    },
+    CommandEncoderAction {
+        /// The backend command encoder object id.
+        encoder: ObjectId,
+        /// The action to perform.
+        action: CommandEncoderAction,
+    },
     Finish {
         /// The `device` field.
         device: ObjectId,
-        /// The `command_buffer` field.
+        /// The command buffer object id.
         command_buffer: ObjectId,
-        /// The operations recorded in the pass.
-        operations: Vec<EncoderOp>,
+        /// The backend command encoder object id.
+        encoder: ObjectId,
     },
     Submit {
         /// The `queue` field.
@@ -692,11 +810,11 @@ pub enum Call {
         /// The `device` field.
         device: ObjectId,
     },
-    ReportValidationError {
-        /// The `device` field.
+    MapAsyncEarlyReject {
+        /// The backend device object id.
         device: ObjectId,
-        /// The `message` field.
-        message: String,
+        /// The backend buffer object id.
+        buffer: ObjectId,
     },
     CreateTexture {
         /// The `device` field.
@@ -705,8 +823,6 @@ pub enum Call {
         texture: ObjectId,
         /// The descriptor carried by the operation.
         descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
-        /// The `invalid_usage` field.
-        invalid_usage: bool,
     },
     DestroyTexture {
         /// The `texture` field.
@@ -721,6 +837,20 @@ pub enum Call {
         view: ObjectId,
         /// The descriptor carried by the operation.
         descriptor: TextureViewDescriptor<String>,
+        /// <https://www.w3.org/TR/webgpu/#dom-gputextureviewdescriptor-swizzle>
+        swizzle: String,
+    },
+    ConfigureCanvas {
+        /// The `device` field.
+        device: ObjectId,
+        /// <https://www.w3.org/TR/webgpu/#dom-gpucanvasconfiguration-format>
+        format: TextureFormat,
+        /// <https://www.w3.org/TR/webgpu/#dom-gpucanvasconfiguration-viewformats>
+        view_formats: Vec<TextureFormat>,
+        /// The canvas width in pixels.
+        width: u32,
+        /// The canvas height in pixels.
+        height: u32,
     },
     CreateSampler {
         /// The `device` field.
@@ -806,13 +936,27 @@ pub enum Call {
         /// The backend query set object id.
         query_set: ObjectId,
     },
-    CreateRenderBundle {
+    CreateRenderBundleEncoder {
         /// The `device` field.
         device: ObjectId,
-        /// The `bundle` field.
+        /// The backend render bundle encoder object id.
+        encoder: ObjectId,
+        /// The descriptor carried by the operation.
+        descriptor: RenderBundleEncoderDescriptorData,
+    },
+    RenderBundleEncoderAction {
+        /// The backend render bundle encoder object id.
+        encoder: ObjectId,
+        /// The action to perform.
+        action: RenderBundleEncoderAction,
+    },
+    FinishRenderBundle {
+        /// The `device` field.
+        device: ObjectId,
+        /// The backend render bundle encoder object id.
+        encoder: ObjectId,
+        /// The bundle object id.
         bundle: ObjectId,
-        /// The operations recorded in the pass.
-        operations: Vec<RenderOp>,
     },
     Flush,
     FlushQueue {

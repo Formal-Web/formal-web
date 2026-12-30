@@ -14,7 +14,7 @@ use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::error::GpuPipelineError;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{send_call, trace_promise_settled};
+use crate::webgpu::{send_call, trace_create_object, trace_promise_settled, trace_resolve_object};
 use crate::webidl::bindings::create_interface_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -136,6 +136,7 @@ impl GpuRenderPipeline {
         // Step 2: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-3 run in graphics
         // handle_get_bind_group_layout.
+        trace_create_object(ec, self.client, layout, self.device, "bindGroupLayout");
         send_call(
             ec,
             self.client,
@@ -209,6 +210,7 @@ impl GpuComputePipeline {
         // Step 2: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-3 run in graphics
         // handle_get_bind_group_layout.
+        trace_create_object(ec, self.client, layout, self.device, "bindGroupLayout");
         send_call(
             ec,
             self.client,
@@ -262,7 +264,6 @@ impl GpuComputePipeline {
         else {
             return Ok(());
         };
-        trace_promise_settled(ec, client, request);
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {
                 // Step 1.1.1: Resolve promise with pipeline.
@@ -271,9 +272,12 @@ impl GpuComputePipeline {
                 })?;
                 let domain = GpuComputePipeline::new(client, device, next_object, handle, label);
                 let object = create_interface_value::<Types, GpuComputePipeline>(domain, ec)?;
+                trace_resolve_object(ec, client, pipeline, device, "computePipeline");
+                trace_promise_settled(ec, client, request);
                 resolvers.resolve(object, ec).map(|_| ())
             }
             ComputePipelineResult::ValidationError(error) => {
+                trace_promise_settled(ec, client, request);
                 // Step 2.1: Reject promise with a GPUPipelineError with reason "internal".
                 // Step 3.1: Reject promise with a GPUPipelineError with reason "validation".
                 // Note: the error kind selects the reason in pipeline_error_from_data.
@@ -307,7 +311,6 @@ impl GpuRenderPipeline {
         else {
             return Ok(());
         };
-        trace_promise_settled(ec, client, request);
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {
                 // Step 1.1.1: Resolve promise with pipeline.
@@ -316,9 +319,12 @@ impl GpuRenderPipeline {
                 })?;
                 let domain = GpuRenderPipeline::new(client, device, next_object, handle, label);
                 let object = create_interface_value::<Types, GpuRenderPipeline>(domain, ec)?;
+                trace_resolve_object(ec, client, pipeline, device, "renderPipeline");
+                trace_promise_settled(ec, client, request);
                 resolvers.resolve(object, ec).map(|_| ())
             }
             ComputePipelineResult::ValidationError(error) => {
+                trace_promise_settled(ec, client, request);
                 // Step 2.1: Reject promise with a GPUPipelineError with reason "internal".
                 // Step 3.1: Reject promise with a GPUPipelineError with reason "validation".
                 // Note: the error kind selects the reason in pipeline_error_from_data.

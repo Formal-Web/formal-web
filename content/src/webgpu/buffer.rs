@@ -13,8 +13,8 @@ use crate::webgpu::error::{abort_error, operation_error};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::{
-    add_pending, send_call, send_call_with_shmem, take_pending, trace_promise_call,
-    trace_promise_settled,
+    add_pending, send_call, send_call_with_shmem, take_pending, trace_map_async_call,
+    trace_method_call, trace_promise_settled,
 };
 use crate::webidl::{create_array_buffer_from_bytes, rejected_promise};
 
@@ -204,17 +204,10 @@ impl GpuBuffer {
         // Step 2: If this.mapState is not "unmapped":
         if self.state.borrow().map_state != MapState::Unmapped {
             // Step 2.1: Issue the early-reject steps on the Device timeline of this.[[device]].
-            send_call(
-                ec,
-                client,
-                Call::ReportValidationError {
-                    device,
-                    message: String::from("buffer map state is not unmapped"),
-                },
-            )?;
+            send_call(ec, client, Call::MapAsyncEarlyReject { device, buffer })?;
             let request = RequestId(self.next_request.get());
             self.next_request.set(request.0 + 1);
-            trace_promise_call(ec, "MapAsync", client, request, device);
+            trace_map_async_call(ec, "MapAsyncRejected", client, request, device, buffer);
             trace_promise_settled(ec, client, request);
             // Step 2.2: Return a promise rejected with OperationError.
             let reason = operation_error(ec);
@@ -227,7 +220,7 @@ impl GpuBuffer {
         let request = RequestId(self.next_request.get());
         self.next_request.set(request.0 + 1);
         let range_size = size.unwrap_or_else(|| buffer_size.saturating_sub(offset));
-        trace_promise_call(ec, "MapAsync", client, request, device);
+        trace_map_async_call(ec, "MapAsync", client, request, device, buffer);
         {
             let mut state = self.state.borrow_mut();
             state.pending_map = Some(request);
@@ -372,6 +365,7 @@ pub(crate) fn unmap_shared(
         // Note: A pending map is cancelled on the backend with Unmap so
         // a late map callback cannot leave the buffer mapped.
         if pending_map.is_some() {
+            trace_method_call(ec, client, "BufferUnmapCall", vec![buffer]);
             send_call(
                 ec,
                 client,
@@ -424,6 +418,7 @@ pub(crate) fn unmap_shared(
     // Step 7: Issue the subsequent steps on the Device timeline of this.[[device]].
     // Note: the device timeline steps write the bytes on the queue timeline
     // and mark the buffer available; the backend performs them.
+    trace_method_call(ec, client, "BufferUnmapCall", vec![buffer]);
     if let Some(data) = buffer_update {
         let mut shmem = std::collections::HashMap::new();
         let region = IpcSharedRegion::from_bytes(&data);
@@ -464,6 +459,7 @@ impl GpuBuffer {
         // Step 2: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the graphics process sets the device-timeline destroyed state in
         // handle_destroy_buffer.
+        trace_method_call(ec, client, "BufferDestroyCall", vec![buffer]);
         send_call(ec, client, Call::DestroyBuffer { buffer })
     }
 }

@@ -17,7 +17,8 @@ use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::{
-    add_pending, send_call, send_call_with_shmem, trace_promise_call, trace_promise_settled,
+    add_pending, send_call, send_call_with_shmem, trace_method_call, trace_promise_call,
+    trace_promise_settled,
 };
 use crate::webidl::buffer_source::AllowSharedBufferSource;
 use crate::webidl::dom_exception::dom_exception_named_value;
@@ -78,15 +79,19 @@ impl GpuQueue {
         // Note: the device-timeline steps run in the graphics process's
         // handle_submit; the command buffer ids travel to the backend, which
         // holds them until the next flush.
+        let queue = self.handle.id();
         let ids: Vec<ObjectId> = command_buffers
             .iter()
             .map(|command_buffer| command_buffer.handle.id())
             .collect();
+        let mut trace_objects = vec![queue];
+        trace_objects.extend(ids.iter().copied());
+        trace_method_call(ec, self.client, "QueueSubmitCall", trace_objects);
         send_call(
             ec,
             self.client,
             Call::Submit {
-                queue: self.handle.id(),
+                queue,
                 command_buffers: ids,
             },
         )?;
@@ -206,12 +211,15 @@ impl GpuQueue {
         // bytes are copied into shared memory before returning.
         let mut shmem = HashMap::new();
         shmem.insert(0usize, IpcSharedRegion::from_bytes(&contents));
+        let queue = self.handle.id();
+        let target = buffer.state.borrow().buffer;
+        trace_method_call(ec, self.client, "QueueWriteBufferCall", vec![queue, target]);
         send_call_with_shmem(
             ec,
             self.client,
             Call::WriteBuffer {
-                queue: self.handle.id(),
-                buffer: buffer.state.borrow().buffer,
+                queue,
+                buffer: target,
                 offset: buffer_offset,
                 data_shmem_key: 0,
                 data_len: contents.len(),
@@ -240,11 +248,18 @@ impl GpuQueue {
         let data_len = contents.len();
         let mut shmem = HashMap::new();
         shmem.insert(0usize, IpcSharedRegion::from_bytes(&contents));
+        let queue = self.handle.id();
+        trace_method_call(
+            ec,
+            self.client,
+            "QueueWriteTextureCall",
+            vec![queue, destination.texture],
+        );
         send_call_with_shmem(
             ec,
             self.client,
             Call::WriteTexture {
-                queue: self.handle.id(),
+                queue,
                 destination,
                 data_shmem_key: 0,
                 data_len,

@@ -13,14 +13,14 @@ use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
-use crate::webgpu::{send_call, validate_texture_format_required_features};
+use crate::webgpu::{
+    send_call, trace_create_object, trace_method_call, validate_texture_format_required_features,
+};
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gputexturedescriptor>
 pub(crate) struct GpuTextureDescriptor {
     /// The converted `GPUTextureDescriptor`.
     pub(crate) descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
-    /// Carries the device-timeline `usage` validation result to the backend.
-    pub(crate) invalid_usage: bool,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gputextureview>
@@ -177,11 +177,14 @@ impl GpuTexture {
     pub(crate) fn create_view(
         &self,
         descriptor: TextureViewDescriptor<String>,
+        swizzle: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuTextureView, Types> {
         // Step 1: ? Validate texture format required features of descriptor.format with this.[[device]].
         // Step 2: ? Validate swizzle string of descriptor.swizzle.
-        // Note: step 2 is not performed here.
+        // Note: step 2's syntax validation runs in the binding; the device
+        // timeline checks whatever the swizzle requires of the device in
+        // graphics handle_create_texture_view.
         if let Some(format) = descriptor.format {
             validate_texture_format_required_features(format, self.features, ec)?;
         }
@@ -195,6 +198,7 @@ impl GpuTexture {
         // Step 4: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-6 run in graphics
         // handle_create_texture_view.
+        trace_create_object(ec, self.client, view_id, self.device, "textureView");
         send_call(
             ec,
             self.client,
@@ -203,6 +207,7 @@ impl GpuTexture {
                 texture: self.handle.id(),
                 view: view_id,
                 descriptor,
+                swizzle,
             },
         )?;
         // Step 5: Return view.
@@ -230,6 +235,7 @@ impl GpuTexture {
             base_array_layer: 0,
             array_layer_count: None,
         };
+        trace_create_object(ec, self.client, view_id, self.device, "textureView");
         send_call(
             ec,
             self.client,
@@ -238,6 +244,7 @@ impl GpuTexture {
                 texture: self.handle.id(),
                 view: view_id,
                 descriptor,
+                swizzle: String::from("rgba"),
             },
         )?;
         Ok(view_id)
@@ -251,12 +258,8 @@ impl GpuTexture {
         if self.destroyed.replace(true) {
             return Ok(());
         }
-        send_call(
-            ec,
-            self.client,
-            Call::DestroyTexture {
-                texture: self.handle.id(),
-            },
-        )
+        let texture = self.handle.id();
+        trace_method_call(ec, self.client, "TextureDestroyCall", vec![texture]);
+        send_call(ec, self.client, Call::DestroyTexture { texture })
     }
 }

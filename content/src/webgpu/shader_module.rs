@@ -12,7 +12,9 @@ use crate::js::Types;
 use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{add_pending, send_call, trace_promise_call, trace_promise_settled};
+use crate::webgpu::{
+    add_pending, send_call, trace_get_compilation_info_call, trace_promise_settled,
+};
 use crate::webidl::bindings::create_interface_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -161,7 +163,7 @@ impl GpuShaderModule {
         // Step 3: Issue the synchronization steps on the Device timeline of this.
         let request = RequestId(self.next_request.get());
         self.next_request.set(request.0 + 1);
-        trace_promise_call(ec, "GetCompilationInfo", self.client, request, self.device);
+        trace_get_compilation_info_call(ec, self.client, request, self.device, self.handle.id());
         add_pending(ec, WebGpuPending::CompilationInfo { request, resolvers })?;
         send_call(
             ec,

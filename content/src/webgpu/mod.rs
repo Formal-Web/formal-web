@@ -8,7 +8,6 @@ pub(crate) mod device;
 pub(crate) mod error;
 pub(crate) mod gpu;
 pub(crate) mod handle;
-pub(crate) mod limits;
 pub(crate) mod pending;
 pub(crate) mod pipeline;
 pub(crate) mod query_set;
@@ -59,6 +58,160 @@ pub(crate) fn trace_promise_call(
     log_tla_event(ec, "WebGPU", event, args);
 }
 
+/// Trace a GPUAdapter.requestDevice call with the adapter it targets.
+#[track_caller]
+pub(crate) fn trace_request_device_call(
+    ec: &mut dyn ExecutionContext<Types>,
+    client: ClientId,
+    request: RequestId,
+    device: ObjectId,
+    adapter: ObjectId,
+) {
+    let args = vec![
+        trace_id(client, request.0),
+        trace_id(client, device.0),
+        trace_id(client, adapter.0),
+    ];
+    log_tla_event(ec, "WebGPU", "RequestDevice", args);
+}
+
+/// Trace a GPUBuffer.mapAsync call with the buffer it targets.
+#[track_caller]
+pub(crate) fn trace_map_async_call(
+    ec: &mut dyn ExecutionContext<Types>,
+    event: &str,
+    client: ClientId,
+    request: RequestId,
+    device: ObjectId,
+    buffer: ObjectId,
+) {
+    let args = vec![
+        trace_id(client, request.0),
+        trace_id(client, device.0),
+        trace_id(client, buffer.0),
+    ];
+    log_tla_event(ec, "WebGPU", event, args);
+}
+
+/// Trace a getCompilationInfo call with the shader module it targets.
+#[track_caller]
+pub(crate) fn trace_get_compilation_info_call(
+    ec: &mut dyn ExecutionContext<Types>,
+    client: ClientId,
+    request: RequestId,
+    device: ObjectId,
+    module: ObjectId,
+) {
+    let args = vec![
+        trace_id(client, request.0),
+        trace_id(client, device.0),
+        trace_id(client, module.0),
+    ];
+    log_tla_event(ec, "WebGPU", "GetCompilationInfo", args);
+}
+
+/// Trace an asynchronous pipeline creation call with its pipeline id.
+#[track_caller]
+pub(crate) fn trace_async_pipeline_call(
+    ec: &mut dyn ExecutionContext<Types>,
+    event: &str,
+    client: ClientId,
+    request: RequestId,
+    device: ObjectId,
+    pipeline: ObjectId,
+) {
+    let args = vec![
+        trace_id(client, request.0),
+        trace_id(client, device.0),
+        trace_id(client, pipeline.0),
+    ];
+    log_tla_event(ec, "WebGPU", event, args);
+}
+
+/// Trace the content-timeline creation of a script-visible WebGPU object.
+#[track_caller]
+pub(crate) fn trace_create_object(
+    ec: &mut dyn ExecutionContext<Types>,
+    client: ClientId,
+    object: ObjectId,
+    device: ObjectId,
+    kind: &str,
+) {
+    let args = vec![
+        trace_id(client, object.0),
+        trace_id(client, device.0),
+        String::from(kind),
+    ];
+    log_tla_event(ec, "WebGPU", "CreateObject", args);
+}
+
+/// Trace the content-timeline creation of an async-created pipeline wrapper.
+#[track_caller]
+pub(crate) fn trace_resolve_object(
+    ec: &mut dyn ExecutionContext<Types>,
+    client: ClientId,
+    object: ObjectId,
+    device: ObjectId,
+    kind: &str,
+) {
+    let args = vec![
+        trace_id(client, object.0),
+        trace_id(client, device.0),
+        String::from(kind),
+    ];
+    log_tla_event(ec, "WebGPU", "ResolveObject", args);
+}
+
+/// Trace an adapter created by the content-timeline resolution steps.
+#[track_caller]
+pub(crate) fn trace_adapter_created(
+    ec: &mut dyn ExecutionContext<Types>,
+    client: ClientId,
+    request: RequestId,
+    adapter: ObjectId,
+) {
+    let args = vec![trace_id(client, request.0), trace_id(client, adapter.0)];
+    log_tla_event(ec, "WebGPU", "AdapterCreated", args);
+}
+
+/// Trace a device and queue created by the content-timeline resolution steps.
+#[track_caller]
+pub(crate) fn trace_device_created(
+    ec: &mut dyn ExecutionContext<Types>,
+    client: ClientId,
+    request: RequestId,
+    device: ObjectId,
+    queue: ObjectId,
+) {
+    let args = vec![
+        trace_id(client, request.0),
+        trace_id(client, device.0),
+        trace_id(client, queue.0),
+    ];
+    log_tla_event(ec, "WebGPU", "DeviceCreated", args);
+}
+
+/// Trace a script-timeline method call with its object-id arguments.
+#[track_caller]
+pub(crate) fn trace_method_call(
+    ec: &mut dyn ExecutionContext<Types>,
+    client: ClientId,
+    event: &str,
+    objects: Vec<ObjectId>,
+) {
+    let args = objects
+        .into_iter()
+        .map(|object| trace_id(client, object.0))
+        .collect();
+    log_tla_event(ec, "WebGPU", event, args);
+}
+
+/// Trace a script-timeline event with already-rendered trace arguments.
+#[track_caller]
+pub(crate) fn trace_event(ec: &mut dyn ExecutionContext<Types>, event: &str, args: Vec<String>) {
+    log_tla_event(ec, "WebGPU", event, args);
+}
+
 /// Trace the settlement of such a promise, where script can observe the order.
 #[track_caller]
 pub(crate) fn trace_promise_settled(
@@ -75,8 +228,13 @@ pub(crate) fn trace_promise_call_without_device(
     event: &str,
     client: ClientId,
     request: RequestId,
+    adapter: ObjectId,
 ) {
-    let args = vec![trace_id(client, request.0), String::from("none")];
+    let args = vec![
+        trace_id(client, request.0),
+        String::from("none"),
+        trace_id(client, adapter.0),
+    ];
     log_tla_event(ec, "WebGPU", event, args);
 }
 

@@ -9,8 +9,8 @@ use ipc_messages::webgpu::{
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, PromiseResolvers, gc_struct};
 use wgpu_types::{
-    BufferDescriptor, DeviceLostReason, Features, Limits, QuerySetDescriptor, QueryType,
-    SamplerDescriptor,
+    BindingType, BufferDescriptor, DeviceLostReason, Features, Limits, QuerySetDescriptor,
+    QueryType, SamplerDescriptor,
 };
 
 use crate::dom::dispatch_with_target_override;
@@ -22,8 +22,10 @@ use crate::webgpu::adapter::{GpuAdapterInfo, GpuSupportedFeatures, GpuSupportedL
 use crate::webgpu::bind_group::GpuBindGroup;
 use crate::webgpu::buffer::{BufferShared, GpuBuffer, MapState, unmap_shared};
 use crate::webgpu::command_encoder::GpuCommandEncoder;
-use crate::webgpu::common::{GpuObjectBase, set_label_value};
-use crate::webgpu::error::{GpuUncapturedErrorEvent, abort_error, create_gpu_error};
+use crate::webgpu::common::GpuObjectBase;
+use crate::webgpu::error::{
+    GpuDeviceLostInfo, GpuUncapturedErrorEvent, abort_error, create_gpu_error,
+};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::pipeline::{
@@ -31,12 +33,13 @@ use crate::webgpu::pipeline::{
 };
 use crate::webgpu::query_set::GpuQuerySet;
 use crate::webgpu::queue::GpuQueue;
-use crate::webgpu::render_bundle::GpuRenderBundleEncoder;
+use crate::webgpu::render_bundle::{GpuRenderBundleEncoder, RenderBundleEncoderDescriptor};
 use crate::webgpu::sampler::GpuSampler;
 use crate::webgpu::shader_module::GpuShaderModule;
 use crate::webgpu::texture::{GpuTexture, GpuTextureDescriptor};
 use crate::webgpu::{
-    add_pending, next_object_id, next_request_id, send_call, trace_id, trace_promise_call,
+    add_pending, next_object_id, next_request_id, send_call, trace_async_pipeline_call,
+    trace_create_object, trace_event, trace_id, trace_method_call, trace_promise_call,
     trace_promise_settled, validate_texture_format_required_features,
 };
 use crate::webidl::bindings::create_interface_value;
@@ -48,8 +51,6 @@ type JsValue = <Types as JsTypes>::JsValue;
 pub(crate) struct GpuBufferDescriptor {
     /// The converted `GPUBufferDescriptor`.
     pub(crate) descriptor: BufferDescriptor<String>,
-    /// Carries the device-timeline `usage` validation result to the backend.
-    pub(crate) invalid_usage: bool,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpudevice>
@@ -226,13 +227,9 @@ impl GpuDevice {
         // Step 2: Issue the subsequent steps on the Device timeline of this.
         // Step 1 (Device timeline): Lose the device(this.[[device]], "destroyed").
         // Note: the backend performs the loss and replies DeviceLost.
-        send_call(
-            ec,
-            self.client,
-            Call::DestroyDevice {
-                device: self.handle.id(),
-            },
-        )
+        let device = self.handle.id();
+        trace_method_call(ec, self.client, "DeviceDestroyCall", vec![device]);
+        send_call(ec, self.client, Call::DestroyDevice { device })
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbuffer>
@@ -283,6 +280,7 @@ impl GpuDevice {
         );
         self.buffers.borrow_mut(ec).push(buffer.shared());
         // Step 5: Issue the initialization steps on the Device timeline of this.
+        trace_create_object(ec, self.client, buffer_id, self.device, "buffer");
         send_call(
             ec,
             self.client,
@@ -290,7 +288,6 @@ impl GpuDevice {
                 device: self.device,
                 buffer: buffer_id,
                 descriptor: descriptor.descriptor,
-                invalid_usage: descriptor.invalid_usage,
             },
         )?;
         // Step 6: Return b.
@@ -318,6 +315,7 @@ impl GpuDevice {
         // Step 2: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-2 run in graphics
         // handle_create_shader_module.
+        trace_create_object(ec, self.client, module_id, self.device, "shaderModule");
         send_call(
             ec,
             self.client,
@@ -352,6 +350,7 @@ impl GpuDevice {
         // Step 2: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-4 run in graphics
         // handle_create_compute_pipeline.
+        trace_create_object(ec, self.client, pipeline_id, self.device, "computePipeline");
         send_call(
             ec,
             self.client,
@@ -378,12 +377,13 @@ impl GpuDevice {
         let request = next_request_id(&self.next_request);
         let pipeline = next_object_id(&self.next_object);
         let label = descriptor.label.clone();
-        trace_promise_call(
+        trace_async_pipeline_call(
             ec,
             "CreateComputePipelineAsync",
             self.client,
             request,
             self.device,
+            pipeline,
         );
         add_pending(
             ec,
@@ -424,6 +424,7 @@ impl GpuDevice {
         let group = GpuBindGroup::with_label(handle, descriptor.label.clone());
         // Step 2: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-6 run in graphics handle_create_bind_group.
+        trace_create_object(ec, self.client, group_id, self.device, "bindGroup");
         send_call(
             ec,
             self.client,
@@ -476,6 +477,7 @@ impl GpuDevice {
         );
         // Step 14: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-3 run in graphics handle_create_texture.
+        trace_create_object(ec, self.client, texture_id, self.device, "texture");
         send_call(
             ec,
             self.client,
@@ -483,7 +485,6 @@ impl GpuDevice {
                 device: self.device,
                 texture: texture_id,
                 descriptor: descriptor.descriptor,
-                invalid_usage: descriptor.invalid_usage,
             },
         )?;
         // Step 15: Return t.
@@ -512,8 +513,11 @@ impl GpuDevice {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuBindGroupLayout, Types> {
         // Step 1: For each GPUBindGroupLayoutEntry entry in descriptor.entries: ...
-        // Note: step 1's storage-texture format feature validation is not
-        // performed here.
+        for entry in &descriptor.entries {
+            if let BindingType::StorageTexture { format, .. } = entry.entry.ty {
+                validate_texture_format_required_features(format, self.features, ec)?;
+            }
+        }
         // Step 2: Let layout be ! create a new WebGPU object(this, GPUBindGroupLayout, descriptor).
         let layout_id = next_object_id(&self.next_object);
         let handle = with_global_scope(ec, |global_scope, _ec| {
@@ -524,6 +528,7 @@ impl GpuDevice {
         // Step 3: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-5 run in graphics
         // handle_create_bind_group_layout.
+        trace_create_object(ec, self.client, layout_id, self.device, "bindGroupLayout");
         send_call(
             ec,
             self.client,
@@ -553,6 +558,7 @@ impl GpuDevice {
         // Step 2: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-7 run in graphics
         // handle_create_pipeline_layout.
+        trace_create_object(ec, self.client, layout_id, self.device, "pipelineLayout");
         send_call(
             ec,
             self.client,
@@ -591,6 +597,7 @@ impl GpuDevice {
         // Step 4: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-9 run in graphics
         // handle_create_render_pipeline.
+        trace_create_object(ec, self.client, pipeline_id, self.device, "renderPipeline");
         send_call(
             ec,
             self.client,
@@ -605,21 +612,42 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderbundleencoder>
-    pub(crate) fn create_render_bundle_encoder(&self, label: String) -> GpuRenderBundleEncoder {
+    pub(crate) fn create_render_bundle_encoder(
+        &self,
+        descriptor: RenderBundleEncoderDescriptor,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<GpuRenderBundleEncoder, Types> {
         // Step 1: ? Validate texture format required features of each non-null element of descriptor.colorFormats with this.[[device]].
+        for format in descriptor.color_formats.iter().flatten() {
+            validate_texture_format_required_features(*format, self.features, ec)?;
+        }
         // Step 2: If descriptor.depthStencilFormat is provided: ? Validate texture format required features of descriptor.depthStencilFormat with this.[[device]].
+        if let Some(format) = descriptor.depth_stencil_format {
+            validate_texture_format_required_features(format, self.features, ec)?;
+        }
         // Step 3: Let e be ! create a new WebGPU object(this, GPURenderBundleEncoder, descriptor).
+        let encoder_id = next_object_id(&self.next_object);
+        let label = descriptor.label.clone();
         // Step 4: Issue the initialization steps on the Device timeline of this.
+        // Note: device-timeline step 1 runs in graphics
+        // handle_create_render_bundle_encoder.
+        send_call(
+            ec,
+            self.client,
+            Call::CreateRenderBundleEncoder {
+                device: self.device,
+                encoder: encoder_id,
+                descriptor,
+            },
+        )?;
         // Step 5: Return e.
-        // Note: the device-timeline validation and render-bundle layout
-        // initialization (device steps 1-6) are not performed here; the encoder
-        // records into its own operation list.
-        GpuRenderBundleEncoder::new(
+        Ok(GpuRenderBundleEncoder::new(
             self.client,
             self.device,
+            encoder_id,
             Rc::clone(&self.next_object),
             label,
-        )
+        ))
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createqueryset>
@@ -658,12 +686,13 @@ impl GpuDevice {
         let request = next_request_id(&self.next_request);
         let pipeline = next_object_id(&self.next_object);
         let label = descriptor.label.clone();
-        trace_promise_call(
+        trace_async_pipeline_call(
             ec,
             "CreateRenderPipelineAsync",
             self.client,
             request,
             self.device,
+            pipeline,
         );
         add_pending(
             ec,
@@ -691,16 +720,33 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcommandencoder>
-    pub(crate) fn create_command_encoder(&self, label: String) -> GpuCommandEncoder {
+    pub(crate) fn create_command_encoder(
+        &self,
+        label: String,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<GpuCommandEncoder, Types> {
         // Step 1: Let e be ! create a new WebGPU object(this, GPUCommandEncoder, descriptor).
-        let encoder =
-            GpuCommandEncoder::new(self.client, self.device, Rc::clone(&self.next_object));
-        set_label_value(&encoder, label);
+        let encoder_id = next_object_id(&self.next_object);
+        let encoder = GpuCommandEncoder::new(
+            self.client,
+            self.device,
+            encoder_id,
+            Rc::clone(&self.next_object),
+            label,
+        );
         // Step 2: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline step 1 (device not lost) is checked by the
-        // graphics process when the encoder's commands are submitted.
+        // Note: device-timeline step 1 (device not lost) runs in graphics
+        // handle_create_command_encoder.
+        send_call(
+            ec,
+            self.client,
+            Call::CreateCommandEncoder {
+                device: self.device,
+                encoder: encoder_id,
+            },
+        )?;
         // Step 3: Return e.
-        encoder
+        Ok(encoder)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
@@ -712,6 +758,19 @@ impl GpuDevice {
         // Step 1: Issue the subsequent steps on the Device timeline of this.
         // Note: device-timeline steps 1-3 run in graphics
         // handle_push_error_scope.
+        let filter_name = match filter {
+            ErrorFilter::Validation => "validation",
+            ErrorFilter::OutOfMemory => "out-of-memory",
+            ErrorFilter::Internal => "internal",
+        };
+        trace_event(
+            ec,
+            "PushErrorScopeCall",
+            vec![
+                trace_id(self.client, self.device.0),
+                String::from(filter_name),
+            ],
+        );
         send_call(
             ec,
             self.client,
@@ -805,19 +864,21 @@ impl GpuDevice {
         if let Some(device_domain) = device_by_id(ec, device)
             && let Some(resolvers) = device_domain.take_lost_resolvers(ec)
         {
-            let intrinsics = ec.realm_intrinsics(&ec.current_realm());
-            let object = ec.create_plain_object(Some(&intrinsics.object_prototype));
             let reason_string = match reason {
                 DeviceLostReason::Destroyed => "destroyed",
                 DeviceLostReason::Unknown => "unknown",
             };
-            let reason_key = ec.property_key_from_str("reason");
-            let reason_value = ec.value_from_string(ec.js_string_from_str(reason_string));
-            ec.create_data_property(object.clone(), reason_key, reason_value)?;
-            let message_key = ec.property_key_from_str("message");
-            let message_value = ec.value_from_string(ec.js_string_from_str(&message));
-            ec.create_data_property(object.clone(), message_key, message_value)?;
-            resolvers.resolve(Types::value_from_object(object), ec)?;
+            trace_event(
+                ec,
+                "DeviceLostResolved",
+                vec![
+                    trace_id(device_domain.client, device.0),
+                    String::from(reason_string),
+                ],
+            );
+            let lost_info = GpuDeviceLostInfo::new(String::from(reason_string), message);
+            let lost_value = create_interface_value::<Types, GpuDeviceLostInfo>(lost_info, ec)?;
+            resolvers.resolve(lost_value, ec)?;
         }
         // Step 3: Complete any outstanding steps that are waiting until device becomes lost.
         // Note: the other operations waiting on a timeline event complete in

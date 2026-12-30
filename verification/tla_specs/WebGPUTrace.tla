@@ -2,34 +2,39 @@
 EXTENDS Naturals, Sequences, WebGPUTraceData
 
 VARIABLES calls, settles, scriptObjects, scriptKinds, scriptDevices,
-          scriptDeviceAdapter, deviceTimelineQueue, queueTimelineQueue,
-          contentTimelineQueue, backendAdapters, adapterState, backendDevices,
-          backendQueues, backendDeviceAdapter, owners, kinds, invalid, lost,
-          dependencies, unavailable, destroyed, commandBuffers, errorScopes,
-          uncapturedPending, completedRequests, lostResolved, acceptedInvalid,
-          acceptedDuplicate, acceptedUnusable, acceptedQueueState,
-          stateViolations, scopeViolations, lostViolations, trace_index
+          scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
+          deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues,
+          backendAdapters, adapterState, backendDevices, backendQueues,
+          backendDeviceAdapter, owners, kinds, invalid, lost, dependencies,
+          unavailable, destroyed, commandBuffers, errorScopes,
+          uncapturedPending, completedRequests, lostResolved, usageScopes,
+          usageViolations, acceptedInvalid, acceptedDuplicate,
+          acceptedUnusable, acceptedQueueState, stateViolations,
+          scopeViolations, lostViolations, trace_index
 
 modelVars == <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
-               scriptDeviceAdapter, deviceTimelineQueue, queueTimelineQueue,
-               contentTimelineQueue, backendAdapters, adapterState,
-               backendDevices, backendQueues, backendDeviceAdapter, owners,
-               kinds, invalid, lost, dependencies, unavailable, destroyed,
-               commandBuffers, errorScopes, uncapturedPending,
-               completedRequests, lostResolved, acceptedInvalid,
+               scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
+               deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues,
+               backendAdapters, adapterState, backendDevices, backendQueues,
+               backendDeviceAdapter, owners, kinds, invalid, lost,
+               dependencies, unavailable, destroyed, commandBuffers,
+               errorScopes, uncapturedPending, completedRequests, lostResolved,
+               usageScopes, usageViolations, acceptedInvalid,
                acceptedDuplicate, acceptedUnusable, acceptedQueueState,
                stateViolations, scopeViolations, lostViolations>>
 
 Base == INSTANCE WebGPU WITH
-    Promises <- {}, Devices <- {}, Objects <- {}, QueueBound <- 4096
+    Promises <- {}, Devices <- {}, Objects <- {},
+    QueueBound <- 4096, ContentTimelines <- {}
 
 Arg(n) == Trace[trace_index].event_args[n]
+TimelineArg == Trace[trace_index].event_args[Len(Trace[trace_index].event_args)]
 Deps(first) ==
     {Trace[trace_index].event_args[n] :
-        n \in first..Len(Trace[trace_index].event_args)}
+        n \in first..(Len(Trace[trace_index].event_args) - 1)}
 SeqDeps(first) ==
     SubSeq(Trace[trace_index].event_args, first,
-           Len(Trace[trace_index].event_args))
+           Len(Trace[trace_index].event_args) - 1)
 
 Step(name) ==
     /\ trace_index <= Len(Trace)
@@ -40,44 +45,51 @@ Init == Base!Init /\ trace_index = 1
 
 Next ==
     \* Content timeline calls and object creation.
-    \/ Step("MapAsync") /\ Base!MapAsyncCall(Arg(1), Arg(2), Arg(3))
+    \/ Step("MapAsync") /\
+          Base!MapAsyncCall(Arg(1), Arg(2), Arg(3), TimelineArg)
     \/ Step("MapAsyncRejected") /\
-          Base!MapAsyncRejectedCall(Arg(1), Arg(2), Arg(3))
+          Base!MapAsyncRejectedCall(Arg(1), Arg(2), Arg(3), TimelineArg)
     \/ Step("OnSubmittedWorkDone") /\
-          Base!OnSubmittedWorkDoneCall(Arg(1), Arg(2))
+          Base!OnSubmittedWorkDoneCall(Arg(1), Arg(2), TimelineArg)
     \/ Step("RequestAdapter") /\
-          Base!RequestAdapterCall(Arg(1), Arg(3))
+          Base!RequestAdapterCall(Arg(1), Arg(3), TimelineArg)
     \/ Step("RequestDevice") /\
-          Base!RequestDeviceCall(Arg(1), Arg(2), Arg(3))
+          Base!RequestDeviceCall(Arg(1), Arg(2), Arg(3), TimelineArg)
     \/ Step("CreateComputePipelineAsync") /\
-          Base!CreateComputePipelineAsyncCall(Arg(1), Arg(2), Arg(3))
+          Base!CreateComputePipelineAsyncCall(Arg(1), Arg(2), Arg(3), TimelineArg)
     \/ Step("CreateRenderPipelineAsync") /\
-          Base!CreateRenderPipelineAsyncCall(Arg(1), Arg(2), Arg(3))
+          Base!CreateRenderPipelineAsyncCall(Arg(1), Arg(2), Arg(3), TimelineArg)
     \/ Step("GetCompilationInfo") /\
-          Base!GetCompilationInfoCall(Arg(1), Arg(2), Arg(3))
+          Base!GetCompilationInfoCall(Arg(1), Arg(2), Arg(3), TimelineArg)
     \/ Step("PopErrorScopeCall") /\
-          Base!PopErrorScopeCall(Arg(1), Arg(2))
-    \/ Step("Settle") /\ Base!Settle(Arg(1))
+          Base!PopErrorScopeCall(Arg(1), Arg(2), TimelineArg)
+    \/ Step("Settle") /\ Base!Settle(Arg(1), TimelineArg)
     \/ Step("CreateObject") /\
-          Base!CreateObject(Arg(1), Arg(2), Arg(3))
+          Base!CreateObject(Arg(1), Arg(2), Arg(3), TimelineArg)
     \/ Step("ResolveObject") /\
-          Base!ResolveObject(Arg(1), Arg(2), Arg(3))
-    \/ Step("AdapterCreated") /\ Base!AdapterCreated(Arg(1), Arg(2))
+          Base!ResolveObject(Arg(1), Arg(2), Arg(3), TimelineArg)
+    \/ Step("AdapterCreated") /\
+          Base!AdapterCreated(Arg(1), Arg(2), TimelineArg)
     \/ Step("DeviceCreated") /\
-          Base!DeviceCreated(Arg(1), Arg(2), Arg(3))
-    \/ Step("BufferUnmapCall") /\ Base!BufferUnmapCall(Arg(1))
-    \/ Step("BufferDestroyCall") /\ Base!BufferDestroyCall(Arg(1))
-    \/ Step("TextureDestroyCall") /\ Base!TextureDestroyCall(Arg(1))
-    \/ Step("QuerySetDestroyCall") /\ Base!QuerySetDestroyCall(Arg(1))
-    \/ Step("DeviceDestroyCall") /\ Base!DeviceDestroyCall(Arg(1))
+          Base!DeviceCreated(Arg(1), Arg(2), Arg(3), TimelineArg)
+    \/ Step("BufferUnmapCall") /\
+          Base!BufferUnmapCall(Arg(1), TimelineArg)
+    \/ Step("BufferDestroyCall") /\
+          Base!BufferDestroyCall(Arg(1), TimelineArg)
+    \/ Step("TextureDestroyCall") /\
+          Base!TextureDestroyCall(Arg(1), TimelineArg)
+    \/ Step("QuerySetDestroyCall") /\
+          Base!QuerySetDestroyCall(Arg(1), TimelineArg)
+    \/ Step("DeviceDestroyCall") /\
+          Base!DeviceDestroyCall(Arg(1), TimelineArg)
     \/ Step("PushErrorScopeCall") /\
-          Base!PushErrorScopeCall(Arg(1), Arg(2))
+          Base!PushErrorScopeCall(Arg(1), Arg(2), TimelineArg)
     \/ Step("QueueSubmitCall") /\
-          Base!QueueSubmitCall(Arg(1), SeqDeps(2))
+          Base!QueueSubmitCall(Arg(1), SeqDeps(2), TimelineArg)
     \/ Step("QueueWriteBufferCall") /\
-          Base!QueueWriteBufferCall(Arg(1), Arg(2))
+          Base!QueueWriteBufferCall(Arg(1), Arg(2), TimelineArg)
     \/ Step("QueueWriteTextureCall") /\
-          Base!QueueWriteTextureCall(Arg(1), Arg(2))
+          Base!QueueWriteTextureCall(Arg(1), Arg(2), TimelineArg)
 
     \* Device timeline calls and state.
     \/ Step("RequestAdapterDevice") /\
@@ -108,10 +120,10 @@ Next ==
     \/ Step("PopErrorScope") /\ Base!PopErrorScope(Arg(1), Arg(2), Arg(3))
     \/ Step("Error") /\ Base!DispatchError(Arg(1), Arg(2), Arg(3))
     \/ Step("UncapturedError") /\
-          Base!UncapturedError(Arg(1), Arg(2))
+          Base!UncapturedError(Arg(1), Arg(2), TimelineArg)
     \/ Step("LoseDevice") /\ Base!LoseDevice(Arg(1), Arg(2))
     \/ Step("DeviceLostResolved") /\
-          Base!DeviceLostResolved(Arg(1), Arg(2))
+          Base!DeviceLostResolved(Arg(1), Arg(2), TimelineArg)
 
     \* Queue timeline (wgpu) completions.
     \/ Step("AdapterReady") /\
@@ -127,17 +139,72 @@ Next ==
     \/ Step("CompilationInfoComplete") /\
           Base!CompilationInfoComplete(Arg(1), Arg(2))
 
+    \* Resource usage scopes.
+    \/ Step("UsageScopeEntry") /\
+          Base!UsageScopeEntry(Arg(1), Arg(2), Arg(3))
+    \/ Step("UsageScopeResult") /\
+          Base!UsageScopeResult(Arg(1), Arg(2))
+
+\* <https://www.w3.org/TR/webgpu/#compatible-usage-list>
+\* "We consider a list U to be a compatible usage list if (and only if) it
+\* satisfies any of the following rules:"
+UsageScopesCompatible == Base!UsageScopesCompatible
+
+\* <https://www.w3.org/TR/webgpu/#asynchrony>
+\* "Several operations in WebGPU return promises."
 SettledOnce == Base!SettledOnce
+
+\* <https://www.w3.org/TR/webgpu/#asynchrony>
+\* "For some GPUQueue q, if p1 = q.onSubmittedWorkDone() is called before
+\* p2 = q.onSubmittedWorkDone(), then p1 must settle before p2."
 WorkDoneInCallOrder == Base!WorkDoneInCallOrder
+
+\* <https://www.w3.org/TR/webgpu/#asynchrony>
+\* "For some GPUQueue q and GPUBuffer b on the same GPUDevice, if
+\* p1 = b.mapAsync() is called before p2 = q.onSubmittedWorkDone(), then
+\* p1 must settle before p2."
 EarlierMapsSettleBeforeWorkDone == Base!EarlierMapsSettleBeforeWorkDone
+
+\* <https://www.w3.org/TR/webgpu/#asynchrony>
+\* "this case is referred to as contagious invalidity."
 InvalidityContagious == Base!InvalidityContagious
+
+\* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
+\* Step 1 (Device timeline): "b.[[internal state]] must be "available"."
 ResourceStateCheckedAtSubmit == Base!ResourceStateCheckedAtSubmit
+
+\* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
+\* Step 1 (Device timeline): "buffer.[[internal state]] is "available"."
+\* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
+\* Step 3 (Device timeline): "destination.texture.[[destroyed]] is false."
 ResourceStateCheckedAtUse == Base!ResourceStateCheckedAtUse
+
+\* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
+\* Step 1 (Device timeline): "Every GPUCommandBuffer in commandBuffers must be unique."
 SubmitCommandBuffersUnique == Base!SubmitCommandBuffersUnique
+
+\* <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
+\* Step 1 (Device timeline): "Let scope be the current error scope for error and device."
+\* <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
+\* Step 3 (Device timeline): "Let scope be the result of popping an item off of this.[[errorScopeStack]]."
 ErrorScopesFollowSpec == Base!ErrorScopesFollowSpec
+
+\* <https://www.w3.org/TR/webgpu/#errors-and-debugging>
+\* "No errors are generated from a device which is lost."
 LostDeviceGeneratesNoError == Base!LostDeviceGeneratesNoError
+
+\* <https://www.w3.org/TR/webgpu/#asynchrony>
+\* "Returned objects refer to internal objects which are manipulated on a
+\* device timeline."
 TypeOK == Base!TypeOK
+
+\* <https://www.w3.org/TR/webgpu/#asynchrony>
+\* "WebGPU does not make any guarantees about the order in which these
+\* promises settle (resolve or reject), except for the following:"
 AllPromisesSettled == trace_index > Len(Trace) => Base!Called \subseteq Base!Settled
+
+\* <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
+\* Step 1.1 (Content timeline): "Fire a GPUUncapturedErrorEvent named"
 AllUncapturedErrorsDelivered ==
     trace_index > Len(Trace) =>
         \A pair \in uncapturedPending : pair[2] = <<>>

@@ -4524,8 +4524,23 @@ fn canvas_context_get_current_texture(
 ) -> Completion<JsValue, Types> {
     let context = downcast::<GpuCanvasContext>(this, ec, "GPUCanvasContext")?;
     let texture = context.get_current_texture(ec)?;
-    let key = format!("canvas-texture:{}", texture.handle.id().0);
-    cached_interface(ec, key, |_ec| Ok(texture))
+    let canvas_id = context.state.borrow().canvas_id;
+    let key = format!("canvas-texture:{canvas_id}");
+    if let Some(cached) = cached_value(ec, &key) {
+        let same_texture = if let Some(object) = Types::value_as_object(&cached) {
+            ec.with_object_any(&object)
+                .and_then(|data| data.downcast_ref::<GpuTexture>().cloned())
+                .is_some_and(|cached| cached.handle.id() == texture.handle.id())
+        } else {
+            false
+        };
+        if same_texture {
+            return Ok(cached);
+        }
+    }
+    let value = wrap_interface(ec, texture)?;
+    cache_value(ec, key, value.clone());
+    Ok(value)
 }
 
 impl WebIdlInterface<Types> for GpuRenderBundle {

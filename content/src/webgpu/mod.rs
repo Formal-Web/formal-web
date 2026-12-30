@@ -45,6 +45,11 @@ pub(crate) fn trace_id(client: ClientId, id: usize) -> String {
     format!("{}:{id}", client.uuid)
 }
 
+/// The content timeline id of the global that owns a WebGPU client.
+pub(crate) fn trace_client(client: ClientId) -> String {
+    client.uuid.to_string()
+}
+
 /// Trace the call that created a promise the ordering constraints cover.
 #[track_caller]
 pub(crate) fn trace_promise_call(
@@ -54,7 +59,11 @@ pub(crate) fn trace_promise_call(
     request: RequestId,
     device: ObjectId,
 ) {
-    let args = vec![trace_id(client, request.0), trace_id(client, device.0)];
+    let args = vec![
+        trace_id(client, request.0),
+        trace_id(client, device.0),
+        trace_client(client),
+    ];
     log_tla_event(ec, "WebGPU", event, args);
 }
 
@@ -71,6 +80,7 @@ pub(crate) fn trace_request_device_call(
         trace_id(client, request.0),
         trace_id(client, device.0),
         trace_id(client, adapter.0),
+        trace_client(client),
     ];
     log_tla_event(ec, "WebGPU", "RequestDevice", args);
 }
@@ -89,6 +99,7 @@ pub(crate) fn trace_map_async_call(
         trace_id(client, request.0),
         trace_id(client, device.0),
         trace_id(client, buffer.0),
+        trace_client(client),
     ];
     log_tla_event(ec, "WebGPU", event, args);
 }
@@ -106,6 +117,7 @@ pub(crate) fn trace_get_compilation_info_call(
         trace_id(client, request.0),
         trace_id(client, device.0),
         trace_id(client, module.0),
+        trace_client(client),
     ];
     log_tla_event(ec, "WebGPU", "GetCompilationInfo", args);
 }
@@ -124,6 +136,7 @@ pub(crate) fn trace_async_pipeline_call(
         trace_id(client, request.0),
         trace_id(client, device.0),
         trace_id(client, pipeline.0),
+        trace_client(client),
     ];
     log_tla_event(ec, "WebGPU", event, args);
 }
@@ -141,6 +154,7 @@ pub(crate) fn trace_create_object(
         trace_id(client, object.0),
         trace_id(client, device.0),
         String::from(kind),
+        trace_client(client),
     ];
     log_tla_event(ec, "WebGPU", "CreateObject", args);
 }
@@ -158,6 +172,7 @@ pub(crate) fn trace_resolve_object(
         trace_id(client, object.0),
         trace_id(client, device.0),
         String::from(kind),
+        trace_client(client),
     ];
     log_tla_event(ec, "WebGPU", "ResolveObject", args);
 }
@@ -170,7 +185,11 @@ pub(crate) fn trace_adapter_created(
     request: RequestId,
     adapter: ObjectId,
 ) {
-    let args = vec![trace_id(client, request.0), trace_id(client, adapter.0)];
+    let args = vec![
+        trace_id(client, request.0),
+        trace_id(client, adapter.0),
+        trace_client(client),
+    ];
     log_tla_event(ec, "WebGPU", "AdapterCreated", args);
 }
 
@@ -187,6 +206,7 @@ pub(crate) fn trace_device_created(
         trace_id(client, request.0),
         trace_id(client, device.0),
         trace_id(client, queue.0),
+        trace_client(client),
     ];
     log_tla_event(ec, "WebGPU", "DeviceCreated", args);
 }
@@ -199,16 +219,23 @@ pub(crate) fn trace_method_call(
     event: &str,
     objects: Vec<ObjectId>,
 ) {
-    let args = objects
+    let mut args: Vec<String> = objects
         .into_iter()
         .map(|object| trace_id(client, object.0))
         .collect();
+    args.push(trace_client(client));
     log_tla_event(ec, "WebGPU", event, args);
 }
 
 /// Trace a script-timeline event with already-rendered trace arguments.
 #[track_caller]
-pub(crate) fn trace_event(ec: &mut dyn ExecutionContext<Types>, event: &str, args: Vec<String>) {
+pub(crate) fn trace_event(
+    ec: &mut dyn ExecutionContext<Types>,
+    client: ClientId,
+    event: &str,
+    mut args: Vec<String>,
+) {
+    args.push(trace_client(client));
     log_tla_event(ec, "WebGPU", event, args);
 }
 
@@ -219,7 +246,12 @@ pub(crate) fn trace_promise_settled(
     client: ClientId,
     request: RequestId,
 ) {
-    log_tla_event(ec, "WebGPU", "Settle", vec![trace_id(client, request.0)]);
+    log_tla_event(
+        ec,
+        "WebGPU",
+        "Settle",
+        vec![trace_id(client, request.0), trace_client(client)],
+    );
 }
 
 /// Trace a promise call made on `navigator.gpu`, which has no GPUDevice.
@@ -234,6 +266,7 @@ pub(crate) fn trace_promise_call_without_device(
         trace_id(client, request.0),
         String::from("none"),
         trace_id(client, adapter.0),
+        trace_client(client),
     ];
     log_tla_event(ec, "WebGPU", event, args);
 }

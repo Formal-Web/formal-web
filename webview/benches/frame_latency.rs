@@ -18,8 +18,6 @@ const VIEWPORT: (u32, u32, f32, ColorScheme) = (800, 600, 1.0, ColorScheme::Ligh
 const WARMUP_FRAMES: u32 = 30;
 const FRAMES: u32 = 60;
 const FALLBACK_REFRESH: Duration = Duration::from_micros(16_667);
-#[cfg(not(codspeed))]
-const METRIC_NAME: &str = "frame_needed/60_frame_animation";
 /// Steady-state memory growth allowed over the measured animation run before it
 /// is treated as a leak. Caches settle during warm-up; a per-frame leak adds
 /// hundreds of MiB across the measured batches.
@@ -30,6 +28,26 @@ const DESCENDANT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 mod process_tree_memory;
 
 use process_tree_memory::ProcessTreeMemory;
+
+#[derive(Clone, Copy)]
+struct BenchmarkSpec {
+    page: &'static str,
+    bench_name: &'static str,
+    metric_prefix: &'static str,
+}
+
+const BENCHMARKS: &[BenchmarkSpec] = &[
+    BenchmarkSpec {
+        page: "benches/frame_latency.html",
+        bench_name: "60_frame_animation",
+        metric_prefix: "frame_needed/60_frame_animation",
+    },
+    BenchmarkSpec {
+        page: "benches/frame_latency_webgpu.html",
+        bench_name: "60_frame_animation_webgpu",
+        metric_prefix: "frame_needed/60_frame_animation_webgpu",
+    },
+];
 
 struct Frame {
     received_at: Instant,
@@ -563,10 +581,11 @@ struct FrameRun {
     memory: ProcessTreeMemory,
     memory_samples: Vec<u64>,
     peak_process_count: usize,
+    metric_prefix: &'static str,
 }
 
 impl FrameRun {
-    fn start(page: PathBuf) -> Self {
+    fn start(page: PathBuf, metric_prefix: &'static str) -> Self {
         let (sender, events) = channel();
         let provider = must(
             WebviewProvider::new(
@@ -607,6 +626,7 @@ impl FrameRun {
             memory,
             memory_samples,
             peak_process_count,
+            metric_prefix,
         }
     }
 
@@ -676,7 +696,7 @@ impl FrameRun {
 
     fn finish(mut self) -> ProcessTreeMemory {
         assert!(!self.samples.is_empty(), "the benchmark measured no frames");
-        report_distribution(std::mem::take(&mut self.samples));
+        report_distribution(std::mem::take(&mut self.samples), self.metric_prefix);
         let baseline = self.memory_samples[0];
         let final_rss = *self.memory_samples.last().unwrap_or(&baseline);
         let peak_rss = self
@@ -710,11 +730,11 @@ impl FrameRun {
         #[cfg(not(codspeed))]
         {
             emit_raw_metric(
-                &format!("{METRIC_NAME}/peak_rss_bytes"),
+                &format!("{}/peak_rss_bytes", self.metric_prefix),
                 u128::from(peak_rss),
             );
             emit_raw_metric(
-                &format!("{METRIC_NAME}/rss_growth_bytes"),
+                &format!("{}/rss_growth_bytes", self.metric_prefix),
                 u128::from(growth),
             );
         }
@@ -748,14 +768,6 @@ fn frame_latency(criterion: &mut Criterion) {
     if let Err(error) = env_logger::try_init() {
         eprintln!("failed to initialize logging: {error}");
     }
-    let page = must(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("benches/frame_latency.html")
-            .canonicalize(),
-        "test page",
-    );
-    let mut run: Option<FrameRun> = None;
-
     let mut group = criterion.benchmark_group("frame_needed");
     group
         .sampling_mode(SamplingMode::Flat)
@@ -765,32 +777,41 @@ fn frame_latency(criterion: &mut Criterion) {
         .sample_size(10)
         .measurement_time(Duration::from_secs(10))
         .throughput(Throughput::Elements(u64::from(FRAMES)));
-    group.bench_function("60_frame_animation", |bencher| {
-        let run = run.get_or_insert_with(|| FrameRun::start(page.clone()));
-        #[cfg(codspeed)]
-        bencher.iter(|| run.run_batch());
-        #[cfg(not(codspeed))]
-        bencher.iter_custom(|iterations| {
-            let mut total = Duration::ZERO;
-            for _ in 0..iterations {
-                total += run.run_batch();
-            }
-            total
+    for spec in BENCHMARKS {
+        let page = must(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(spec.page)
+                .canonicalize(),
+            "test page",
+        );
+        let mut run: Option<FrameRun> = None;
+        group.bench_function(spec.bench_name, |bencher| {
+            let run = run.get_or_insert_with(|| FrameRun::start(page.clone(), spec.metric_prefix));
+            #[cfg(codspeed)]
+            bencher.iter(|| run.run_batch());
+            #[cfg(not(codspeed))]
+            bencher.iter_custom(|iterations| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iterations {
+                    total += run.run_batch();
+                }
+                total
+            });
         });
-    });
+        let Some(run) = run else {
+            continue;
+        };
+        let memory = run.finish();
+        let remaining = must(
+            memory.wait_for_descendants_to_exit(DESCENDANT_EXIT_TIMEOUT),
+            "wait for helper processes",
+        );
+        assert!(
+            remaining.is_empty(),
+            "helper processes still running after provider shutdown: {remaining:?}"
+        );
+    }
     group.finish();
-    let Some(run) = run else {
-        return;
-    };
-    let memory = run.finish();
-    let remaining = must(
-        memory.wait_for_descendants_to_exit(DESCENDANT_EXIT_TIMEOUT),
-        "wait for helper processes",
-    );
-    assert!(
-        remaining.is_empty(),
-        "helper processes still running after provider shutdown: {remaining:?}"
-    );
 }
 
 fn mib(bytes: u64) -> f64 {
@@ -798,7 +819,7 @@ fn mib(bytes: u64) -> f64 {
 }
 
 /// Print the spread of single-frame latencies from the benchmark run.
-fn report_distribution(mut samples: Vec<Duration>) {
+fn report_distribution(mut samples: Vec<Duration>, metric_prefix: &'static str) {
     if samples.is_empty() {
         return;
     }
@@ -816,10 +837,10 @@ fn report_distribution(mut samples: Vec<Duration>) {
     );
     #[cfg(not(codspeed))]
     {
-        emit_latency_metric(&format!("{METRIC_NAME}/p50"), distribution.p50);
-        emit_latency_metric(&format!("{METRIC_NAME}/p95"), distribution.p95);
-        emit_latency_metric(&format!("{METRIC_NAME}/p99"), distribution.p99);
-        emit_latency_metric(&format!("{METRIC_NAME}/max"), distribution.max);
+        emit_latency_metric(&format!("{metric_prefix}/p50"), distribution.p50);
+        emit_latency_metric(&format!("{metric_prefix}/p95"), distribution.p95);
+        emit_latency_metric(&format!("{metric_prefix}/p99"), distribution.p99);
+        emit_latency_metric(&format!("{metric_prefix}/max"), distribution.max);
     }
 }
 

@@ -4,6 +4,7 @@
 mod limits;
 mod shader_validation;
 mod trace;
+mod usage;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -28,6 +29,7 @@ use ipc_messages::webgpu::{
     WebGpuReply, WebGpuReplyBody,
 };
 use log::{error, info};
+use usage::{Subresource, Usage, UsageScope};
 use verification::TraceSender;
 use wgpu::naga;
 use wgpu::{
@@ -380,6 +382,11 @@ struct ClientState {
     reply: IpcSender<WebGpuReply>,
     /// The per-client backend object table.
     objects: HashMap<ObjectId, Resource>,
+    /// Objects whose content-side wrappers were collected while live command
+    /// work still referenced them.
+    pending_releases: Vec<ObjectId>,
+    /// The next usage scope id for trace events.
+    next_usage_scope: u64,
     /// Set while verification traces are recorded.
     trace_sender: Option<TraceSender>,
     /// Whether the call being handled generated a `GPUError`.
@@ -442,6 +449,126 @@ impl ResourceUse {
     }
 }
 
+/// <https://www.w3.org/TR/webgpu/#compatible-usage-list>
+fn binding_entry_usage(entry: &wgpu::BindGroupLayoutEntry) -> Option<Usage> {
+    match entry.ty {
+        wgpu::BindingType::Buffer { ty, .. } => Some(match ty {
+            wgpu::BufferBindingType::Uniform => Usage::Constant,
+            wgpu::BufferBindingType::Storage { read_only: true } => Usage::StorageRead,
+            wgpu::BufferBindingType::Storage { read_only: false } => Usage::Storage,
+        }),
+        wgpu::BindingType::Texture { .. } => Some(Usage::Constant),
+        wgpu::BindingType::StorageTexture { access, .. } => Some(match access {
+            wgpu::StorageTextureAccess::ReadOnly => Usage::StorageRead,
+            wgpu::StorageTextureAccess::WriteOnly
+            | wgpu::StorageTextureAccess::ReadWrite
+            | wgpu::StorageTextureAccess::Atomic => Usage::Storage,
+        }),
+        wgpu::BindingType::ExternalTexture => Some(Usage::Constant),
+        wgpu::BindingType::Sampler(_) => None,
+        wgpu::BindingType::AccelerationStructure { .. } => None,
+    }
+}
+
+fn texture_aspect_label(aspect: wgpu::TextureAspect) -> &'static str {
+    match aspect {
+        wgpu::TextureAspect::All => "all",
+        wgpu::TextureAspect::StencilOnly => "stencil",
+        wgpu::TextureAspect::DepthOnly => "depth",
+        wgpu::TextureAspect::Plane0 => "plane0",
+        wgpu::TextureAspect::Plane1 => "plane1",
+        wgpu::TextureAspect::Plane2 => "plane2",
+    }
+}
+
+fn bind_group_usage_scope(client: &ClientState, group: Option<ObjectId>) -> UsageScope {
+    let Some(group) = group else {
+        return UsageScope::default();
+    };
+    match client.objects.get(&group) {
+        Some(Resource::BindGroup(_, _, _, scope)) => scope.clone(),
+        _ => UsageScope::default(),
+    }
+}
+
+fn render_op_usage_scope(client: &ClientState, op: &RenderOp) -> UsageScope {
+    let mut scope = UsageScope::default();
+    match op {
+        RenderOp::SetBindGroup { group, .. } => {
+            scope.merge(&bind_group_usage_scope(client, *group));
+        }
+        RenderOp::SetVertexBuffer {
+            buffer: Some(buffer),
+            ..
+        }
+        | RenderOp::DrawIndirect { buffer, .. }
+        | RenderOp::DrawIndexedIndirect { buffer, .. } => {
+            scope.add(Subresource::Buffer(*buffer), Usage::Input);
+        }
+        RenderOp::SetIndexBuffer { buffer, .. } => {
+            scope.add(Subresource::Buffer(*buffer), Usage::Input);
+        }
+        RenderOp::ExecuteBundle(bundle) => {
+            if let Some(Resource::RenderBundle(bundle)) = client.objects.get(bundle) {
+                scope.merge(&bundle.usage_scope);
+            }
+        }
+        _ => {}
+    }
+    scope
+}
+
+fn render_pass_usage_scope(
+    client: &ClientState,
+    descriptor: &RenderPassDescriptorData,
+) -> UsageScope {
+    let mut scope = UsageScope::default();
+    let mut add_view = |view_id: ObjectId, usage: Usage| {
+        if let Some(Resource::TextureView(view)) = client.objects.get(&view_id) {
+            scope.add(
+                Subresource::Texture {
+                    texture: view.texture,
+                    aspect: texture_aspect_label(view.aspect),
+                },
+                usage,
+            );
+        }
+    };
+    for attachment in descriptor.color_attachments.iter().flatten() {
+        add_view(attachment.view, Usage::Attachment);
+        if let Some(resolve_target) = attachment.resolve_target {
+            add_view(resolve_target, Usage::Attachment);
+        }
+    }
+    if let Some(attachment) = &descriptor.depth_stencil_attachment
+        && let Some(Resource::TextureView(view)) = client.objects.get(&attachment.view)
+    {
+        scope.add(
+            Subresource::Texture {
+                texture: view.texture,
+                aspect: "depth",
+            },
+            if attachment.depth_read_only {
+                Usage::AttachmentRead
+            } else {
+                Usage::Attachment
+            },
+        );
+        scope.add(
+            Subresource::Texture {
+                texture: view.texture,
+                aspect: "stencil",
+            },
+            if attachment.stencil_read_only {
+                Usage::AttachmentRead
+            } else {
+                Usage::Attachment
+            },
+        );
+    }
+    scope
+}
+
 #[derive(Default)]
 struct CommandBufferResources {
     /// The resources the command buffer uses, checked at submit.
@@ -483,7 +610,12 @@ enum Resource {
     ShaderModule(ShaderModuleResource),
     BindGroupLayout(BindGroupLayoutResource),
     PipelineLayout(PipelineLayoutResource),
-    BindGroup(wgpu::BindGroup, Vec<ExternalTexture>, Vec<ResourceUse>),
+    BindGroup(
+        wgpu::BindGroup,
+        Vec<ExternalTexture>,
+        Vec<ResourceUse>,
+        UsageScope,
+    ),
     ComputePipeline(ComputePipelineResource),
     RenderPipeline(RenderPipelineResource),
     QuerySet(QuerySetResource),
@@ -514,6 +646,7 @@ enum OpenPassResource {
         timestamp_writes: Option<RenderPassTimestampWritesData>,
         valid: bool,
         debug_group_depth: u32,
+        bind_groups: Vec<UsageScope>,
     },
     Render {
         id: ObjectId,
@@ -521,6 +654,7 @@ enum OpenPassResource {
         operations: Vec<RenderOp>,
         valid: bool,
         debug_group_depth: u32,
+        usage_scope: UsageScope,
     },
 }
 
@@ -544,6 +678,7 @@ struct RenderBundleEncoderResource {
     sample_count: u32,
     depth_read_only: bool,
     stencil_read_only: bool,
+    usage_scope: UsageScope,
 }
 
 struct QuerySetResource {
@@ -585,6 +720,8 @@ struct RenderBundleResource {
     depth_read_only: bool,
     /// Whether the bundle was created with stencilReadOnly.
     stencil_read_only: bool,
+    /// The bundle's usage scope.
+    usage_scope: UsageScope,
 }
 
 struct TextureResource {
@@ -643,6 +780,8 @@ struct BindGroupLayoutResource {
     bindings: Vec<u32>,
     /// The binding indices that are external textures.
     external_texture_bindings: Vec<u32>,
+    /// The internal usage of each binding that names a subresource.
+    binding_usages: Vec<(u32, Usage)>,
 }
 
 struct PipelineLayoutResource {
@@ -919,6 +1058,8 @@ fn handle_incoming(
                     client,
                     reply,
                     objects: HashMap::new(),
+                    pending_releases: Vec::new(),
+                    next_usage_scope: 0,
                     trace_sender: trace_sender.clone(),
                     error_generated: Cell::new(false),
                     #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
@@ -960,14 +1101,8 @@ fn handle_incoming(
         }
         WebGpuCommand::ReleaseObjects { client, objects } => {
             if let Some(client_state) = clients.get_mut(&client) {
-                for object in objects {
-                    if let Some(Resource::BindGroup(group, external_textures, _)) =
-                        client_state.objects.remove(&object)
-                    {
-                        drop(group);
-                        drop(external_textures);
-                    }
-                }
+                client_state.pending_releases.extend(objects);
+                flush_pending_releases(client_state);
             }
         }
         WebGpuCommand::Call { client, call } => {
@@ -1037,6 +1172,7 @@ fn handle_incoming(
                 &incoming.shmem_regions,
             );
             dispatch_all_errors(client_state);
+            flush_pending_releases(client_state);
             if let Some(sender) = &client_state.trace_sender
                 && let Some(operation) = traced
             {
@@ -1945,8 +2081,54 @@ fn device_state(client: &ClientState, device_id: ObjectId) -> Option<Rc<RefCell<
 
 fn trace_event(client: &ClientState, event: &str, args: Vec<String>) {
     if let Some(sender) = &client.trace_sender {
+        let mut args = args;
+        args.push(trace::client_id(client.client));
         trace::log_event(sender, event, args);
     }
+}
+
+fn next_usage_scope_id(client: &mut ClientState) -> String {
+    let id = format!("{}:scope{}", client.client.uuid, client.next_usage_scope);
+    client.next_usage_scope += 1;
+    id
+}
+
+fn log_usage_scope(
+    client: &ClientState,
+    scope_id: &str,
+    scope: &UsageScope,
+    passed_validation: bool,
+) {
+    if client.trace_sender.is_none() {
+        return;
+    }
+    for (subresource, usage) in scope.entries() {
+        trace_event(
+            client,
+            "UsageScopeEntry",
+            vec![
+                scope_id.to_owned(),
+                format!(
+                    "{}:{}",
+                    trace::trace_id(client.client, subresource.object_id()),
+                    subresource.label()
+                ),
+                String::from(usage.as_str()),
+            ],
+        );
+    }
+    trace_event(
+        client,
+        "UsageScopeResult",
+        vec![
+            scope_id.to_owned(),
+            String::from(if passed_validation {
+                "valid"
+            } else {
+                "invalid"
+            }),
+        ],
+    );
 }
 
 fn error_filter_name(filter: ErrorFilter) -> &'static str {
@@ -1975,7 +2157,7 @@ fn collect_command_buffer_resources(
         resources: &mut CommandBufferResources,
     ) {
         if let Some(group_id) = group
-            && let Some(Resource::BindGroup(_, _, used_resources)) = objects.get(&group_id)
+            && let Some(Resource::BindGroup(_, _, used_resources, _)) = objects.get(&group_id)
         {
             for resource in used_resources {
                 resources.record(*resource);
@@ -2132,7 +2314,8 @@ fn collect_render_bundle_resources(
             }
             RenderOp::SetBindGroup { group, .. } => {
                 if let Some(group_id) = group
-                    && let Some(Resource::BindGroup(_, _, used_resources)) = objects.get(&group_id)
+                    && let Some(Resource::BindGroup(_, _, used_resources, _)) =
+                        objects.get(&group_id)
                 {
                     for resource in used_resources {
                         resources.record(*resource);
@@ -3315,6 +3498,7 @@ fn handle_get_bind_group_layout(
             layout,
             bindings: Vec::new(),
             external_texture_bindings: Vec::new(),
+            binding_usages: Vec::new(),
         }),
     );
 }
@@ -3382,25 +3566,27 @@ fn handle_create_bind_group(
     // and external-texture view shape; the remaining binding requirements of
     // step 2 are left to wgpu::Device::create_bind_group validation.
     let device = state.borrow().device.clone();
-    let (layout, external_texture_bindings) = match client.objects.get(&descriptor.layout) {
-        Some(Resource::BindGroupLayout(layout)) if layout.device == device_id => (
-            layout.layout.clone(),
-            layout.external_texture_bindings.clone(),
-        ),
-        _ => {
-            dispatch_one_error(
-                client,
-                device_id,
-                &state,
-                GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message: String::from("bind group layout is invalid"),
-                },
-            );
-            client.objects.insert(group_id, Resource::Invalid);
-            return;
-        }
-    };
+    let (layout, external_texture_bindings, binding_usages) =
+        match client.objects.get(&descriptor.layout) {
+            Some(Resource::BindGroupLayout(layout)) if layout.device == device_id => (
+                layout.layout.clone(),
+                layout.external_texture_bindings.clone(),
+                layout.binding_usages.clone(),
+            ),
+            _ => {
+                dispatch_one_error(
+                    client,
+                    device_id,
+                    &state,
+                    GpuErrorData {
+                        kind: GpuErrorKind::Validation,
+                        message: String::from("bind group layout is invalid"),
+                    },
+                );
+                client.objects.insert(group_id, Resource::Invalid);
+                return;
+            }
+        };
     enum OwnedBindingResource {
         Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
         Sampler(wgpu::Sampler),
@@ -3410,6 +3596,7 @@ fn handle_create_bind_group(
     let mut resources: Vec<OwnedBindingResource> = Vec::with_capacity(descriptor.entries.len());
     let mut external_textures: Vec<ExternalTexture> = Vec::new();
     let mut used_resources: Vec<ResourceUse> = Vec::new();
+    let mut usage_scope = UsageScope::default();
     let mut validation_message = None;
     for entry in &descriptor.entries {
         let expects_external_texture = external_texture_bindings.contains(&entry.binding);
@@ -3440,6 +3627,12 @@ fn handle_create_bind_group(
                         size.and_then(std::num::NonZeroU64::new),
                     ));
                     used_resources.push(ResourceUse::Buffer(*buffer));
+                    if let Some((_, usage)) = binding_usages
+                        .iter()
+                        .find(|(binding, _)| *binding == entry.binding)
+                    {
+                        usage_scope.add(Subresource::Buffer(*buffer), *usage);
+                    }
                 }
                 _ => {
                     validation_message = Some(String::from("bind group buffer is invalid"));
@@ -3461,6 +3654,18 @@ fn handle_create_bind_group(
                 match client.objects.get(view_id) {
                     Some(Resource::TextureView(view)) if view.device == device_id => {
                         used_resources.push(ResourceUse::Texture(view.texture));
+                        if let Some((_, usage)) = binding_usages
+                            .iter()
+                            .find(|(binding, _)| *binding == entry.binding)
+                        {
+                            usage_scope.add(
+                                Subresource::Texture {
+                                    texture: view.texture,
+                                    aspect: texture_aspect_label(view.aspect),
+                                },
+                                *usage,
+                            );
+                        }
                         if expects_external_texture {
                             if let Some(message) = external_texture_validation_message(view) {
                                 validation_message = Some(message);
@@ -3504,6 +3709,18 @@ fn handle_create_bind_group(
                             height: texture.descriptor.size.height,
                         };
                         used_resources.push(ResourceUse::Texture(*texture_id));
+                        if let Some((_, usage)) = binding_usages
+                            .iter()
+                            .find(|(binding, _)| *binding == entry.binding)
+                        {
+                            usage_scope.add(
+                                Subresource::Texture {
+                                    texture: *texture_id,
+                                    aspect: "all",
+                                },
+                                *usage,
+                            );
+                        }
                         if expects_external_texture {
                             if let Some(message) = external_texture_validation_message(&view) {
                                 validation_message = Some(message);
@@ -3574,7 +3791,7 @@ fn handle_create_bind_group(
     });
     client.objects.insert(
         group_id,
-        Resource::BindGroup(group, external_textures, used_resources),
+        Resource::BindGroup(group, external_textures, used_resources, usage_scope),
     );
 }
 
@@ -3962,6 +4179,10 @@ fn handle_create_bind_group_layout(
         .filter(|entry| matches!(entry.ty, BindingType::ExternalTexture))
         .map(|entry| entry.binding)
         .collect();
+    let binding_usages = entries
+        .iter()
+        .filter_map(|entry| binding_entry_usage(entry).map(|usage| (entry.binding, usage)))
+        .collect();
     let device = state.borrow().device.clone();
     // Step 2 (Device timeline): Set layout.[[descriptor]] to descriptor.
     // Step 3 (Device timeline): Set layout.[[dynamicOffsetCount]] to the number of entries in descriptor where buffer is provided and buffer.hasDynamicOffset is true.
@@ -3980,6 +4201,7 @@ fn handle_create_bind_group_layout(
             layout,
             bindings,
             external_texture_bindings,
+            binding_usages,
         }),
     );
 }
@@ -5358,6 +5580,24 @@ fn handle_command_encoder_action(
         _ => false,
     };
     let max_bind_groups = state.borrow().webgpu_limits.max_bind_groups;
+    let initial_render_pass_usage = match &action {
+        CommandEncoderAction::BeginRenderPass { descriptor, .. } => {
+            render_pass_usage_scope(client, descriptor)
+        }
+        _ => UsageScope::default(),
+    };
+    let render_op_usage = match &action {
+        CommandEncoderAction::RenderOp { op, .. } => render_op_usage_scope(client, op),
+        _ => UsageScope::default(),
+    };
+    let compute_group_usage = match &action {
+        CommandEncoderAction::ComputeOp {
+            op: ComputeOp::SetBindGroup { index, group, .. },
+            ..
+        } => Some((*index, bind_group_usage_scope(client, *group))),
+        _ => None,
+    };
+    let mut usage_scope_trace: Option<(UsageScope, bool)> = None;
     let mut error_message = None;
     {
         let Some(Resource::CommandEncoder(encoder)) = client.objects.get_mut(&encoder_id) else {
@@ -5380,6 +5620,7 @@ fn handle_command_encoder_action(
                         timestamp_writes,
                         valid,
                         debug_group_depth: 0,
+                        bind_groups: Vec::new(),
                     });
                 }
                 EncoderStateCheck::Invalidated => {}
@@ -5399,6 +5640,7 @@ fn handle_command_encoder_action(
                             operations: Vec::new(),
                             valid,
                             debug_group_depth: 0,
+                            usage_scope: initial_render_pass_usage,
                         });
                     }
                     EncoderStateCheck::Invalidated => {}
@@ -5450,16 +5692,19 @@ fn handle_command_encoder_action(
                         operations,
                         valid,
                         debug_group_depth,
+                        usage_scope,
                         ..
                     }) = encoder.pass.take()
                     else {
                         unreachable!("render pass checked above");
                     };
+                    let usage_passes = usage_scope.passes_validation();
+                    usage_scope_trace = Some((usage_scope, usage_passes));
                     // Step 3 (Device timeline): Set this.[[state]] to "ended".
                     // Step 4 (Device timeline): Set parentEncoder.[[state]] to "open".
                     encoder.state = CommandEncoderState::Open;
                     // Step 6 (Device timeline): If any of the following requirements are unmet, invalidate parentEncoder and return.
-                    if !valid || debug_group_depth != 0 {
+                    if !valid || debug_group_depth != 0 || !usage_passes {
                         encoder.valid = false;
                     }
                     // Step 7 (Device timeline): Extend parentEncoder.[[commands]] with this.[[commands]].
@@ -5478,14 +5723,47 @@ fn handle_command_encoder_action(
                 );
                 if matches_pass && encoder.state == CommandEncoderState::Locked {
                     if let Some(OpenPassResource::Compute {
-                        operations, valid, ..
+                        operations,
+                        valid,
+                        bind_groups,
+                        ..
                     }) = encoder.pass.as_mut()
                     {
                         if matches!(&op, ComputeOp::SetBindGroup { index, .. } if *index >= max_bind_groups)
                         {
                             *valid = false;
                         } else {
-                            operations.push(op);
+                            match &op {
+                                ComputeOp::SetBindGroup { index, group, .. } => {
+                                    let slot = *index as usize;
+                                    if slot >= bind_groups.len() {
+                                        bind_groups.resize(slot + 1, UsageScope::default());
+                                    }
+                                    bind_groups[slot] = compute_group_usage
+                                        .as_ref()
+                                        .map(|(_, scope)| scope.clone())
+                                        .unwrap_or_default();
+                                    let _ = group;
+                                    operations.push(op);
+                                }
+                                ComputeOp::Dispatch { .. } | ComputeOp::DispatchIndirect { .. } => {
+                                    let mut scope = UsageScope::default();
+                                    for group_scope in bind_groups.iter() {
+                                        scope.merge(group_scope);
+                                    }
+                                    if let ComputeOp::DispatchIndirect { buffer, .. } = &op {
+                                        scope.add(Subresource::Buffer(*buffer), Usage::Input);
+                                    }
+                                    let usage_passes = scope.passes_validation();
+                                    if usage_passes {
+                                        operations.push(op);
+                                    } else {
+                                        *valid = false;
+                                    }
+                                    usage_scope_trace = Some((scope, usage_passes));
+                                }
+                                _ => operations.push(op),
+                            }
                         }
                     }
                 } else {
@@ -5499,13 +5777,17 @@ fn handle_command_encoder_action(
                 );
                 if matches_pass && encoder.state == CommandEncoderState::Locked {
                     if let Some(OpenPassResource::Render {
-                        operations, valid, ..
+                        operations,
+                        valid,
+                        usage_scope,
+                        ..
                     }) = encoder.pass.as_mut()
                     {
                         if matches!(&op, RenderOp::SetBindGroup { index, .. } if *index >= max_bind_groups)
                         {
                             *valid = false;
                         } else {
+                            usage_scope.merge(&render_op_usage);
                             operations.push(op);
                         }
                     }
@@ -5587,6 +5869,10 @@ fn handle_command_encoder_action(
                 }
             }
         }
+    }
+    if let Some((scope, passed)) = usage_scope_trace {
+        let scope_id = next_usage_scope_id(client);
+        log_usage_scope(client, &scope_id, &scope, passed);
     }
     if let Some(message) = error_message {
         dispatch_one_error(
@@ -5683,6 +5969,7 @@ fn handle_create_render_bundle_encoder(
             sample_count: descriptor.sample_count,
             depth_read_only: descriptor.depth_read_only,
             stencil_read_only: descriptor.stencil_read_only,
+            usage_scope: UsageScope::default(),
         }),
     );
 }
@@ -5702,6 +5989,10 @@ fn handle_render_bundle_encoder_action(
         return;
     };
     let limits = state.borrow().webgpu_limits.clone();
+    let op_usage_scope = match &action {
+        RenderBundleEncoderAction::Record(op) => render_op_usage_scope(client, op),
+        RenderBundleEncoderAction::DebugGroup(_) => UsageScope::default(),
+    };
     let mut error_message = None;
     {
         let Some(Resource::RenderBundleEncoder(encoder)) = client.objects.get_mut(&encoder_id)
@@ -5735,7 +6026,10 @@ fn handle_render_bundle_encoder_action(
                             encoder.operations.push(op.clone());
                         }
                     }
-                    _ => encoder.operations.push(op),
+                    _ => {
+                        encoder.usage_scope.merge(&op_usage_scope);
+                        encoder.operations.push(op);
+                    }
                 },
                 RenderBundleEncoderAction::DebugGroup(action) => match action {
                     DebugGroupAction::Push => {
@@ -5786,12 +6080,15 @@ fn handle_finish_render_bundle(
     };
     let mut validation_error = None;
     let mut bundle_resource = None;
+    let mut usage_scope_trace = None;
     match client.objects.get_mut(&encoder_id) {
         Some(Resource::RenderBundleEncoder(encoder)) if encoder.device == device_id => {
             // Step 1 (Device timeline): Let validationSucceeded be true if all of the following requirements are met, and false otherwise.
             let was_finished = encoder.finished;
+            let usage_passes = encoder.usage_scope.passes_validation();
+            usage_scope_trace = Some((encoder.usage_scope.clone(), usage_passes));
             let validation_succeeded =
-                !was_finished && encoder.valid && encoder.debug_group_depth == 0;
+                !was_finished && encoder.valid && encoder.debug_group_depth == 0 && usage_passes;
             // Step 2 (Device timeline): Set this.[[state]] to "ended".
             encoder.finished = true;
             if validation_succeeded {
@@ -5807,6 +6104,7 @@ fn handle_finish_render_bundle(
                     sample_count: encoder.sample_count,
                     depth_read_only: encoder.depth_read_only,
                     stencil_read_only: encoder.stencil_read_only,
+                    usage_scope: encoder.usage_scope.clone(),
                 });
             } else {
                 // Step 3 (Device timeline): If validationSucceeded is false, then:
@@ -5818,6 +6116,10 @@ fn handle_finish_render_bundle(
         _ => {
             validation_error = Some(String::from("render bundle encoder is invalid"));
         }
+    }
+    if let Some((scope, passed)) = usage_scope_trace {
+        let scope_id = next_usage_scope_id(client);
+        log_usage_scope(client, &scope_id, &scope, passed);
     }
     if let Some(bundle) = bundle_resource {
         client
@@ -6059,7 +6361,7 @@ fn handle_finish(
                         } => {
                             let bind_group =
                                 group.and_then(|group_id| match client.objects.get(&group_id) {
-                                    Some(Resource::BindGroup(group, _, used_resources)) => {
+                                    Some(Resource::BindGroup(group, _, used_resources, _)) => {
                                         for resource in used_resources {
                                             resources.record(*resource);
                                         }
@@ -6874,7 +7176,7 @@ fn handle_render_pass(
                 offsets,
             } => {
                 let bind_group = group.and_then(|group_id| match client.objects.get(&group_id) {
-                    Some(Resource::BindGroup(group, _, used_resources)) => {
+                    Some(Resource::BindGroup(group, _, used_resources, _)) => {
                         for resource in used_resources {
                             resources.record(*resource);
                         }
@@ -7709,6 +8011,49 @@ fn lose_device(
     // device-lost outcome, in registration order.
     for (_, listener) in listeners {
         listener(TimelineEventOutcome::DeviceLost);
+    }
+}
+
+/// Whether a live command buffer, open encoder or render bundle still
+/// references resources that cannot be looked up again once removed from the
+/// object table. An object already in `pending_releases` does not block its
+/// own release: its content-side wrapper is gone, so no further command can
+/// use it.
+fn has_blocking_command_work(client: &ClientState, pending: &[ObjectId]) -> bool {
+    client.objects.iter().any(|(id, resource)| {
+        !pending.contains(id)
+            && match resource {
+                Resource::CommandEncoder(encoder) => encoder.state == CommandEncoderState::Open,
+                Resource::RenderBundleEncoder(encoder) => !encoder.finished,
+                Resource::CommandBuffer { buffer, .. } => buffer.is_some(),
+                Resource::RenderBundle(_) => true,
+                _ => false,
+            }
+    })
+}
+
+fn flush_pending_releases(client: &mut ClientState) {
+    if client.pending_releases.is_empty() {
+        return;
+    }
+    let pending = std::mem::take(&mut client.pending_releases);
+    if has_blocking_command_work(client, &pending) {
+        client.pending_releases = pending;
+        return;
+    }
+    for object in pending {
+        if matches!(
+            client.objects.get(&object),
+            None | Some(Resource::Device(_) | Resource::Queue { .. })
+        ) {
+            continue;
+        }
+        if let Some(Resource::BindGroup(group, external_textures, _, _)) =
+            client.objects.remove(&object)
+        {
+            drop(group);
+            drop(external_textures);
+        }
     }
 }
 

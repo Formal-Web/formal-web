@@ -327,7 +327,9 @@ fn register_canvas_state(
 
 fn request_rendering_update(ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
     with_global_scope(ec, |global_scope, _ec| {
-        global_scope.mark_document_dirty();
+        // A canvas texture presentation changes only the canvas embed site's
+        // presented surface, not the document's recorded scene, so ask for a
+        // rendering update without marking the document paint-dirty.
         if matches!(global_scope.kind, GlobalScopeKind::Window)
             && let Some(event_sender) = global_scope.event_sender()
             && let Some(navigable_id) = global_scope.source_navigable_id()

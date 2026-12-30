@@ -33,9 +33,15 @@ it.
 ## Frame latency benchmark
 
 `benches/frame_latency.rs` measures the interval from the `frame_needed`
-call to the `new_web_content_layers` callback for an animated adaptation of
-the startup demo: image layers, a canvas, a moving element, and a static
-same-origin child frame. A CoreVideo display link drives `frame_needed` at
+call to the `new_web_content_layers` callback for two animated adaptations of
+the startup demo: `benches/frame_latency.html` (image layers, a 2D canvas, a
+moving element, and a static same-origin child frame) and
+`benches/frame_latency_webgpu.html` (the same page plus a WebGPU canvas
+drawing a triangle through a uniform buffer each frame). The two benchmark
+cases run in separate engine instances and report separate metrics, so the
+general frame latency and the WebGPU canvas cost are measured separately; a
+per-frame WebGPU object leak or page repaint shows up in the WebGPU case's
+RSS growth and frame latency. A CoreVideo display link drives `frame_needed` at
 the display refresh rate on macOS, with a 60 Hz timer as the fallback when no
 display is available. The run always fails when the animation stops or a
 content frame re-renders no root layer. Frames over the display budget, missed

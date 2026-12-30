@@ -410,6 +410,15 @@ An operation that completes synchronously on the WebGPU thread (pipeline
 creation in `createComputePipelineAsync` and `createRenderPipelineAsync`)
 issues its subsequent steps directly without registering a listener.
 
+Resource usage scopes live in `src/webgpu/usage.rs`: bind group layouts keep
+the internal usage of each binding, bind groups carry their `[[usedResources]]`
+scope, and command-buffer, pass and render-bundle replay merge and validate
+those scopes against the compatible usage list rules. Extend
+`binding_entry_usage` when a new binding type maps to an internal usage, and
+record input usages in `render_op_usage_scope` so a new command cannot skip
+scope validation. Each validation emits `UsageScopeEntry` and
+`UsageScopeResult` trace events for the WebGPU model.
+
 Content sends each command-encoder and render-bundle-encoder action as it
 happens and carries raw descriptor observations (such as binding-type counts)
 on the wire; graphics owns the encoder state, runs the device-timeline
@@ -420,6 +429,16 @@ buffer, texture and query set in the command buffer's `resources`;
 `handle_submit` rechecks those resources' state (buffer available, texture and
 query set not destroyed) at submit. Never reject a destroyed or mapped
 resource in `handle_finish`.
+
+When content's JS wrapper for an object is collected it sends `ReleaseObjects`
+with the object id; graphics removes the entry from `client.objects` except for
+`Device` and `Queue`, which stay until `ReleaseClient`. The removal waits in
+`pending_releases` while an open encoder, unsubmitted command buffer, open
+render-bundle encoder or render bundle still needs the table lookup, then runs
+after the call that finishes the work. Every object kind created through
+`content/src/webgpu` therefore has a release path here; a kind designed to stay
+in the table for its client's lifetime must be listed in `flush_pending_releases`
+so it does not leak.
 
 Script-visible adapter and device features and limits are stored separately
 from the internal wgpu device capabilities (`limits.rs`). The internal device

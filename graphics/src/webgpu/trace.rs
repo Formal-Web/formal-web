@@ -209,6 +209,7 @@ pub(super) fn log_operation(
             .into_iter()
             .map(|id| trace_id(client, id)),
     );
+    args.push(client_id(client));
     send_log_event(
         sender,
         "WebGPU",
@@ -224,6 +225,10 @@ pub(super) fn trace_id(client: ClientId, id: ObjectId) -> String {
 
 pub(super) fn request_id(client: ClientId, request: RequestId) -> String {
     format!("{}:{}", client.uuid, request.0)
+}
+
+pub(super) fn client_id(client: ClientId) -> String {
+    client.uuid.to_string()
 }
 
 pub(super) fn log_event(sender: &TraceSender, event: &str, args: Vec<String>) {

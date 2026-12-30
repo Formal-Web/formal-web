@@ -30,21 +30,30 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 
 `WebGPU.tla` models the WebGPU timelines and object lifecycle:
 
-- Content timeline: script-visible WebGPU objects live in `scriptObjects`
-  (`scriptKinds`, `scriptDevices`, `scriptDeviceAdapter`). Script calls are
-  enabled by conditions on script objects alone and append a message to
-  `deviceTimelineQueue`. The `requestAdapter` and `requestDevice` content
-  resolution steps create the GPUAdapter, GPUDevice and GPUQueue wrappers from
-  steps issued on `contentTimelineQueue`.
-- Device timeline: consumes messages from `deviceTimelineQueue`, creates and
-  updates internal objects (`owners`, `kinds`, `invalid`, `lost`,
-  `destroyed`, `unavailable`, `dependencies`), and calls into wgpu by
-  appending a job to `queueTimelineQueue`.
-- Queue timeline (wgpu): jobs handed to wgpu live in `queueTimelineQueue`.
-  Their completions remove the job and issue the resulting device-timeline
-  continuation, including the steps the device timeline sends back to content
-  (`AdapterReady`/`DeviceReady`/`PipelineComplete` resolution steps and map or
-  work-done promise steps).
+- Content timeline: there is one content timeline queue per global using
+  GPU (`client.uuid` in the trace). Script-visible WebGPU objects live in
+  `scriptObjects` (`scriptKinds`, `scriptDevices`, `scriptDeviceAdapter`,
+  `scriptTimelines`). Script calls are enabled by conditions on script objects
+  alone and append a message to the target device's device timeline queue.
+  The content resolution actions consume `contentTimelineQueues` in order and
+  perform every promise completion in the model: `AdapterCreated`,
+  `DeviceCreated`, `ResolveObject`, `DeviceLostResolved`, `UncapturedError`,
+  and `Settle` (with `completedRequests` updated only by these content
+  actions).
+- Device timeline: there is one device timeline queue per device timeline
+  (adapter and device initialization use the new object's id until the
+  content device wrapper exists; device operations use the owning device's
+  id). It consumes `deviceTimelineQueues`, creates and updates internal
+  objects (`owners`, `kinds`, `invalid`, `lost`, `destroyed`, `unavailable`,
+  `dependencies`), calls into wgpu by appending a job to the target queue
+  timeline queue, and appends the content-timeline steps issued by device loss
+  and device-lost listener completion.
+- Queue timeline (wgpu): there is one queue timeline queue per GPUQueue
+  (`queueTimelineQueues`). A completion removes its job and issues the
+  resulting steps: resolution steps append a message to the owning global's
+  content timeline queue, while device-timeline continuations run directly.
+  `completedRequests` and promise settlement never change on the queue or
+  device timeline.
 
 Adapter, device, queue and resource creation, script method calls
 (`destroy`, `unmap`, `pushErrorScope`, queue writes and submits, buffer
@@ -58,6 +67,16 @@ or GPU execution; an `errored` outcome means the device timeline generated a
 validation error. Trace validation reports whether the content and graphics
 processes kept each constraint in the recorded run.
 
+For the WebGPU object properties in `#webgpu-objects`, the model covers
+`[[device]]` ownership (`owners`, `scriptDevices`), the device-timeline
+`[[valid]]` flag (`invalid` and the invalidity invariants), content-timeline
+interface objects and their global (`scriptObjects`, `scriptTimelines`), and
+per-timeline queue access. Labels, descriptor attributes, descriptor and
+pipeline-layout validation, shader compilation, and queue-timeline execution
+state stay inside `wgpu` (or are carried as opaque data in content); the
+device-timeline queue models the order of the steps our graphics process runs
+around those `wgpu` calls, not `wgpu`'s internal object storage.
+
 | Invariant | Constraint |
 |---|---|
 | `WorkDoneInCallOrder` | `onSubmittedWorkDone` promises of one queue settle in call order |
@@ -68,6 +87,7 @@ processes kept each constraint in the recorded run.
 | `SubmitCommandBuffersUnique` | a submit listing the same command buffer twice generates an error |
 | `ErrorScopesFollowSpec` | an error is captured by the current matching scope, a pop returns an error from the popped scope or null, and an empty stack rejects with OperationError |
 | `LostDeviceGeneratesNoError` | no error is generated for a device that is lost |
+| `UsageScopesCompatible` | every recorded usage scope validation result agrees with the compatible usage list rules for its subresource usage lists |
 | `TypeOK` | buffer unavailable/destroyed states are disjoint, every tracked resource, command buffer and completed request belongs to a created object/call, every owned resource belongs to a backend device, and every script device/queue belongs to a created content device |
 | `SettledOnce`, `AllPromisesSettled`, `AllUncapturedErrorsDelivered` | each traced promise settles exactly once, every promise settles, and every uncaptured error is delivered |
 
@@ -84,10 +104,14 @@ Content traces script calls and settlements (`MapAsync`, `MapAsyncRejected`,
 `UnmapDevice`, `RequestAdapterDevice`, `RequestDeviceDevice`,
 `OnSubmittedWorkDoneDevice`, `GetCompilationInfoDevice`, `State`,
 `LoseDevice`, `DeviceLostResolved`, `PushErrorScope`,
-`PopErrorScope`, and `Error`) and queue-timeline completions (`AdapterReady`,
-`DeviceReady`, `PipelineComplete`, `MapComplete`, `WorkDoneComplete`,
-`CompilationInfoComplete`). The model comments map each action to the
-corresponding WebGPU algorithm steps.
+`PopErrorScope`, and `Error`), resource usage scope validations
+(`UsageScopeEntry` and `UsageScopeResult`, emitted at compute dispatch, render
+pass end and render bundle finish), and queue-timeline completions
+(`AdapterReady`, `DeviceReady`, `PipelineComplete`, `MapComplete`,
+`WorkDoneComplete`, `CompilationInfoComplete`). Every WebGPU trace event
+carries the client's content timeline id as its last argument. The model
+comments map each action to the corresponding WebGPU algorithm steps, and each
+property quotes the spec prose or step it checks.
 
 `Finish` and `FinishRenderBundle` trace the objects named by the recorded
 operations as dependencies. Content-side promise rejections that return
@@ -98,8 +122,12 @@ required feature or limit); the promise call and its settlement are still
 recorded. Encoder recording methods, `copyExternalImageToTexture`, canvas
 presentation, a dedicated worker page, and a submit that writes to a mapped
 buffer are not traced, so a validation error generated by a recording method
-appears as an `Error` event without a traced call that caused it. The trace
-page runs only in a window.
+appears as an `Error` event without a traced call that caused it. Resource
+usage scopes abstract texture subresources to the texture id and aspect, and
+the standalone copy-command self-race validation is not modeled.
+`ReleaseObjects` and `ReleaseClient` are not traced; the model keeps script
+and backend objects resident for the client lifetime. The trace page runs only
+in a window.
 
 ### Navigation scope
 

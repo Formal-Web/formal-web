@@ -39,8 +39,8 @@ use crate::webgpu::shader_module::GpuShaderModule;
 use crate::webgpu::texture::{GpuTexture, GpuTextureDescriptor};
 use crate::webgpu::{
     add_pending, next_object_id, next_request_id, send_call, trace_async_pipeline_call,
-    trace_create_object, trace_event, trace_id, trace_method_call, trace_promise_call,
-    trace_promise_settled, validate_texture_format_required_features,
+    trace_client, trace_create_object, trace_event, trace_id, trace_method_call,
+    trace_promise_call, trace_promise_settled, validate_texture_format_required_features,
 };
 use crate::webidl::bindings::create_interface_value;
 use crate::webidl::dom_exception::dom_exception_named_value;
@@ -765,6 +765,7 @@ impl GpuDevice {
         };
         trace_event(
             ec,
+            self.client,
             "PushErrorScopeCall",
             vec![
                 trace_id(self.client, self.device.0),
@@ -870,6 +871,7 @@ impl GpuDevice {
             };
             trace_event(
                 ec,
+                device_domain.client,
                 "DeviceLostResolved",
                 vec![
                     trace_id(device_domain.client, device.0),
@@ -932,7 +934,11 @@ impl GpuDevice {
             ec,
             "WebGPU",
             "UncapturedError",
-            vec![trace_id(self.client, self.device.0), kind.to_owned()],
+            vec![
+                trace_id(self.client, self.device.0),
+                kind.to_owned(),
+                trace_client(self.client),
+            ],
         );
         let error_value = create_gpu_error(&error, ec)?;
         let event_domain = GpuUncapturedErrorEvent::new(error_value, 0.0, ec);

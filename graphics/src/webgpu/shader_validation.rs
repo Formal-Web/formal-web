@@ -132,8 +132,8 @@ fn normalize_io_bindings(module: &mut naga::Module) {
         let span = old_types.get_span(handle);
         let inserted = new_types.insert(ty.clone(), span);
         if inserted != handle {
-            // Normalization collapsed two formerly distinct types. Give this
-            // type a unique name so the handle order stays stable.
+            // Insertion reused an existing normalized type. Give the type a
+            // unique name so the handle order stays stable.
             let base = ty.name.clone().unwrap_or_default();
             let mut suffix = 0u32;
             loop {

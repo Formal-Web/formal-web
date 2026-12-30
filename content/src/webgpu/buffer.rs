@@ -8,9 +8,9 @@ use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
 use crate::html::GlobalScope;
 use crate::js::Types;
-use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::error::{abort_error, operation_error};
 use crate::webgpu::handle::ObjectHandle;
+use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::{
     add_pending, send_call, send_call_with_shmem, take_pending, trace_map_async_call,
@@ -196,7 +196,6 @@ impl GpuBuffer {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
         // Step 1: Let contentTimeline be the current Content timeline.
-        let _ = "content timeline";
         let (device, client, buffer_size, buffer) = {
             let state = self.state.borrow();
             (state.device, state.client, state.size, self.handle.id())
@@ -204,7 +203,7 @@ impl GpuBuffer {
         // Step 2: If this.mapState is not "unmapped":
         if self.state.borrow().map_state != MapState::Unmapped {
             // Step 2.1: Issue the early-reject steps on the Device timeline of this.[[device]].
-            send_call(ec, client, Call::MapAsyncEarlyReject { device, buffer })?;
+            send_call(ec, client, Call::MapAsyncEarlyReject { device })?;
             let request = RequestId(self.next_request.get());
             self.next_request.set(request.0 + 1);
             trace_map_async_call(ec, "MapAsyncRejected", client, request, device, buffer);
@@ -267,20 +266,16 @@ impl GpuBuffer {
         let offset = offset.unwrap_or(0);
         let (buffer_size, mapping_info) = {
             let state = self.state.borrow();
-            let range = state.mapping.as_ref().map(|mapping| {
-                (
-                    mapping.offset,
-                    mapping.size,
-                    mapping.mode_flags,
-                    mapping.bytes.clone(),
-                )
-            });
+            let range = state
+                .mapping
+                .as_ref()
+                .map(|mapping| (mapping.offset, mapping.size, mapping.bytes.clone()));
             (state.size, range)
         };
         // Step 1: If size is missing:
         let range_size = size.unwrap_or_else(|| buffer_size.saturating_sub(offset));
         // Step 2: If any of the following conditions are unsatisfied, throw an OperationError and return.
-        let Some((mapping_offset, mapping_size, _mode, bytes)) = mapping_info else {
+        let Some((mapping_offset, mapping_size, bytes)) = mapping_info else {
             return Err(operation_error(ec));
         };
         let overlaps = {
@@ -346,9 +341,9 @@ pub(crate) fn unmap_shared(
     shared: &BufferShared,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let (device, client, buffer, pending_map) = {
+    let (client, buffer, pending_map) = {
         let state = shared.state.borrow();
-        (state.device, state.client, state.buffer, state.pending_map)
+        (state.client, state.buffer, state.pending_map)
     };
     // Step 1: If this.[[pending_map]] is not null:
     if let Some(request) = pending_map {
@@ -362,8 +357,9 @@ pub(crate) fn unmap_shared(
     let mapping = shared.state.borrow_mut().mapping.take();
     shared.state.borrow_mut().map_state = MapState::Unmapped;
     let Some(mapping) = mapping else {
-        // Note: A pending map is cancelled on the backend with Unmap so
-        // a late map callback cannot leave the buffer mapped.
+        // Note: step 2 returns without issuing device-timeline steps; a pending
+        // wgpu map is cancelled on the backend with Unmap so a late map callback
+        // cannot leave the buffer mapped.
         if pending_map.is_some() {
             trace_method_call(ec, client, "BufferUnmapCall", vec![buffer]);
             send_call(
@@ -414,7 +410,6 @@ pub(crate) fn unmap_shared(
         None
     };
     // Step 6: Set this.[[mapping]] to null.
-    // Note: mapping is owned here and drops at the end of the function.
     // Step 7: Issue the subsequent steps on the Device timeline of this.[[device]].
     // Note: the device timeline steps write the bytes on the queue timeline
     // and mark the buffer available; the backend performs them.
@@ -444,7 +439,6 @@ pub(crate) fn unmap_shared(
             },
         )?;
     }
-    let _ = device;
     Ok(())
 }
 
@@ -499,17 +493,16 @@ impl GpuBuffer {
         };
         let WebGpuPending::Map {
             request,
-            device,
             mode_flags,
             offset,
             size,
             state,
             resolvers,
+            ..
         } = pending
         else {
             return Ok(());
         };
-        let _ = device;
         // Step 1 (Content timeline): If this.[[pending_map]] != p:
         // Note: the map has been cancelled by unmap(), and the promise has
         // already been rejected, so the remaining steps return.

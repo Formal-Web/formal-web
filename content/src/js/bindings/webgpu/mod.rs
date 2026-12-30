@@ -16,7 +16,10 @@ use ipc_messages::webgpu::{
     vertex_format_by_name,
 };
 use js_engine::gc::{Finalize, Trace, store_host_any_traced};
-use js_engine::{Completion, ExecutionContext, JsTypes, TypedArrayElementType, gc_struct};
+use js_engine::records::PropertyDescriptor;
+use js_engine::{
+    Completion, ExecutionContext, JsEngine, JsTypes, TypedArrayElementType, gc_struct,
+};
 use wgpu_types::{
     BindGroupLayoutEntry, BindingType, BlendComponent, BlendState, BufferBindingType,
     BufferDescriptor, BufferUsages, Color, ColorTargetState, ColorWrites, CompareFunction,
@@ -41,20 +44,18 @@ use crate::webgpu::adapter::{
 };
 use crate::webgpu::bind_group::GpuBindGroup;
 use crate::webgpu::buffer::GpuBuffer;
-use crate::webgpu::canvas::{
-    CanvasConfiguration, CanvasOwner, GpuCanvasContext, is_supported_canvas_format,
-};
+use crate::webgpu::canvas::{CanvasConfiguration, CanvasOwner, GpuCanvasContext};
 use crate::webgpu::command_encoder::{
     ComputePassDescriptor, ComputePassTimestampWrites, GpuCommandBuffer, GpuCommandEncoder,
     GpuComputePassEncoder, GpuRenderPassEncoder,
 };
-use crate::webgpu::common::{GpuObjectBase, label_value, set_label_value};
 use crate::webgpu::device::{GpuBufferDescriptor, GpuDevice};
 use crate::webgpu::error::{
     GpuDeviceLostInfo, GpuError, GpuInternalError, GpuOutOfMemoryError, GpuPipelineError,
     GpuUncapturedErrorEvent, GpuValidationError,
 };
 use crate::webgpu::gpu::Gpu;
+use crate::webgpu::object_base::{GpuObjectBase, label_value, set_label_value};
 use crate::webgpu::pipeline::{
     GpuBindGroupLayout, GpuComputePipeline, GpuPipelineLayout, GpuRenderPipeline,
 };
@@ -66,7 +67,6 @@ use crate::webgpu::render_bundle::{
 use crate::webgpu::sampler::GpuSampler;
 use crate::webgpu::shader_module::{GpuCompilationInfo, GpuCompilationMessage, GpuShaderModule};
 use crate::webgpu::texture::{GpuTexture, GpuTextureDescriptor, GpuTextureView};
-use crate::webgpu::validate_texture_format_required_features;
 use crate::webidl::bindings::{
     AttributeDef, ConstantDef, InterfaceDefinition, OperationDef, WebIdlInterface, WebIdlNamespace,
     create_interface_instance, create_interface_value, register_namespace_spec,
@@ -1921,11 +1921,10 @@ fn define_setlike_iterator(
     proto: &JsObject,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let proto_value = Types::value_from_object(proto.clone());
     let values_key = ec.property_key_from_str("values");
     let values_value = ExecutionContext::get(ec, proto.clone(), values_key)?;
     let iterator_key = ec.property_key_from_well_known_symbol("iterator");
-    let descriptor = js_engine::records::PropertyDescriptor::<Types> {
+    let descriptor = PropertyDescriptor::<Types> {
         value: Some(values_value),
         writable: Some(true),
         enumerable: Some(false),
@@ -1934,7 +1933,6 @@ fn define_setlike_iterator(
         set: None,
     };
     ec.define_property_or_throw(proto.clone(), iterator_key, descriptor)?;
-    let _ = proto_value;
     Ok(())
 }
 
@@ -3651,8 +3649,8 @@ fn encoder_push_debug_group(
 ) -> Completion<JsValue, Types> {
     let encoder = downcast::<GpuCommandEncoder>(this, ec, "GPUCommandEncoder")?;
     let undefined = ec.value_undefined();
-    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
-    encoder.push_debug_group(label, ec)?;
+    ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    encoder.push_debug_group(ec)?;
     Ok(ec.value_undefined())
 }
 fn encoder_pop_debug_group(
@@ -3671,8 +3669,8 @@ fn encoder_insert_debug_marker(
 ) -> Completion<JsValue, Types> {
     let encoder = downcast::<GpuCommandEncoder>(this, ec, "GPUCommandEncoder")?;
     let undefined = ec.value_undefined();
-    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
-    encoder.insert_debug_marker(label, ec)?;
+    ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    encoder.insert_debug_marker(ec)?;
     Ok(ec.value_undefined())
 }
 fn encoder_finish(
@@ -3901,8 +3899,8 @@ fn pass_push_debug_group(
 ) -> Completion<JsValue, Types> {
     let pass = downcast::<GpuComputePassEncoder>(this, ec, "GPUComputePassEncoder")?;
     let undefined = ec.value_undefined();
-    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
-    pass.push_debug_group(label, ec)?;
+    ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    pass.push_debug_group(ec)?;
     Ok(ec.value_undefined())
 }
 fn pass_pop_debug_group(
@@ -3921,8 +3919,8 @@ fn pass_insert_debug_marker(
 ) -> Completion<JsValue, Types> {
     let pass = downcast::<GpuComputePassEncoder>(this, ec, "GPUComputePassEncoder")?;
     let undefined = ec.value_undefined();
-    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
-    pass.insert_debug_marker(label, ec)?;
+    ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    pass.insert_debug_marker(ec)?;
     Ok(ec.value_undefined())
 }
 fn pass_end(
@@ -4309,8 +4307,8 @@ fn render_pass_push_debug_group(
 ) -> Completion<JsValue, Types> {
     let pass = downcast::<GpuRenderPassEncoder>(this, ec, "GPURenderPassEncoder")?;
     let undefined = ec.value_undefined();
-    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
-    pass.push_debug_group(label, ec)?;
+    ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    pass.push_debug_group(ec)?;
     Ok(ec.value_undefined())
 }
 fn render_pass_pop_debug_group(
@@ -4329,8 +4327,8 @@ fn render_pass_insert_debug_marker(
 ) -> Completion<JsValue, Types> {
     let pass = downcast::<GpuRenderPassEncoder>(this, ec, "GPURenderPassEncoder")?;
     let undefined = ec.value_undefined();
-    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
-    pass.insert_debug_marker(label, ec)?;
+    ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    pass.insert_debug_marker(ec)?;
     Ok(ec.value_undefined())
 }
 fn render_pass_end(
@@ -4415,10 +4413,6 @@ fn canvas_context_configure(
     let format = texture_format_by_name(&format_name).ok_or_else(|| {
         ec.new_type_error(&format!("{format_name} is not a valid GPUTextureFormat"))
     })?;
-    if !is_supported_canvas_format(format) {
-        return Err(ec.new_type_error(&format!("{format_name} is not a supported canvas format")));
-    }
-    validate_texture_format_required_features(format, device.raw_features(), ec)?;
     let alpha_mode = match member_enum_string(&dict, "alphaMode", "opaque", ec)?.as_str() {
         "opaque" => CanvasAlphaMode::Opaque,
         "premultiplied" => CanvasAlphaMode::Premultiplied,
@@ -4429,22 +4423,19 @@ fn canvas_context_configure(
         Some(v) => TextureUsages::from_bits_truncate(enforce_range_unsigned_long(&v, ec)?),
         None => TextureUsages::RENDER_ATTACHMENT,
     };
-    if usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) {
-        return Err(ec.new_type_error("canvas configuration usage includes TRANSIENT_ATTACHMENT"));
-    }
     let mut view_formats = Vec::new();
     if let Some(vf_value) = dict.get_member("viewFormats", ec)? {
         let names = convert_js_to_sequence(vf_value, ec, |item, ec| ec.to_rust_string(item))?;
         for name in names {
             let format = texture_format_by_name(&name)
                 .ok_or_else(|| ec.new_type_error("invalid viewFormat"))?;
-            validate_texture_format_required_features(format, device.raw_features(), ec)?;
             view_formats.push(format);
         }
     }
     let configuration = CanvasConfiguration {
         label,
         client: device.client,
+        features: device.raw_features(),
         device: device.device,
         next_object: std::rc::Rc::clone(&device.next_object),
         format,
@@ -4783,8 +4774,8 @@ fn bundle_push_debug_group(
 ) -> Completion<JsValue, Types> {
     let encoder = downcast::<GpuRenderBundleEncoder>(this, ec, "GPURenderBundleEncoder")?;
     let undefined = ec.value_undefined();
-    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
-    encoder.push_debug_group(label, ec)?;
+    ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    encoder.push_debug_group(ec)?;
     Ok(ec.value_undefined())
 }
 fn bundle_pop_debug_group(
@@ -4803,8 +4794,8 @@ fn bundle_insert_debug_marker(
 ) -> Completion<JsValue, Types> {
     let encoder = downcast::<GpuRenderBundleEncoder>(this, ec, "GPURenderBundleEncoder")?;
     let undefined = ec.value_undefined();
-    let label = ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
-    encoder.insert_debug_marker(label, ec)?;
+    ec.to_rust_string(args.first().cloned().unwrap_or(undefined))?;
+    encoder.insert_debug_marker(ec)?;
     Ok(ec.value_undefined())
 }
 fn bundle_finish(
@@ -4971,7 +4962,7 @@ impl WebIdlNamespace<Types> for GpuColorWriteNamespace {
 
 pub(crate) fn install_namespaces<E>(engine: &mut E) -> Completion<(), Types>
 where
-    E: js_engine::JsEngine<Types> + ExecutionContext<Types>,
+    E: JsEngine<Types> + ExecutionContext<Types>,
 {
     register_namespace_spec::<Types, GpuBufferUsageNamespace, E>(engine)?;
     register_namespace_spec::<Types, GpuMapModeNamespace, E>(engine)?;

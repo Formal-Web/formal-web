@@ -13,11 +13,12 @@ use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::bind_group::GpuBindGroup;
 use crate::webgpu::buffer::GpuBuffer;
-use crate::webgpu::common::{GpuObjectBase, typed_array_element_byte_size};
 use crate::webgpu::handle::ObjectHandle;
+use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pipeline::GpuRenderPipeline;
 use crate::webgpu::{send_call, trace_create_object};
 use crate::webidl::AllowSharedBufferSource;
+use crate::webidl::buffer_source::typed_array_element_byte_size;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
 pub(crate) type RenderBundleEncoderDescriptor = RenderBundleEncoderDescriptorData;
@@ -125,10 +126,6 @@ impl GpuRenderBundleEncoder {
     ) -> Completion<(), Types> {
         let id = pipeline.handle.id();
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
-        // Step 2 (Device timeline): Let pipelineTargetsLayout be derive render targets layout from pipeline(pipeline.[[descriptor]]).
-        // Step 3 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
-        // Step 4 (Device timeline): Set this.[[pipeline]] to be pipeline.
         // Note: the graphics process checks the encoder has not finished; pipeline
         // compatibility validation runs in the graphics process.
         self.record(ec, RenderOp::SetPipeline(id))
@@ -144,13 +141,9 @@ impl GpuRenderBundleEncoder {
     ) -> Completion<(), Types> {
         let group = group.map(|group| group.handle.id());
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
-        // Step 2 (Device timeline): Let dynamicOffsetCount be 0 if bindGroup is null, or bindGroup.[[layout]].[[dynamicOffsetCount]] if not.
-        // Step 3 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
         // Note: the graphics process checks the encoder has not finished; the
         // index < maxBindGroups and remaining dynamic-offset and binding
         // validation run in the graphics process.
-        // Step 4 (Device timeline): If bindGroup is null:
         self.record(
             ec,
             RenderOp::SetBindGroup {
@@ -172,14 +165,9 @@ impl GpuRenderBundleEncoder {
     ) -> Completion<(), Types> {
         let buffer = buffer.map(|buffer| buffer.handle.id());
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
-        // Step 2 (Device timeline): Let bufferSize be 0 if buffer is null, or buffer.size if not.
-        // Step 3 (Device timeline): If size is missing, set size to max(0, bufferSize - offset).
-        // Step 4 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
         // Note: the graphics process checks the encoder has not finished; the
         // slot < maxVertexBuffers and remaining range and buffer validation
         // run in the graphics process.
-        // Step 5 (Device timeline): If buffer is null:
         self.record(
             ec,
             RenderOp::SetVertexBuffer {
@@ -202,14 +190,6 @@ impl GpuRenderBundleEncoder {
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
-        // Step 2 (Device timeline): If size is missing, set size to max(0, buffer.size - offset).
-        // Step 3 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
-        // Step 4 (Device timeline): Add buffer to [[usage scope]] with usage input.
-        // Step 5 (Device timeline): Set this.[[index_buffer]] to be buffer.
-        // Step 6 (Device timeline): Set this.[[index_format]] to be indexFormat.
-        // Step 7 (Device timeline): Set this.[[index_buffer_offset]] to be offset.
-        // Step 8 (Device timeline): Set this.[[index_buffer_size]] to be size.
         // Note: the graphics process checks the encoder has not finished; index-buffer
         // validation runs in the graphics process.
         self.record(
@@ -233,12 +213,6 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
-        // Step 2 (Device timeline): All of the requirements in the following steps must be met.
-        // Step 2.1 (Device timeline): It must be valid to draw with this.
-        // Step 3 (Device timeline): Increment this.[[drawCount]] by 1.
-        // Step 4 (Device timeline): Let bindingState be a snapshot of this’s current state.
-        // Step 5 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
         // Note: the graphics process checks the encoder has not finished; draw validation and
         // drawCount tracking run in the graphics process.
         self.record(
@@ -263,11 +237,6 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
-        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
-        // Step 3 (Device timeline): Increment this.[[drawCount]] by 1.
-        // Step 4 (Device timeline): Let bindingState be a snapshot of this’s current state.
-        // Step 5 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
         // Note: the graphics process checks the encoder has not finished; draw validation and
         // drawCount tracking run in the graphics process.
         self.record(
@@ -291,12 +260,6 @@ impl GpuRenderBundleEncoder {
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
-        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
-        // Step 3 (Device timeline): Add indirectBuffer to [[usage scope]] with usage input.
-        // Step 4 (Device timeline): Increment this.[[drawCount]] by 1.
-        // Step 5 (Device timeline): Let bindingState be a snapshot of this’s current state.
-        // Step 6 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
         // Note: the graphics process checks the encoder has not finished; indirect-buffer
         // validation and drawCount tracking run in the graphics process.
         self.record(ec, RenderOp::DrawIndirect { buffer, offset })
@@ -311,12 +274,6 @@ impl GpuRenderBundleEncoder {
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
-        // Step 2 (Device timeline): If any of the following conditions are unsatisfied, invalidate this and return.
-        // Step 3 (Device timeline): Add indirectBuffer to [[usage scope]] with usage input.
-        // Step 4 (Device timeline): Increment this.[[drawCount]] by 1.
-        // Step 5 (Device timeline): Let bindingState be a snapshot of this’s current state.
-        // Step 6 (Device timeline): Enqueue a render command on this which issues the subsequent steps on the Queue timeline with renderState when executed.
         // Note: the graphics process checks the encoder has not finished; indirect-buffer
         // validation and drawCount tracking run in the graphics process.
         self.record(ec, RenderOp::DrawIndexedIndirect { buffer, offset })
@@ -325,12 +282,9 @@ impl GpuRenderBundleEncoder {
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-pushdebuggroup>
     pub(crate) fn push_debug_group(
         &self,
-        _label: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
-        // Step 2 (Device timeline): Push groupLabel onto this.[[debug_group_stack]].
         // Note: the stack stores only the nesting depth; labels are not retained.
         self.debug_group(DebugGroupAction::Push, ec)
     }
@@ -341,20 +295,15 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
-        // Step 2 (Device timeline): If any of the following requirements are unmet, invalidate this and return.
-        // Step 3 (Device timeline): Pop an entry off of this.[[debug_group_stack]].
         self.debug_group(DebugGroupAction::Pop, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-insertdebugmarker>
     pub(crate) fn insert_debug_marker(
         &self,
-        _label: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Validate the encoder state of this. If it returns false, return.
         self.debug_group(DebugGroupAction::Insert, ec)
     }
 
@@ -434,13 +383,6 @@ impl GpuRenderBundleEncoder {
     ) -> Completion<GpuRenderBundle, Types> {
         // Step 1 (Content timeline): Let renderBundle be a new GPURenderBundle.
         // Step 2 (Content timeline): Issue the finish steps on the Device timeline of this.[[device]].
-        // Step 1 (Device timeline): Let validationSucceeded be true if all of the following requirements are met, and false otherwise.
-        // Step 2 (Device timeline): Set this.[[state]] to "ended".
-        // Step 3 (Device timeline): If validationSucceeded is false, then: Generate a validation error. Return an invalidated GPURenderBundle.
-        // Step 4 (Device timeline): Set renderBundle.[[command_list]] to this.[[commands]].
-        // Step 5 (Device timeline): Set renderBundle.[[used_bind_groups]] to this.[[used_bind_groups]].
-        // Step 6 (Device timeline): Set renderBundle.[[usage scope]] to this.[[usage scope]].
-        // Step 7 (Device timeline): Set renderBundle.[[drawCount]] to this.[[drawCount]].
         // Note: the device-timeline finish steps run in graphics
         // handle_finish_render_bundle; the script object is traced whether or
         // not validation succeeds.

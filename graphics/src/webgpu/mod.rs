@@ -14,6 +14,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+#[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
+use crate::iosurface::create_iosurface_texture_for_device;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ipc::{IpcSender, IpcSharedRegion, SharedBytes};
 use ipc_messages::content::CanvasId;
@@ -1069,14 +1071,14 @@ fn handle_incoming(
                 },
             );
         }
+        #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
         WebGpuCommand::ReleaseCanvas { canvas_id } => {
-            #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
             for client in clients.values_mut() {
                 client.canvas_surfaces.remove(&canvas_id);
             }
-            #[cfg(any(not(target_os = "macos"), feature = "cpu_readback"))]
-            let _ = canvas_id;
         }
+        #[cfg(not(all(target_os = "macos", not(feature = "cpu_readback"))))]
+        WebGpuCommand::ReleaseCanvas { .. } => {}
         WebGpuCommand::ReleaseClient { client } => {
             info!("[webgpu] release client {client:?}");
             if let Some(mut released) = clients.remove(&client) {
@@ -1633,9 +1635,8 @@ fn handle_call(
         Call::PushErrorScope { device, filter } => handle_push_error_scope(client, device, filter),
         Call::PopErrorScope { device, request } => handle_pop_error_scope(client, device, request),
         Call::DestroyDevice { device } => handle_destroy_device(client, device),
-        Call::MapAsyncEarlyReject { device, buffer } => {
+        Call::MapAsyncEarlyReject { device } => {
             if let Some(state) = device_state(client, device) {
-                let _ = buffer;
                 dispatch_one_error(
                     client,
                     device,
@@ -4404,6 +4405,26 @@ fn build_render_pipeline(
             state.webgpu_features,
         )
     };
+    if let Some(fragment) = &descriptor.fragment {
+        for target in fragment.targets.iter().flatten() {
+            let required = target.format.required_features();
+            if !required.is_empty() && !features.contains(required) {
+                return Err(validation_error(format!(
+                    "fragment target format {:?} requires an unsupported feature",
+                    target.format
+                )));
+            }
+        }
+    }
+    if let Some(depth_stencil) = &descriptor.depth_stencil {
+        let required = depth_stencil.format.required_features();
+        if !required.is_empty() && !features.contains(required) {
+            return Err(validation_error(format!(
+                "depth stencil format {:?} requires an unsupported feature",
+                depth_stencil.format
+            )));
+        }
+    }
     if descriptor.vertex.buffers.len() as u32 > limits.max_vertex_buffers {
         return Err(validation_error(String::from(
             "vertex state exceeds maxVertexBuffers",
@@ -4571,7 +4592,6 @@ fn build_render_pipeline(
         }
         shader_validation::validate_inter_stage(&vertex_reflection, fragment_reflection, &limits)
             .map_err(validation_error)?;
-        let _ = fragment;
     }
 
     let layout_for_wgpu = layout.layout.clone();
@@ -5271,7 +5291,7 @@ fn handle_present(
                     for _ in 0..3 {
                         let texture_id = client.next_presentation_texture_id;
                         client.next_presentation_texture_id += 1;
-                        let Some(created) = crate::iosurface::create_iosurface_texture_for_device(
+                        let Some(created) = create_iosurface_texture_for_device(
                             &device,
                             raw_device.clone(),
                             item.width,
@@ -5424,10 +5444,16 @@ fn handle_present(
                     0..buffer_size,
                     move |result| {
                         if result.is_err() {
-                            let _ = callback_tx.send(BackendEvent::PresentationFailed {
-                                canvas_id,
-                                presentation,
-                            });
+                            if let Err(send_error) =
+                                callback_tx.send(BackendEvent::PresentationFailed {
+                                    canvas_id,
+                                    presentation,
+                                })
+                            {
+                                error!(
+                                    "[webgpu] failed to report presentation failure: {send_error}"
+                                );
+                            }
                             return;
                         }
                         let mut pixels = vec![0u8; row_bytes * height as usize];
@@ -5444,13 +5470,17 @@ fn handle_present(
                             }
                         }
                         callback_buffer.unmap();
-                        let _ = callback_tx.send(BackendEvent::PresentationPixels {
-                            canvas_id,
-                            presentation,
-                            width,
-                            height,
-                            bytes: std::sync::Arc::from(pixels),
-                        });
+                        if let Err(send_error) =
+                            callback_tx.send(BackendEvent::PresentationPixels {
+                                canvas_id,
+                                presentation,
+                                width,
+                                height,
+                                bytes: std::sync::Arc::from(pixels),
+                            })
+                        {
+                            error!("[webgpu] failed to report presentation pixels: {send_error}");
+                        }
                     },
                 );
                 mapped_any = true;
@@ -5734,7 +5764,7 @@ fn handle_command_encoder_action(
                             *valid = false;
                         } else {
                             match &op {
-                                ComputeOp::SetBindGroup { index, group, .. } => {
+                                ComputeOp::SetBindGroup { index, .. } => {
                                     let slot = *index as usize;
                                     if slot >= bind_groups.len() {
                                         bind_groups.resize(slot + 1, UsageScope::default());
@@ -5743,7 +5773,6 @@ fn handle_command_encoder_action(
                                         .as_ref()
                                         .map(|(_, scope)| scope.clone())
                                         .unwrap_or_default();
-                                    let _ = group;
                                     operations.push(op);
                                 }
                                 ComputeOp::Dispatch { .. } | ComputeOp::DispatchIndirect { .. } => {

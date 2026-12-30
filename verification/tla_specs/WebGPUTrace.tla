@@ -23,6 +23,17 @@ modelVars == <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
                acceptedDuplicate, acceptedUnusable, acceptedQueueState,
                stateViolations, scopeViolations, lostViolations>>
 
+vars == <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
+          scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
+          deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues,
+          backendAdapters, adapterState, backendDevices, backendQueues,
+          backendDeviceAdapter, owners, kinds, invalid, lost, dependencies,
+          unavailable, destroyed, commandBuffers, errorScopes,
+          uncapturedPending, completedRequests, lostResolved, usageScopes,
+          usageViolations, acceptedInvalid, acceptedDuplicate,
+          acceptedUnusable, acceptedQueueState, stateViolations,
+          scopeViolations, lostViolations, trace_index>>
+
 Base == INSTANCE WebGPU WITH
     Promises <- {}, Devices <- {}, Objects <- {},
     QueueBound <- 4096, ContentTimelines <- {}
@@ -42,6 +53,10 @@ Step(name) ==
     /\ trace_index' = trace_index + 1
 
 Init == Base!Init /\ trace_index = 1
+
+Done ==
+    /\ trace_index > Len(Trace)
+    /\ UNCHANGED vars
 
 Next ==
     \* Content timeline calls and object creation.
@@ -144,6 +159,8 @@ Next ==
           Base!UsageScopeEntry(Arg(1), Arg(2), Arg(3))
     \/ Step("UsageScopeResult") /\
           Base!UsageScopeResult(Arg(1), Arg(2))
+
+    \/ Done
 
 \* <https://www.w3.org/TR/webgpu/#compatible-usage-list>
 \* "We consider a list U to be a compatible usage list if (and only if) it

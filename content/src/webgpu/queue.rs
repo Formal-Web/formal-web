@@ -13,14 +13,14 @@ use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::buffer::GpuBuffer;
 use crate::webgpu::command_encoder::GpuCommandBuffer;
-use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
+use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::{
     add_pending, send_call, send_call_with_shmem, trace_method_call, trace_promise_call,
     trace_promise_settled,
 };
-use crate::webidl::buffer_source::AllowSharedBufferSource;
+use crate::webidl::buffer_source::{AllowSharedBufferSource, typed_array_element_byte_size};
 use crate::webidl::dom_exception::dom_exception_named_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -55,11 +55,9 @@ impl GpuQueue {
     pub(crate) fn new(
         client: ClientId,
         device: ObjectId,
-        queue: ObjectId,
         next_request: Rc<Cell<usize>>,
         handle: ObjectHandle,
     ) -> Self {
-        let _ = queue;
         Self {
             client,
             device,
@@ -169,7 +167,7 @@ impl GpuQueue {
                 let element_type = ec
                     .typed_array_element_type(typed_array)
                     .unwrap_or(TypedArrayElementType::Uint8);
-                element_type_byte_size(element_type)
+                typed_array_element_byte_size(element_type)
             }
             _ => 1,
         };
@@ -268,22 +266,5 @@ impl GpuQueue {
             },
             shmem,
         )
-    }
-}
-
-fn element_type_byte_size(element_type: TypedArrayElementType) -> u64 {
-    match element_type {
-        TypedArrayElementType::Int8
-        | TypedArrayElementType::Uint8
-        | TypedArrayElementType::Uint8Clamped => 1,
-        TypedArrayElementType::Int16
-        | TypedArrayElementType::Uint16
-        | TypedArrayElementType::Float16 => 2,
-        TypedArrayElementType::Int32
-        | TypedArrayElementType::Uint32
-        | TypedArrayElementType::Float32 => 4,
-        TypedArrayElementType::Float64
-        | TypedArrayElementType::BigInt64
-        | TypedArrayElementType::BigUint64 => 8,
     }
 }

@@ -11,8 +11,8 @@ use wgpu_types::{
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
-use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
+use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::{
     send_call, trace_create_object, trace_method_call, validate_texture_format_required_features,
 };
@@ -253,8 +253,8 @@ impl GpuTexture {
     /// <https://www.w3.org/TR/webgpu/#dom-gputexture-destroy>
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         // Step 1 (Content timeline): Issue the subsequent steps on the device timeline.
-        // Step 1 (Device timeline): Set this.[[destroyed]] to true.
-        // Note: only the first destroy has an effect.
+        // Note: only the first destroy has an effect; the device-timeline step
+        // runs in graphics handle_destroy_texture.
         if self.destroyed.replace(true) {
             return Ok(());
         }

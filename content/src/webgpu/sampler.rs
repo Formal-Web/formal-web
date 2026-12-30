@@ -8,8 +8,8 @@ use wgpu_types::SamplerDescriptor;
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
-use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
+use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::{send_call, trace_create_object};
 
 /// <https://www.w3.org/TR/webgpu/#gpusampler>

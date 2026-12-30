@@ -813,8 +813,6 @@ pub enum Call {
     MapAsyncEarlyReject {
         /// The backend device object id.
         device: ObjectId,
-        /// The backend buffer object id.
-        buffer: ObjectId,
     },
     CreateTexture {
         /// The `device` field.

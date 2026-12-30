@@ -1,44 +1,5 @@
 ------------------------------ MODULE WebGPU -------------------------------
-(***************************************************************************)
-(* A model of the WebGPU timelines and object lifecycle.                  *)
-(*                                                                         *)
-(* Each definition links to the spec algorithm it models. "Step N" is the *)
-(* numbering of that algorithm's list, nested steps as N.M. Quoted words *)
-(* are fragments of the steps. "Note:" marks a place where the model      *)
-(* departs from the spec, with the reason.                                *)
-(*                                                                         *)
-(* STRUCTURE                                                               *)
-(*                                                                         *)
-(* Each timeline has its own queue per timeline instance: one content     *)
-(* timeline queue per global using GPU, one device timeline queue per     *)
-(* device timeline (adapters and devices use their new object id while    *)
-(* the device wrapper does not exist yet), and one queue timeline queue   *)
-(* per GPUQueue. Script calls are enabled by conditions on script objects *)
-(* alone and append a message to the target object's device timeline     *)
-(* queue.                                                                  *)
-(*                                                                         *)
-(* Device timeline: consumes messages from its device timeline queue,     *)
-(* updates the internal objects in owners/kinds/invalid/lost/destroyed/   *)
-(* unavailable/dependencies, and calls into wgpu by appending a job to    *)
-(* the target queue timeline queue.                                        *)
-(*                                                                         *)
-(* Queue timeline (wgpu): the jobs handed to wgpu live in the per-queue   *)
-(* queue timeline queue. When wgpu answers, its completion issues the     *)
-(* resulting steps: steps on the content timeline are appended to the     *)
-(* owning global's content timeline queue, while the device-timeline      *)
-(* continuation runs directly.                                            *)
-(*                                                                         *)
-(* Content timeline: content resolution events consume the global's       *)
-(* content timeline queue in order. Promise resolution (completedRequests *)
-(* and Settle) runs only on the content timeline, including the early     *)
-(* rejections and device-loss steps issued there.                         *)
-(*                                                                         *)
-(* Command-buffer validation captures resource state at submit, and       *)
-(* buffer/texture/query-set state changes are separate device steps as in *)
-(* the code. Descriptor validation, limits, features, shader compilation  *)
-(* and GPU execution are abstracted; an `errored` outcome means the device *)
-(* timeline generated a validation error.                                 *)
-(***************************************************************************)
+(* Models the WebGPU timelines and object lifecycle. *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS Promises, Devices, Objects, QueueBound, ContentTimelines
@@ -598,6 +559,9 @@ PushErrorScopeCall(device, filter, timeline) ==
     /\ ScriptTimelineOf(device) = timeline
     /\ filter \in {"validation", "out-of-memory", "internal"}
     /\ Len(DeviceQueue(device)) < QueueBound
+    /\ Len(StackOf(device))
+         + Len(SelectSeq(DeviceQueue(device), LAMBDA msg : msg.type = "pushErrorScope"))
+         < QueueBound
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("pushErrorScope", device, "none", "none", "none", "none", "none", <<filter>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
@@ -1255,9 +1219,7 @@ LoseDevice(device, reason) ==
 
 
 ---------------------------------------------------------------------------
-\* Queue timeline: wgpu completions. Each completion removes its job from
-\* the per-queue queue timeline queue and issues the resulting content or
-\* device-timeline steps.
+\* Queue timeline: wgpu completions.
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
 \* Step 4 (Device timeline): "Issue the resolution steps on contentTimeline."
@@ -1475,7 +1437,7 @@ AddErrorToScope(stack, kind) ==
     LET matching == {i \in 1..Len(stack) : stack[i].filter = kind}
     IN IF matching = {}
        THEN stack
-       ELSE LET index == CHOOSE i \in matching : \A j \in matching : j <= i
+       ELSE LET index == CHOOSE i \in matching : \A j \in matching : j >= i
             IN [stack EXCEPT ![index].errors = @ \cup {kind}]
 
 \* <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
@@ -1548,6 +1510,16 @@ UsageScopeResult(scopeId, outcome) ==
                    scopeVars, requestVars, lostResolved, violationVars>>
 
 ---------------------------------------------------------------------------
+\* Stutters once every promise has settled and the bounded model has no queued timeline work.
+Done ==
+    /\ \A p \in Promises : p \in Called /\ p \in Settled
+    /\ \A pair \in deviceTimelineQueues : pair[2] = <<>>
+    /\ \A pair \in contentTimelineQueues : pair[2] = <<>>
+    /\ \A pair \in queueTimelineQueues :
+          \A i \in 1..Len(pair[2]) :
+              pair[2][i].type \in {"submit", "writeBuffer", "writeTexture"}
+    /\ \A pair \in uncapturedPending : pair[2] = <<>>
+    /\ UNCHANGED vars
 
 Next ==
     \* Content timeline calls.
@@ -1679,9 +1651,94 @@ Next ==
                              THEN "captured" ELSE "uncaptured"
              IN DispatchError(d, kind, captured)
 
+    \/ Done
+
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Next)
+    /\ \A p \in Promises : WF_vars(MaySettle(p) /\ \E t \in ContentTimelines : Settle(p, t))
+
+\* Reduced action set for the promise-settlement liveness check.
+LivenessNext ==
+    \/ \E p \in Promises, a \in Objects, t \in ContentTimelines :
+          RequestAdapterCall(p, a, t)
+    \/ \E p \in Promises, d \in Devices, t \in ContentTimelines :
+          OnSubmittedWorkDoneCall(p, d, t)
+    \/ \E p \in Promises, d \in Devices, a \in Objects, t \in ContentTimelines :
+          RequestDeviceCall(p, d, a, t)
+    \/ \E p \in Promises, d \in Devices, b \in Objects, t \in ContentTimelines :
+          MapAsyncCall(p, d, b, t) \/ MapAsyncRejectedCall(p, d, b, t)
+    \/ \E p \in Promises, d \in Devices, o \in Objects, t \in ContentTimelines :
+          GetCompilationInfoCall(p, d, o, t)
+          \/ CreateComputePipelineAsyncCall(p, d, o, t)
+          \/ CreateRenderPipelineAsyncCall(p, d, o, t)
+          \/ PopErrorScopeCall(p, d, t)
+    \/ \E o \in Objects, d \in Devices, t \in ContentTimelines,
+         kind \in {"buffer", "texture", "querySet", "shaderModule", "sampler",
+          "textureView", "bindGroup", "bindGroupLayout", "pipelineLayout",
+          "computePipeline", "renderPipeline", "commandBuffer",
+          "renderBundle"} :
+          CreateObject(o, d, kind, t)
+    \/ \E o \in Objects, d \in Devices, t \in ContentTimelines,
+         kind \in {"computePipeline", "renderPipeline"} :
+          ResolveObject(o, d, kind, t)
+    \/ \E r \in Promises, o \in Objects, t \in ContentTimelines :
+          AdapterCreated(r, o, t)
+    \/ \E r \in Promises, d \in Devices, q \in Objects, t \in ContentTimelines :
+          DeviceCreated(r, d, q, t)
+    \/ \E p \in Promises, t \in ContentTimelines :
+          MaySettle(p) /\ Settle(p, t)
+    \/ \E r \in Promises, a \in Objects : RequestAdapterDevice(r, a)
+    \/ \E r \in Promises, a \in Objects, d \in Devices, q \in Objects :
+          RequestDeviceDevice(r, a, d, q)
+    \/ \E r \in Promises, d \in Devices : OnSubmittedWorkDoneDevice(r, d)
+    \/ \E r \in Promises, d \in Devices, m \in Objects :
+          GetCompilationInfoDevice(r, d, m)
+    \/ \E d \in Devices, b \in Objects, errored \in BOOLEAN :
+          /\ (Tainted(d, {b}) \/ ~BufferStateOk(d, b)) /\ d \notin lost => errored
+          /\ errored => d \notin lost
+          /\ MapAsyncDevice(d, b, errored)
+    \/ \E o \in Objects, d \in Devices, deps \in SUBSET Objects,
+         errored \in BOOLEAN :
+          /\ o \notin deps
+          /\ Tainted(d, deps) /\ d \notin lost => errored
+          /\ errored => d \notin lost
+          /\ \E kind \in {"buffer", "texture", "querySet", "bindGroup",
+                           "textureView", "sampler", "shaderModule",
+                           "bindGroupLayout", "pipelineLayout",
+                           "computePipeline", "renderPipeline",
+                           "renderBundle"} :
+               Create(o, d, deps, errored, kind)
+    \/ \E d \in Devices, r \in Promises :
+          LET stack == StackOf(d)
+              isLost == d \in lost
+              top == IF Len(stack) > 0
+                     THEN stack[Len(stack)]
+                     ELSE [filter |-> "none", errors |-> {}]
+              validResults ==
+                IF isLost THEN {"null"}
+                ELSE IF Len(stack) = 0 THEN {"operation-error"}
+                ELSE IF top.errors = {} THEN {"null"}
+                ELSE top.errors
+          IN \E result \in validResults : PopErrorScope(d, result, r)
+    \/ \E r \in Promises, a \in Objects, outcome \in {"adapter", "null"} :
+          AdapterReady(r, a, outcome)
+    \/ \E r \in Promises, d \in Devices, q \in Objects,
+         outcome \in {"created", "operation-error"} :
+          DeviceReady(r, d, q, outcome)
+    \/ \E r \in Promises, d \in Devices,
+         outcome \in {"created", "validation-error", "internal-error", "lost"} :
+          PipelineComplete(r, d, outcome)
+    \/ \E r \in Promises, d \in Devices, b \in Objects,
+         outcome \in {"mapped", "failed", "aborted"} :
+          MapComplete(r, d, b, outcome)
+    \/ \E r \in Promises, d \in Devices : WorkDoneComplete(r, d)
+    \/ \E r \in Promises, d \in Devices : CompilationInfoComplete(r, d)
+    \/ Done
+
+LivenessSpec ==
+    /\ Init /\ [][LivenessNext]_vars
+    /\ WF_vars(LivenessNext)
     /\ \A p \in Promises : WF_vars(MaySettle(p) /\ \E t \in ContentTimelines : Settle(p, t))
 
 ---------------------------------------------------------------------------
@@ -1775,9 +1832,7 @@ LostDeviceGeneratesNoError == lostViolations = {}
 
 \* <https://www.w3.org/TR/webgpu/#asynchrony>
 \* "Returned objects refer to internal objects which are manipulated on a
-\* device timeline." Objects are tracked only after their content-timeline
-\* creation, resources belong to a backend device, and each completed request
-\* names a call.
+\* device timeline."
 TypeOK ==
     /\ unavailable \cap destroyed = {}
     /\ \A o \in unavailable : Owned(o)

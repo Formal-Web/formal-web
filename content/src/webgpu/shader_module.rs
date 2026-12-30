@@ -9,8 +9,8 @@ use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::html::GlobalScope;
 use crate::js::Types;
-use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
+use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::{
     add_pending, send_call, trace_get_compilation_info_call, trace_promise_settled,

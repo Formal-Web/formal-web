@@ -22,11 +22,11 @@ use crate::webgpu::adapter::{GpuAdapterInfo, GpuSupportedFeatures, GpuSupportedL
 use crate::webgpu::bind_group::GpuBindGroup;
 use crate::webgpu::buffer::{BufferShared, GpuBuffer, MapState, unmap_shared};
 use crate::webgpu::command_encoder::GpuCommandEncoder;
-use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::error::{
     GpuDeviceLostInfo, GpuUncapturedErrorEvent, abort_error, create_gpu_error,
 };
 use crate::webgpu::handle::ObjectHandle;
+use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::pipeline::{
     GpuBindGroupLayout, GpuComputePipeline, GpuPipelineLayout, GpuRenderPipeline,
@@ -211,7 +211,6 @@ impl GpuDevice {
         Ok(GpuQueue::new(
             self.client,
             self.device,
-            self.queue,
             Rc::clone(&self.next_request),
             handle,
         ))
@@ -225,7 +224,6 @@ impl GpuDevice {
             unmap_shared(&buffer, ec)?;
         }
         // Step 2: Issue the subsequent steps on the Device timeline of this.
-        // Step 1 (Device timeline): Lose the device(this.[[device]], "destroyed").
         // Note: the backend performs the loss and replies DeviceLost.
         let device = self.handle.id();
         trace_method_call(ec, self.client, "DeviceDestroyCall", vec![device]);
@@ -682,7 +680,9 @@ impl GpuDevice {
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
         // Step 3: Issue the initialization steps on the Device timeline of this.
-        validate_render_pipeline_format_features(&descriptor, self.features, ec)?;
+        // Note: format required-feature validation runs in graphics
+        // build_render_pipeline so a failure rejects this promise with a
+        // GPUPipelineError instead of throwing.
         let request = next_request_id(&self.next_request);
         let pipeline = next_object_id(&self.next_object);
         let label = descriptor.label.clone();

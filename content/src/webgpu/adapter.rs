@@ -455,7 +455,6 @@ impl GpuAdapter {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
         // Step 1: Let contentTimeline be the current Content timeline.
-        let _ = "content timeline";
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
         // Step 3: Let adapter be this.[[adapter]].

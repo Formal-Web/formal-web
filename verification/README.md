@@ -67,6 +67,9 @@ or GPU execution; an `errored` outcome means the device timeline generated a
 validation error. Trace validation reports whether the content and graphics
 processes kept each constraint in the recorded run.
 
+`WebGPULiveness.cfg` checks `PromisesSettle` separately from the safety
+configuration.
+
 For the WebGPU object properties in `#webgpu-objects`, the model covers
 `[[device]]` ownership (`owners`, `scriptDevices`), the device-timeline
 `[[valid]]` flag (`invalid` and the invalidity invariants), content-timeline
@@ -569,6 +572,13 @@ system queue, and the version check that turns a changed or removed
 
 ### Spec file style
 
+- **Deadlock checking stays on.** Never set `CHECK_DEADLOCK FALSE`. A capped
+  model whose terminal state has no enabled action adds a `Done` stutter
+  action guarded by its completed condition (`trace_index > TraceLength`, or
+  `trace_index > Len(Trace)` for a trace consumer without a generated length)
+  and leaves TLC's deadlock check at its default. A state with no successor
+  then means the model or the code under validation is stuck, while the capped
+  terminal state is a valid successor.
 - The spec anchor URLs and `Step N:` comments in the `.tla` files are checked
   by the web-standards skill's `spec.mjs verify`: a quoted phrase is matched as
   a fragment of the rendered step, and a step comment that names another

@@ -440,6 +440,12 @@ after the call that finishes the work. Every object kind created through
 in the table for its client's lifetime must be listed in `flush_pending_releases`
 so it does not leak.
 
+`createRenderPipeline` checks texture-format required features on the content
+timeline and throws a `TypeError`; `createRenderPipelineAsync` has no
+content-timeline format check, so `build_render_pipeline` checks the same format
+features against `webgpu_features` and returns a validation error that rejects
+the promise with a `GPUPipelineError`.
+
 Script-visible adapter and device features and limits are stored separately
 from the internal wgpu device capabilities (`limits.rs`). The internal device
 may enable shadow features the adapter exposes — `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`,

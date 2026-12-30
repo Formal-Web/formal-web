@@ -17,6 +17,7 @@ use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::device::device_by_id;
 use crate::webgpu::send_call;
 use crate::webgpu::texture::GpuTexture;
+use crate::webgpu::{trace_create_object, validate_texture_format_required_features};
 use crate::webidl::dom_exception::invalid_state_error_value;
 
 /// The canvas a ``GPUCanvasContext`` is bound to.
@@ -35,6 +36,8 @@ pub(crate) struct CanvasConfiguration {
     pub label: String,
     /// The WebGPU client that owns the configured device.
     pub client: ClientId,
+    /// The device features required for format validation.
+    pub features: Features,
     /// <https://www.w3.org/TR/webgpu/#dom-gpucanvasconfiguration-device>
     pub device: ObjectId,
     /// The allocator for object ids created for the canvas texture.
@@ -145,18 +148,33 @@ impl GpuCanvasContext {
     ) -> Completion<(), Types> {
         // Step 1: Let device be configuration.device.
         // Step 2: ? Validate texture format required features of configuration.format with device.[[device]].
+        validate_texture_format_required_features(
+            configuration.format,
+            configuration.features,
+            ec,
+        )?;
         // Step 3: ? Validate texture format required features of each element of configuration.viewFormats with device.[[device]].
+        for format in &configuration.view_formats {
+            validate_texture_format_required_features(*format, configuration.features, ec)?;
+        }
         // Step 4: If Supported context formats does not contain configuration.format, throw a TypeError.
+        if !is_supported_canvas_format(configuration.format) {
+            return Err(ec.new_type_error("configuration.format is not a supported canvas format"));
+        }
         // Step 5: If configuration.usage includes the TRANSIENT_ATTACHMENT bit, throw a TypeError.
+        if configuration
+            .usage
+            .contains(TextureUsages::TRANSIENT_ATTACHMENT)
+        {
+            return Err(ec.new_type_error("configuration.usage includes TRANSIENT_ATTACHMENT"));
+        }
         // Step 6: Let descriptor be the GPUTextureDescriptor for the canvas and configuration(this.canvas, configuration).
-        // Note: steps 1-5 run while the binding converts the descriptor and
-        // before this function is called; step 6's descriptor is built on each
-        // get_current_texture() call instead of being stored.
+        // Note: the descriptor is built on each get_current_texture() call
+        // instead of being stored.
         // Step 7: Set this.[[configuration]] to configuration.
         // Step 8: Set this.[[textureDescriptor]] to descriptor.
         // Step 9: Replace the drawing buffer of this.
         // Step 10: Issue the subsequent steps on the Device timeline of device.
-        // Step 1 (Device timeline): If any of the following requirements are unmet, generate a validation error and return.
         // Note: the device-timeline descriptor validation runs in graphics
         // handle_configure_canvas; the remaining texture descriptor validation
         // runs when get_current_texture creates the canvas texture.
@@ -256,6 +274,13 @@ impl GpuCanvasContext {
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(texture_id))
         })?;
+        trace_create_object(
+            ec,
+            configuration.client,
+            texture_id,
+            configuration.device,
+            "texture",
+        );
         let texture_descriptor = TextureDescriptor {
             usage: descriptor.usage
                 | TextureUsages::RENDER_ATTACHMENT
@@ -414,6 +439,6 @@ pub(crate) fn is_supported_canvas_format(format: TextureFormat) -> bool {
 pub(crate) fn present_worker_canvases(
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let _ = take_presentations(ec)?;
+    take_presentations(ec)?;
     Ok(())
 }

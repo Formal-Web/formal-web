@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use js_engine::gc_struct;
 
-use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
+use crate::webgpu::object_base::GpuObjectBase;
 
 /// <https://www.w3.org/TR/webgpu/#gpubindgroup>
 #[gc_struct]

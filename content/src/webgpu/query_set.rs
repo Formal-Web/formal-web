@@ -8,8 +8,8 @@ use wgpu_types::{QuerySetDescriptor, QueryType};
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
-use crate::webgpu::common::GpuObjectBase;
 use crate::webgpu::handle::ObjectHandle;
+use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::{send_call, trace_create_object, trace_method_call};
 
 /// <https://www.w3.org/TR/webgpu/#gpuqueryset>
@@ -72,9 +72,8 @@ impl GpuQuerySet {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-destroy>
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         // Step 1 (Content timeline): Issue the subsequent steps on the device timeline.
-        // Step 1 (Device timeline): Set this.[[destroyed]] to true.
-        // Note: the local mirror is set before the call; the graphics process
-        // destroys the wgpu query set in handle_call.
+        // Note: the local mirror is set before the call; the device-timeline
+        // step runs in graphics handle_call.
         if self.destroyed.replace(true) {
             return Ok(());
         }

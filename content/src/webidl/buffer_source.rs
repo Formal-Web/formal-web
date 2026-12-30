@@ -428,3 +428,20 @@ pub(crate) fn create_uint8_array_from_bytes(
     // Step 6: Return the result of converting jsView into the given type.
     Ok(js_view)
 }
+
+pub(crate) fn typed_array_element_byte_size(element_type: TypedArrayElementType) -> u64 {
+    match element_type {
+        TypedArrayElementType::Int8
+        | TypedArrayElementType::Uint8
+        | TypedArrayElementType::Uint8Clamped => 1,
+        TypedArrayElementType::Int16
+        | TypedArrayElementType::Uint16
+        | TypedArrayElementType::Float16 => 2,
+        TypedArrayElementType::Int32
+        | TypedArrayElementType::Uint32
+        | TypedArrayElementType::Float32 => 4,
+        TypedArrayElementType::Float64
+        | TypedArrayElementType::BigInt64
+        | TypedArrayElementType::BigUint64 => 8,
+    }
+}

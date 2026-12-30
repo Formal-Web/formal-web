@@ -113,9 +113,7 @@ impl Gpu {
         adapter: Option<AdapterReply>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-            return Ok(());
-        };
+        let pending = global_scope.take_webgpu_pending_required(request, ec, "GPU.requestAdapter");
         let WebGpuPending::Adapter {
             adapter: adapter_id,
             next_object,
@@ -124,7 +122,10 @@ impl Gpu {
             ..
         } = pending
         else {
-            return Ok(());
+            panic!(
+                "WebGPU GPU.requestAdapter reply for request {} matched a different pending variant",
+                request.0
+            );
         };
         let gpu = Gpu::from_shared(client, next_object, next_request);
         // Step 1 (Content timeline): If adapter is not null:
@@ -176,6 +177,9 @@ pub(crate) fn gpu(ec: &mut dyn ExecutionContext<Types>) -> Completion<JsValue, T
         let Some(reply_sender) = global_scope.webgpu_reply_sender() else {
             return Err(ec.new_type_error("WebGPU reply channel is unavailable"));
         };
+        let Some(graphics_sender) = global_scope.graphics_sender() else {
+            return Err(ec.new_type_error("WebGPU graphics channel is unavailable"));
+        };
         let gpu = Gpu::new(client);
         let value = create_interface_value::<Types, Gpu>(gpu, ec)?;
         global_scope.set_webgpu_gpu(value.clone(), client, ec);
@@ -183,9 +187,7 @@ pub(crate) fn gpu(ec: &mut dyn ExecutionContext<Types>) -> Completion<JsValue, T
             client,
             reply: reply_sender,
         });
-        if let Some(graphics_sender) = global_scope.graphics_sender()
-            && let Err(send_error) = graphics_sender.send(command)
-        {
+        if let Err(send_error) = graphics_sender.send(command) {
             log::error!("failed to register WebGPU client: {send_error}");
         }
         Ok(value)

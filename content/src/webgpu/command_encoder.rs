@@ -6,16 +6,21 @@ use ipc_messages::webgpu::{
     RenderOp, RenderPassDescriptorData, RenderPassTimestampWritesData,
 };
 use js_engine::gc_struct;
-use js_engine::{Completion, ExecutionContext, TypedArrayElementType};
-use wgpu_types::{Extent3d, IndexFormat, TexelCopyBufferInfo, TexelCopyTextureInfo};
+use js_engine::{Completion, ExecutionContext};
+use wgpu_types::{IndexFormat, TexelCopyBufferInfo};
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
+use crate::webgpu::colors_and_vectors::{
+    GpuColor, GpuExtent3d, validate_gpucolor_shape, validate_gpuextent3d_shape,
+    validate_gpuorigin3d_shape,
+};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pipeline::GpuComputePipeline;
 use crate::webgpu::pipeline::GpuRenderPipeline;
 use crate::webgpu::query_set::GpuQuerySet;
+use crate::webgpu::texture::GpuTexelCopyTextureInfo;
 use crate::webgpu::{bind_group::GpuBindGroup, buffer::GpuBuffer};
 use crate::webgpu::{send_call, trace_create_object};
 use crate::webidl::AllowSharedBufferSource;
@@ -38,6 +43,14 @@ pub(crate) struct ComputePassDescriptor {
     pub(crate) label: String,
     /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepassdescriptor-timestampwrites>
     pub(crate) timestamp_writes: Option<ComputePassTimestampWrites>,
+}
+
+/// <https://www.w3.org/TR/webgpu/#dictdef-gpurenderpassdescriptor>
+pub(crate) struct GpuRenderPassDescriptor {
+    /// The wire descriptor sent to graphics after content-timeline validation.
+    pub(crate) data: RenderPassDescriptorData,
+    /// Each non-null attachment's provided clear value, preserving whether it came from a sequence.
+    pub(crate) color_clear_values: Vec<Option<GpuColor>>,
 }
 
 /// <https://www.w3.org/TR/webgpu/#gpucommandencoder>
@@ -147,27 +160,32 @@ impl GpuCommandEncoder {
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-beginrenderpass>
     pub(crate) fn begin_render_pass(
         &self,
-        descriptor: RenderPassDescriptorData,
+        descriptor: GpuRenderPassDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuRenderPassEncoder, Types> {
         // Step 1 (Content timeline): For each non-null colorAttachment in descriptor.colorAttachments:
         // Step 1.1 (Content timeline): If colorAttachment.clearValue is provided:
-        // Step 1.1.1 (Content timeline): ? validate GPUColor shape(colorAttachment.clearValue).
+        for clear_value in &descriptor.color_clear_values {
+            if let Some(clear_value) = clear_value {
+                // Step 1.1.1 (Content timeline): ? validate GPUColor shape(colorAttachment.clearValue).
+                validate_gpucolor_shape(clear_value, ec)?;
+            }
+        }
         // Step 2 (Content timeline): Let pass be a new GPURenderPassEncoder object.
         // Step 3 (Content timeline): Issue the initialization steps on the Device timeline of this.
-        // Step 4 (Content timeline): Return pass.
         // Note: the attachment, depth/stencil, layout, timestamp and draw-count
         // device-timeline steps run in graphics handle_command_encoder_action.
         let pass = self.next_pass_id();
         let client = self.client;
-        let label = descriptor.label.clone();
+        let label = descriptor.data.label.clone();
         self.send_action(
             CommandEncoderAction::BeginRenderPass {
                 pass,
-                descriptor: Box::new(descriptor),
+                descriptor: Box::new(descriptor.data),
             },
             ec,
         )?;
+        // Step 4 (Content timeline): Return pass.
         Ok(GpuRenderPassEncoder {
             encoder: self.encoder,
             pass,
@@ -183,14 +201,14 @@ impl GpuCommandEncoder {
         source_offset: u64,
         destination: GpuBuffer,
         destination_offset: u64,
-        size: u64,
+        size: Option<u64>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Note: the binding requires all five arguments, so size is always
-        // provided; handle_command_encoder_action validates the encoder state
-        // and enqueues the operation, whose validation and queue-timeline copy
-        // run in the graphics process at handle_finish and submit.
+        // Note: handle_command_encoder_action validates the encoder state and
+        // enqueues the operation; the device-timeline size default, validation
+        // and queue-timeline copy run in the graphics process at handle_finish
+        // and submit.
         let source = source.state.borrow().buffer;
         let destination = destination.state.borrow().buffer;
         self.send_action(
@@ -209,21 +227,23 @@ impl GpuCommandEncoder {
     pub(crate) fn copy_buffer_to_texture(
         &self,
         source: TexelCopyBufferInfo<ObjectId>,
-        destination: TexelCopyTextureInfo<ObjectId>,
-        copy_size: Extent3d,
+        destination: GpuTexelCopyTextureInfo,
+        copy_size: GpuExtent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1 (Content timeline): ? validate GPUOrigin3D shape(destination.origin).
+        validate_gpuorigin3d_shape(&destination.origin, ec)?;
         // Step 2 (Content timeline): ? validate GPUExtent3D shape(copySize).
+        validate_gpuextent3d_shape(&copy_size, ec)?;
         // Step 3 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]]:
-        // Note: the shape checks are not performed here; handle_command_encoder_action validates
-        // the encoder state and enqueues the operation, whose validation and
-        // queue-timeline texel copy run in the graphics process.
+        // Note: handle_command_encoder_action validates the encoder state and
+        // enqueues the operation, whose validation and queue-timeline texel copy
+        // run in the graphics process.
         self.send_action(
             CommandEncoderAction::RecordOp(EncoderOp::CopyBufferToTexture {
                 source,
-                destination,
-                copy_size,
+                destination: destination.to_texel_copy_texture_info(),
+                copy_size: copy_size.to_extent3d(),
             }),
             ec,
         )
@@ -232,22 +252,24 @@ impl GpuCommandEncoder {
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copytexturetobuffer>
     pub(crate) fn copy_texture_to_buffer(
         &self,
-        source: TexelCopyTextureInfo<ObjectId>,
+        source: GpuTexelCopyTextureInfo,
         destination: TexelCopyBufferInfo<ObjectId>,
-        copy_size: Extent3d,
+        copy_size: GpuExtent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1 (Content timeline): ? validate GPUOrigin3D shape(source.origin).
+        validate_gpuorigin3d_shape(&source.origin, ec)?;
         // Step 2 (Content timeline): ? validate GPUExtent3D shape(copySize).
+        validate_gpuextent3d_shape(&copy_size, ec)?;
         // Step 3 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]]:
-        // Note: the shape checks are not performed here; handle_command_encoder_action validates
-        // the encoder state and enqueues the operation, whose validation and
-        // queue-timeline texel copy run in the graphics process.
+        // Note: handle_command_encoder_action validates the encoder state and
+        // enqueues the operation, whose validation and queue-timeline texel copy
+        // run in the graphics process.
         self.send_action(
             CommandEncoderAction::RecordOp(EncoderOp::CopyTextureToBuffer {
-                source,
+                source: source.to_texel_copy_texture_info(),
                 destination,
-                copy_size,
+                copy_size: copy_size.to_extent3d(),
             }),
             ec,
         )
@@ -256,23 +278,26 @@ impl GpuCommandEncoder {
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copytexturetotexture>
     pub(crate) fn copy_texture_to_texture(
         &self,
-        source: TexelCopyTextureInfo<ObjectId>,
-        destination: TexelCopyTextureInfo<ObjectId>,
-        copy_size: Extent3d,
+        source: GpuTexelCopyTextureInfo,
+        destination: GpuTexelCopyTextureInfo,
+        copy_size: GpuExtent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1 (Content timeline): ? validate GPUOrigin3D shape(source.origin).
+        validate_gpuorigin3d_shape(&source.origin, ec)?;
         // Step 2 (Content timeline): ? validate GPUOrigin3D shape(destination.origin).
+        validate_gpuorigin3d_shape(&destination.origin, ec)?;
         // Step 3 (Content timeline): ? validate GPUExtent3D shape(copySize).
+        validate_gpuextent3d_shape(&copy_size, ec)?;
         // Step 4 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]]:
-        // Note: the shape checks are not performed here; handle_command_encoder_action validates
-        // the encoder state and enqueues the operation, whose validation and
-        // queue-timeline texel copy run in the graphics process.
+        // Note: handle_command_encoder_action validates the encoder state and
+        // enqueues the operation, whose validation and queue-timeline texel copy
+        // run in the graphics process.
         self.send_action(
             CommandEncoderAction::RecordOp(EncoderOp::CopyTextureToTexture {
-                source,
-                destination,
-                copy_size,
+                source: source.to_texel_copy_texture_info(),
+                destination: destination.to_texel_copy_texture_info(),
+                copy_size: copy_size.to_extent3d(),
             }),
             ec,
         )
@@ -514,7 +539,7 @@ impl GpuComputePassEncoder {
         let element_size = match &data {
             AllowSharedBufferSource::TypedArray(typed_array) => typed_array_element_byte_size(
                 ec.typed_array_element_type(typed_array)
-                    .unwrap_or(TypedArrayElementType::Uint8),
+                    .expect("typed array has an element type"),
             ),
             _ => 1,
         };
@@ -749,7 +774,7 @@ impl GpuRenderPassEncoder {
         let element_size = match &data {
             AllowSharedBufferSource::TypedArray(typed_array) => typed_array_element_byte_size(
                 ec.typed_array_element_type(typed_array)
-                    .unwrap_or(TypedArrayElementType::Uint8),
+                    .expect("typed array has an element type"),
             ),
             _ => 1,
         };
@@ -984,14 +1009,18 @@ impl GpuRenderPassEncoder {
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-setblendconstant>
     pub(crate) fn set_blend_constant(
         &self,
-        color: [f64; 4],
+        color: GpuColor,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1 (Content timeline): ? validate GPUColor shape(color).
+        validate_gpucolor_shape(&color, ec)?;
         // Step 2 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; the queue-timeline update
         // runs in the graphics process.
-        self.send_op(RenderOp::SetBlendConstant(color), ec)
+        self.send_op(
+            RenderOp::SetBlendConstant([color.r, color.g, color.b, color.a]),
+            ec,
+        )
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-setstencilreference>

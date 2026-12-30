@@ -6,7 +6,7 @@ use ipc_messages::webgpu::{
     RenderBundleEncoderDescriptorData, RenderOp,
 };
 use js_engine::gc_struct;
-use js_engine::{Completion, ExecutionContext, TypedArrayElementType};
+use js_engine::{Completion, ExecutionContext};
 use wgpu_types::IndexFormat;
 
 use crate::js::Types;
@@ -321,7 +321,7 @@ impl GpuRenderBundleEncoder {
         let element_size = match &data {
             AllowSharedBufferSource::TypedArray(typed_array) => typed_array_element_byte_size(
                 ec.typed_array_element_type(typed_array)
-                    .unwrap_or(TypedArrayElementType::Uint8),
+                    .expect("typed array has an element type"),
             ),
             _ => 1,
         };

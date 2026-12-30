@@ -514,9 +514,8 @@ impl GpuAdapter {
         result: Result<Limits, DeviceRequestError>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-            return Ok(());
-        };
+        let pending =
+            global_scope.take_webgpu_pending_required(request, ec, "GPUAdapter.requestDevice");
         let WebGpuPending::Device {
             adapter_reply,
             features,
@@ -528,7 +527,10 @@ impl GpuAdapter {
             ..
         } = pending
         else {
-            return Ok(());
+            panic!(
+                "WebGPU GPUAdapter.requestDevice reply for request {} matched a different pending variant",
+                request.0
+            );
         };
         match result {
             Ok(limits) => {

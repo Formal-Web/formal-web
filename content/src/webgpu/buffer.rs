@@ -8,13 +8,14 @@ use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
 use crate::html::GlobalScope;
 use crate::js::Types;
+use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::error::{abort_error, operation_error};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::{
-    add_pending, send_call, send_call_with_shmem, take_pending, trace_map_async_call,
-    trace_method_call, trace_promise_settled,
+    add_pending, send_call, send_call_with_shmem, trace_map_async_call, trace_method_call,
+    trace_promise_settled,
 };
 use crate::webidl::{create_array_buffer_from_bytes, rejected_promise};
 
@@ -463,21 +464,25 @@ fn reject_pending_map(
     client: ClientId,
     request: RequestId,
 ) -> Completion<(), Types> {
-    let Some(pending) = take_pending(ec, request)? else {
-        return Ok(());
+    let pending = with_global_scope(ec, |global_scope, ec| {
+        Ok(global_scope.take_webgpu_pending_required(request, ec, "GPUBuffer unmap cancellation"))
+    })?;
+    let WebGpuPending::Map {
+        device, resolvers, ..
+    } = pending
+    else {
+        panic!(
+            "WebGPU GPUBuffer unmap cancellation for request {} matched a different pending variant",
+            request.0
+        );
     };
-    let WebGpuPending::Map { resolvers, .. } = &pending else {
-        return Ok(());
-    };
+    with_global_scope(ec, |global_scope, _ec| {
+        global_scope.cancel_webgpu_map(request, device);
+        Ok(())
+    })?;
     trace_promise_settled(ec, client, request);
     let reason = abort_error(ec);
-    if let Err(reject_error) = resolvers.clone().reject(reason, ec) {
-        log::error!(
-            "failed to reject cancelled map promise: {}",
-            reject_error.display()
-        );
-    }
-    Ok(())
+    resolvers.reject(reason, ec).map(|_| ())
 }
 
 impl GpuBuffer {
@@ -488,7 +493,16 @@ impl GpuBuffer {
         result: MapResult,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Step 1 (Content timeline): If this.[[pending_map]] != p:
+        // Note: unmap() removes the pending entry and records a cancellation;
+        // the promise was already rejected with AbortError, so the remaining
+        // steps return.
         let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
+            assert!(
+                global_scope.take_webgpu_cancelled_map(request),
+                "WebGPU GPUBuffer.mapAsync reply for request {} has no pending entry and was not cancelled",
+                request.0
+            );
             return Ok(());
         };
         let WebGpuPending::Map {
@@ -501,15 +515,17 @@ impl GpuBuffer {
             ..
         } = pending
         else {
-            return Ok(());
+            panic!(
+                "WebGPU GPUBuffer.mapAsync reply for request {} matched a different pending variant",
+                request.0
+            );
         };
-        // Step 1 (Content timeline): If this.[[pending_map]] != p:
-        // Note: the map has been cancelled by unmap(), and the promise has
-        // already been rejected, so the remaining steps return.
         let current = { state.borrow().pending_map == Some(request) };
-        if !current {
-            return Ok(());
-        }
+        assert!(
+            current,
+            "WebGPU GPUBuffer.mapAsync reply for request {} arrived after the buffer stopped pending it",
+            request.0
+        );
         let client = state.borrow().client;
         trace_promise_settled(ec, client, request);
         match result {
@@ -540,9 +556,7 @@ impl GpuBuffer {
                         bytes: data,
                     });
                 }
-                if let Err(resolve_error) = resolvers.resolve(ec.value_undefined(), ec) {
-                    log::error!("failed to resolve map promise: {}", resolve_error.display());
-                }
+                resolvers.resolve(ec.value_undefined(), ec)?;
             }
             MapResult::Failed { aborted } => {
                 // Step 2 (Content timeline): Assert p is still pending.
@@ -560,9 +574,7 @@ impl GpuBuffer {
                 } else {
                     operation_error(ec)
                 };
-                if let Err(reject_error) = resolvers.reject(reason, ec) {
-                    log::error!("failed to reject map promise: {}", reject_error.display());
-                }
+                resolvers.reject(reason, ec)?;
             }
         }
         Ok(())

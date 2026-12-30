@@ -250,9 +250,11 @@ impl GpuComputePipeline {
         result: ComputePipelineResult,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-            return Ok(());
-        };
+        let pending = global_scope.take_webgpu_pending_required(
+            request,
+            ec,
+            "GPUDevice.createComputePipelineAsync",
+        );
         let WebGpuPending::ComputePipeline {
             pipeline,
             device,
@@ -262,7 +264,10 @@ impl GpuComputePipeline {
             ..
         } = pending
         else {
-            return Ok(());
+            panic!(
+                "WebGPU createComputePipelineAsync reply for request {} matched a different pending variant",
+                request.0
+            );
         };
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {
@@ -297,9 +302,11 @@ impl GpuRenderPipeline {
         result: ComputePipelineResult,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-            return Ok(());
-        };
+        let pending = global_scope.take_webgpu_pending_required(
+            request,
+            ec,
+            "GPUDevice.createRenderPipelineAsync",
+        );
         let WebGpuPending::RenderPipeline {
             pipeline,
             device,
@@ -309,7 +316,10 @@ impl GpuRenderPipeline {
             ..
         } = pending
         else {
-            return Ok(());
+            panic!(
+                "WebGPU createRenderPipelineAsync reply for request {} matched a different pending variant",
+                request.0
+            );
         };
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {

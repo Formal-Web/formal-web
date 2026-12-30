@@ -443,6 +443,10 @@ pub struct GlobalScope {
     /// Pending WebGPU promise resolvers and captured state.
     webgpu_pending: GcCell<Vec<WebGpuPending>>,
 
+    /// Map requests whose pending entry was cancelled by `unmap`, by device.
+    #[ignore_trace]
+    webgpu_cancelled_maps: Rc<RefCell<Vec<(RequestId, ObjectId)>>>,
+
     /// The GPUDevice platform data created for this realm, by object id.
     webgpu_devices: GcCell<Vec<(usize, GpuDevice)>>,
 
@@ -588,6 +592,7 @@ impl GlobalScope {
             graphics_sender: Rc::new(RefCell::new(None)),
             webgpu_gpu: gc_cell_new(None, ec),
             webgpu_pending: gc_cell_new(Vec::new(), ec),
+            webgpu_cancelled_maps: Rc::new(RefCell::new(Vec::new())),
             webgpu_devices: gc_cell_new(Vec::new(), ec),
             webgpu_client_id: Rc::new(RefCell::new(None)),
             webgpu_reply_sender: Rc::new(RefCell::new(None)),
@@ -2325,6 +2330,43 @@ impl GlobalScope {
                 .position(|entry| entry.request_id() == Some(request))?
         };
         Some(self.webgpu_pending.remove(position, ec))
+    }
+
+    pub(crate) fn take_webgpu_pending_required(
+        &self,
+        request: RequestId,
+        ec: &mut dyn ExecutionContext<Types>,
+        operation: &str,
+    ) -> WebGpuPending {
+        match self.take_webgpu_pending(request, ec) {
+            Some(pending) => pending,
+            None => panic!(
+                "WebGPU {operation} reply for request {} has no pending entry",
+                request.0
+            ),
+        }
+    }
+
+    pub(crate) fn cancel_webgpu_map(&self, request: RequestId, device: ObjectId) {
+        self.webgpu_cancelled_maps
+            .borrow_mut()
+            .push((request, device));
+    }
+
+    pub(crate) fn take_webgpu_cancelled_map(&self, request: RequestId) -> bool {
+        let mut cancelled = self.webgpu_cancelled_maps.borrow_mut();
+        if let Some(position) = cancelled.iter().position(|(id, _)| *id == request) {
+            cancelled.remove(position);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn clear_webgpu_cancelled_maps_for_device(&self, device: ObjectId) {
+        self.webgpu_cancelled_maps
+            .borrow_mut()
+            .retain(|(_, entry_device)| *entry_device != device);
     }
 
     pub(crate) fn take_webgpu_pending_for_device_matching(

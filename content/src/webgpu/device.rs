@@ -21,6 +21,7 @@ use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::adapter::{GpuAdapterInfo, GpuSupportedFeatures, GpuSupportedLimits};
 use crate::webgpu::bind_group::GpuBindGroup;
 use crate::webgpu::buffer::{BufferShared, GpuBuffer, MapState, unmap_shared};
+use crate::webgpu::colors_and_vectors::validate_gpuextent3d_shape;
 use crate::webgpu::command_encoder::GpuCommandEncoder;
 use crate::webgpu::error::{
     GpuDeviceLostInfo, GpuUncapturedErrorEvent, abort_error, create_gpu_error,
@@ -443,11 +444,11 @@ impl GpuDevice {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuTexture, Types> {
         // Step 1: ? validate GPUExtent3D shape(descriptor.size).
+        validate_gpuextent3d_shape(&descriptor.size, ec)?;
         // Step 2: ? Validate texture format required features of descriptor.format with this.[[device]].
+        validate_texture_format_required_features(descriptor.format, self.features, ec)?;
         // Step 3: ? Validate texture format required features of each element of descriptor.viewFormats with this.[[device]].
-        // Note: step 1 is not performed here.
-        validate_texture_format_required_features(descriptor.descriptor.format, self.features, ec)?;
-        for format in &descriptor.descriptor.view_formats {
+        for format in &descriptor.view_formats {
             validate_texture_format_required_features(*format, self.features, ec)?;
         }
         // Step 4: Let t be ! create a new WebGPU object(this, GPUTexture, descriptor).
@@ -465,12 +466,13 @@ impl GpuDevice {
         // Step 12: Set t.usage to descriptor.usage.
         // Step 13: If t.[[device]].[[features]] does not contain "core-features-and-limits": ... Set t.textureBindingViewDimension ...
         // Note: textureBindingViewDimension (step 13) is not modeled.
+        let texture_descriptor = descriptor.to_texture_descriptor();
         let texture = GpuTexture::new(
             self.client,
             self.device,
             Rc::clone(&self.next_object),
             handle,
-            &descriptor.descriptor,
+            &texture_descriptor,
             self.features,
         );
         // Step 14: Issue the initialization steps on the Device timeline of this.
@@ -482,7 +484,7 @@ impl GpuDevice {
             Call::CreateTexture {
                 device: self.device,
                 texture: texture_id,
-                descriptor: descriptor.descriptor,
+                descriptor: texture_descriptor,
             },
         )?;
         // Step 15: Return t.
@@ -820,15 +822,18 @@ impl GpuDevice {
         result: ErrorScopeResult,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-            return Ok(());
-        };
+        let pending =
+            global_scope.take_webgpu_pending_required(request, ec, "GPUDevice.popErrorScope");
         let WebGpuPending::ErrorScope { resolvers, .. } = pending else {
-            return Ok(());
+            panic!(
+                "WebGPU GPUDevice.popErrorScope reply for request {} matched a different pending variant",
+                request.0
+            );
         };
-        if let Some(client) = global_scope.webgpu_client_id() {
-            trace_promise_settled(ec, client, request);
-        }
+        let client = global_scope
+            .webgpu_client_id()
+            .expect("WebGPU popErrorScope reply requires a client id");
+        trace_promise_settled(ec, client, request);
         match result {
             ErrorScopeResult::Error(Some(data)) => {
                 // Step 1 (Content timeline): Resolve promise with error.
@@ -862,30 +867,32 @@ impl GpuDevice {
         // Step 2.1: Resolve device.lost with a new GPUDeviceLostInfo with
         // reason set to reason and
         // message set to an implementation-defined value.
-        if let Some(device_domain) = device_by_id(ec, device)
-            && let Some(resolvers) = device_domain.take_lost_resolvers(ec)
-        {
-            let reason_string = match reason {
-                DeviceLostReason::Destroyed => "destroyed",
-                DeviceLostReason::Unknown => "unknown",
-            };
-            trace_event(
-                ec,
-                device_domain.client,
-                "DeviceLostResolved",
-                vec![
-                    trace_id(device_domain.client, device.0),
-                    String::from(reason_string),
-                ],
-            );
-            let lost_info = GpuDeviceLostInfo::new(String::from(reason_string), message);
-            let lost_value = create_interface_value::<Types, GpuDeviceLostInfo>(lost_info, ec)?;
-            resolvers.resolve(lost_value, ec)?;
-        }
+        let device_domain = device_by_id(ec, device)?
+            .unwrap_or_else(|| panic!("WebGPU DeviceLost reply for unknown device {}", device.0));
+        let resolvers = device_domain
+            .take_lost_resolvers(ec)
+            .expect("WebGPU DeviceLost reply has already settled device.lost");
+        let reason_string = match reason {
+            DeviceLostReason::Destroyed => "destroyed",
+            DeviceLostReason::Unknown => "unknown",
+        };
+        trace_event(
+            ec,
+            device_domain.client,
+            "DeviceLostResolved",
+            vec![
+                trace_id(device_domain.client, device.0),
+                String::from(reason_string),
+            ],
+        );
+        let lost_info = GpuDeviceLostInfo::new(String::from(reason_string), message);
+        let lost_value = create_interface_value::<Types, GpuDeviceLostInfo>(lost_info, ec)?;
+        resolvers.resolve(lost_value, ec)?;
         // Step 3: Complete any outstanding steps that are waiting until device becomes lost.
         // Note: the other operations waiting on a timeline event complete in
         // the graphics process through `listen_for_timeline_event`, which sends
         // their content-timeline replies after this device-lost reply.
+        global_scope.clear_webgpu_cancelled_maps_for_device(device);
         let pending = global_scope.take_webgpu_pending_for_device_matching(device, ec, |pending| {
             matches!(pending, WebGpuPending::Map { .. })
         });
@@ -897,20 +904,24 @@ impl GpuDevice {
                 ..
             } = entry
             else {
-                continue;
+                panic!("WebGPU device-loss pending filter selected a non-map entry");
             };
             let current = {
                 let state = state.borrow();
                 state.pending_map == Some(*request)
             };
-            let resolvers = resolvers.clone();
-            if current {
+            assert!(
+                current,
+                "WebGPU DeviceLost reply found a pending map request whose buffer already cancelled it"
+            );
+            {
                 let mut state = state.borrow_mut();
                 state.pending_map = None;
                 state.map_state = MapState::Unmapped;
                 state.mapping = None;
             }
             let client = state.borrow().client;
+            let resolvers = resolvers.clone();
             trace_promise_settled(ec, client, *request);
             let abort = abort_error(ec);
             resolvers.reject(abort, ec)?;
@@ -959,9 +970,9 @@ impl GpuDevice {
         error: GpuErrorData,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        let Some(device) = device_by_id(ec, device_id) else {
-            return Ok(());
-        };
+        let device = device_by_id(ec, device_id)?.unwrap_or_else(|| {
+            panic!("WebGPU uncaptured error for unknown device {}", device_id.0)
+        });
         device.dispatch_uncaptured_error(error, ec)
     }
 }
@@ -970,12 +981,10 @@ impl GpuDevice {
 pub(crate) fn device_by_id(
     ec: &mut dyn ExecutionContext<Types>,
     device_id: ObjectId,
-) -> Option<GpuDevice> {
+) -> Completion<Option<GpuDevice>, Types> {
     with_global_scope(ec, |global_scope, ec| {
         Ok(global_scope.webgpu_device(device_id, ec))
     })
-    .ok()
-    .flatten()
 }
 
 /// Register a newly created GPUDevice's platform data for reply dispatch.

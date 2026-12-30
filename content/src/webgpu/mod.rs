@@ -2,6 +2,7 @@ pub(crate) mod adapter;
 pub(crate) mod bind_group;
 pub(crate) mod buffer;
 pub(crate) mod canvas;
+pub(crate) mod colors_and_vectors;
 pub(crate) mod command_encoder;
 pub(crate) mod device;
 pub(crate) mod error;
@@ -313,9 +314,9 @@ pub(crate) fn send_call_with_shmem(
     shmem: HashMap<usize, IpcSharedRegion>,
 ) -> Completion<(), Types> {
     with_global_scope(ec, |global_scope, _ec| {
-        let Some(graphics_sender) = global_scope.graphics_sender() else {
-            return Ok(());
-        };
+        let graphics_sender = global_scope
+            .graphics_sender()
+            .expect("WebGPU command requires a graphics sender");
         let command = GraphicsCommand::WebGpu(WebGpuCommand::Call { client, call });
         let result = if shmem.is_empty() {
             graphics_sender.send(command)
@@ -336,15 +337,6 @@ pub(crate) fn add_pending(
     with_global_scope(ec, |global_scope, ec| {
         global_scope.add_webgpu_pending(pending, ec);
         Ok(())
-    })
-}
-
-pub(crate) fn take_pending(
-    ec: &mut dyn ExecutionContext<Types>,
-    request: RequestId,
-) -> Completion<Option<WebGpuPending>, Types> {
-    with_global_scope(ec, |global_scope, ec| {
-        Ok(global_scope.take_webgpu_pending(request, ec))
     })
 }
 
@@ -433,41 +425,43 @@ pub(crate) fn drain_collected(ec: &mut dyn ExecutionContext<Types>) -> Completio
         if collected.is_empty() {
             return Ok(());
         }
-        let Some(client) = global_scope.webgpu_client_id() else {
-            return Ok(());
-        };
-        if let Some(graphics_sender) = global_scope.graphics_sender() {
-            let command = GraphicsCommand::WebGpu(WebGpuCommand::ReleaseObjects {
-                client,
-                objects: collected,
-            });
-            if let Err(send_error) = graphics_sender.send(command) {
-                log::error!("failed to release WebGPU objects: {send_error}");
-            }
+        let client = global_scope
+            .webgpu_client_id()
+            .expect("collected WebGPU objects require a client id");
+        let graphics_sender = global_scope
+            .graphics_sender()
+            .expect("releasing WebGPU objects requires a graphics sender");
+        let command = GraphicsCommand::WebGpu(WebGpuCommand::ReleaseObjects {
+            client,
+            objects: collected,
+        });
+        if let Err(send_error) = graphics_sender.send(command) {
+            log::error!("failed to release WebGPU objects: {send_error}");
         }
         Ok(())
     })
 }
 
 pub(crate) fn flush_if_needed(ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
-    if has_current_canvas_texture(ec) {
+    if has_current_canvas_texture(ec)? {
         return Ok(());
     }
     with_global_scope(ec, |global_scope, _ec| {
         if !global_scope.take_webgpu_needs_flush() {
             return Ok(());
         }
-        let Some(client) = global_scope.webgpu_client_id() else {
-            return Ok(());
-        };
-        if let Some(graphics_sender) = global_scope.graphics_sender() {
-            let command = GraphicsCommand::WebGpu(WebGpuCommand::Call {
-                client,
-                call: Call::Flush,
-            });
-            if let Err(send_error) = graphics_sender.send(command) {
-                log::error!("failed to flush WebGPU work: {send_error}");
-            }
+        let client = global_scope
+            .webgpu_client_id()
+            .expect("WebGPU flush requires a client id");
+        let graphics_sender = global_scope
+            .graphics_sender()
+            .expect("WebGPU flush requires a graphics sender");
+        let command = GraphicsCommand::WebGpu(WebGpuCommand::Call {
+            client,
+            call: Call::Flush,
+        });
+        if let Err(send_error) = graphics_sender.send(command) {
+            log::error!("failed to flush WebGPU work: {send_error}");
         }
         Ok(())
     })

@@ -184,15 +184,21 @@ impl GpuShaderModule {
         messages: Vec<CompilationMessageData>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-            return Ok(());
-        };
+        let pending = global_scope.take_webgpu_pending_required(
+            request,
+            ec,
+            "GPUShaderModule.getCompilationInfo",
+        );
         let WebGpuPending::CompilationInfo { resolvers, .. } = pending else {
-            return Ok(());
+            panic!(
+                "WebGPU GPUShaderModule.getCompilationInfo reply for request {} matched a different pending variant",
+                request.0
+            );
         };
-        if let Some(client) = global_scope.webgpu_client_id() {
-            trace_promise_settled(ec, client, request);
-        }
+        let client = global_scope
+            .webgpu_client_id()
+            .expect("WebGPU getCompilationInfo reply requires a client id");
+        trace_promise_settled(ec, client, request);
         // Step 1 (Content timeline): Let info be a new GPUCompilationInfo.
         // Step 2 (Content timeline): Let messages be a list of any errors, warnings, or informational messages generated during shader module creation for this, or the empty list [] if the device was lost.
         // Step 3 (Content timeline): For each message in messages: ...

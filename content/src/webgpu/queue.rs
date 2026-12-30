@@ -5,17 +5,21 @@ use std::rc::Rc;
 use ipc::IpcSharedRegion;
 use ipc_messages::webgpu::{Call, ClientId, ObjectId, RequestId};
 use js_engine::gc_struct;
-use js_engine::{Completion, ExecutionContext, JsTypes, TypedArrayElementType};
-use wgpu_types::{Extent3d, TexelCopyBufferLayout, TexelCopyTextureInfo};
+use js_engine::{Completion, ExecutionContext, JsTypes};
+use wgpu_types::TexelCopyBufferLayout;
 
 use crate::html::GlobalScope;
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::buffer::GpuBuffer;
+use crate::webgpu::colors_and_vectors::{
+    GpuExtent3d, validate_gpuextent3d_shape, validate_gpuorigin3d_shape,
+};
 use crate::webgpu::command_encoder::GpuCommandBuffer;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pending::WebGpuPending;
+use crate::webgpu::texture::GpuTexelCopyTextureInfo;
 use crate::webgpu::{
     add_pending, send_call, send_call_with_shmem, trace_method_call, trace_promise_call,
     trace_promise_settled,
@@ -138,11 +142,13 @@ impl GpuQueue {
         request: RequestId,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        let Some(pending) = global_scope.take_webgpu_pending(request, ec) else {
-            return Ok(());
-        };
+        let pending =
+            global_scope.take_webgpu_pending_required(request, ec, "GPUQueue.onSubmittedWorkDone");
         let WebGpuPending::WorkDone { resolvers, .. } = pending else {
-            return Ok(());
+            panic!(
+                "WebGPU GPUQueue.onSubmittedWorkDone reply for request {} matched a different pending variant",
+                request.0
+            );
         };
         trace_promise_settled(ec, client, request);
         // Step 1 (Content timeline): Resolve promise.
@@ -166,7 +172,7 @@ impl GpuQueue {
             AllowSharedBufferSource::TypedArray(typed_array) => {
                 let element_type = ec
                     .typed_array_element_type(typed_array)
-                    .unwrap_or(TypedArrayElementType::Uint8);
+                    .expect("typed array has an element type");
                 typed_array_element_byte_size(element_type)
             }
             _ => 1,
@@ -228,14 +234,16 @@ impl GpuQueue {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
     pub(crate) fn write_texture(
         &self,
-        destination: TexelCopyTextureInfo<ObjectId>,
+        destination: GpuTexelCopyTextureInfo,
         data: AllowSharedBufferSource,
         data_layout: TexelCopyBufferLayout,
-        size: Extent3d,
+        size: GpuExtent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Note: steps 1-2 (GPUOrigin3D and GPUExtent3D shape validation) are not
-        // performed here.
+        // Step 1: ? validate GPUOrigin3D shape(destination.origin).
+        validate_gpuorigin3d_shape(&destination.origin, ec)?;
+        // Step 2: ? validate GPUExtent3D shape(size).
+        validate_gpuextent3d_shape(&size, ec)?;
         // Step 3: Let dataBytes be a copy of the bytes held by the buffer source data.
         let contents = data.get_a_copy_of_the_buffer_source(ec)?;
         let offset = data_layout.offset as usize;
@@ -247,6 +255,7 @@ impl GpuQueue {
         let mut shmem = HashMap::new();
         shmem.insert(0usize, IpcSharedRegion::from_bytes(&contents));
         let queue = self.handle.id();
+        let destination = destination.to_texel_copy_texture_info();
         trace_method_call(
             ec,
             self.client,
@@ -262,7 +271,7 @@ impl GpuQueue {
                 data_shmem_key: 0,
                 data_len,
                 layout: data_layout,
-                size,
+                size: size.to_extent3d(),
             },
             shmem,
         )

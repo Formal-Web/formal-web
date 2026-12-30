@@ -516,8 +516,8 @@ pub enum EncoderOp {
         destination: ObjectId,
         /// The destination byte offset.
         destination_offset: u64,
-        /// The byte length of the range.
-        size: u64,
+        /// The byte length of the range, or `None` when omitted.
+        size: Option<u64>,
     },
     CopyBufferToTexture {
         /// The source object id.

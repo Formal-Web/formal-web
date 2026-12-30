@@ -5,12 +5,13 @@ use ipc_messages::webgpu::{Call, ClientId, ObjectId};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
 use wgpu_types::{
-    Extent3d, Features, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureUsages, TextureViewDescriptor,
+    Extent3d, Features, TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension,
+    TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
+use crate::webgpu::colors_and_vectors::{GpuExtent3d, GpuOrigin3d};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::{
@@ -19,8 +20,77 @@ use crate::webgpu::{
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gputexturedescriptor>
 pub(crate) struct GpuTextureDescriptor {
-    /// The converted `GPUTextureDescriptor`.
-    pub(crate) descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
+    /// The label for the texture.
+    pub(crate) label: String,
+    /// The size of the texture, preserving whether it came from a sequence.
+    pub(crate) size: GpuExtent3d,
+    /// The number of mip levels.
+    pub(crate) mip_level_count: u32,
+    /// The sample count.
+    pub(crate) sample_count: u32,
+    /// The texture dimension.
+    pub(crate) dimension: TextureDimension,
+    /// The texture format.
+    pub(crate) format: TextureFormat,
+    /// The allowed usages.
+    pub(crate) usage: TextureUsages,
+    /// The allowed view formats.
+    pub(crate) view_formats: Vec<TextureFormat>,
+}
+
+impl GpuTextureDescriptor {
+    pub(crate) fn to_texture_descriptor(&self) -> TextureDescriptor<String, Vec<TextureFormat>> {
+        TextureDescriptor {
+            label: self.label.clone(),
+            size: self.size.to_extent3d(),
+            mip_level_count: self.mip_level_count,
+            sample_count: self.sample_count,
+            dimension: self.dimension,
+            format: self.format,
+            usage: self.usage,
+            view_formats: self.view_formats.clone(),
+        }
+    }
+}
+
+/// <https://www.w3.org/TR/webgpu/#gputexelcopytextureinfo>
+pub(crate) struct GpuTexelCopyTextureInfo {
+    /// The texture object id.
+    pub(crate) texture: ObjectId,
+    /// The mip level.
+    pub(crate) mip_level: u32,
+    /// The origin, preserving whether it came from a sequence.
+    pub(crate) origin: GpuOrigin3d,
+    /// The texture aspect.
+    pub(crate) aspect: TextureAspect,
+}
+
+impl GpuTexelCopyTextureInfo {
+    pub(crate) fn to_texel_copy_texture_info(&self) -> TexelCopyTextureInfo<ObjectId> {
+        TexelCopyTextureInfo {
+            texture: self.texture,
+            mip_level: self.mip_level,
+            origin: self.origin.to_origin3d(),
+            aspect: self.aspect,
+        }
+    }
+}
+
+/// <https://www.w3.org/TR/webgpu/#abstract-opdef-validate-swizzle-string>
+pub(crate) fn validate_swizzle_string(
+    swizzle: &str,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    // Step 1: If swizzle does not match the [ECMAScript] regexp ^[rgba01]{4}$:
+    if swizzle.len() != 4
+        || !swizzle
+            .bytes()
+            .all(|character| matches!(character, b'r' | b'g' | b'b' | b'a' | b'0' | b'1'))
+    {
+        // Step 1.1: Throw a TypeError.
+        return Err(ec.new_type_error("invalid swizzle"));
+    }
+    Ok(())
 }
 
 /// <https://www.w3.org/TR/webgpu/#gputextureview>
@@ -181,13 +251,11 @@ impl GpuTexture {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuTextureView, Types> {
         // Step 1: ? Validate texture format required features of descriptor.format with this.[[device]].
-        // Step 2: ? Validate swizzle string of descriptor.swizzle.
-        // Note: step 2's syntax validation runs in the binding; the device
-        // timeline checks whatever the swizzle requires of the device in
-        // graphics handle_create_texture_view.
         if let Some(format) = descriptor.format {
             validate_texture_format_required_features(format, self.features, ec)?;
         }
+        // Step 2: ? Validate swizzle string of descriptor.swizzle.
+        validate_swizzle_string(&swizzle, ec)?;
         // Step 3: Let view be ! create a new WebGPU object(this, GPUTextureView, descriptor).
         let view_id = ObjectId(self.next_object.get());
         self.next_object.set(view_id.0 + 1);

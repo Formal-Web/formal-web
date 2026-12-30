@@ -14,7 +14,6 @@ use wgpu_types::{
 use crate::html::{GlobalScopeKind, HTMLElement, OffscreenCanvas, canvas_dimensions_from_element};
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
-use crate::webgpu::device::device_by_id;
 use crate::webgpu::send_call;
 use crate::webgpu::texture::GpuTexture;
 use crate::webgpu::{trace_create_object, validate_texture_format_required_features};
@@ -300,16 +299,13 @@ impl GpuCanvasContext {
                 alpha_mode: configuration.alpha_mode,
             },
         )?;
-        let device_features = device_by_id(ec, configuration.device)
-            .map(|device| device.raw_features())
-            .unwrap_or_else(Features::empty);
         let texture = GpuTexture::new(
             configuration.client,
             configuration.device,
             Rc::clone(&configuration.next_object),
             handle,
             &descriptor,
-            device_features,
+            configuration.features,
         );
         {
             let mut state = self.state.borrow_mut();
@@ -394,10 +390,13 @@ pub(crate) fn take_presentations(
                 },
             )
             .collect();
-        if !presentations.is_empty()
-            && let Some(client) = global_scope.webgpu_client_id()
-            && let Some(graphics_sender) = global_scope.graphics_sender()
-        {
+        if !presentations.is_empty() {
+            let client = global_scope
+                .webgpu_client_id()
+                .expect("WebGPU canvas presentation requires a client id");
+            let graphics_sender = global_scope
+                .graphics_sender()
+                .expect("WebGPU canvas presentation requires a graphics sender");
             let command = GraphicsCommand::WebGpu(WebGpuCommand::Call {
                 client,
                 call: Call::Present { presentations },
@@ -414,14 +413,15 @@ pub(crate) fn take_presentations(
     })
 }
 
-pub(crate) fn has_current_canvas_texture(ec: &mut dyn ExecutionContext<Types>) -> bool {
+pub(crate) fn has_current_canvas_texture(
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<bool, Types> {
     with_global_scope(ec, |global_scope, _ec| {
         Ok(global_scope
             .webgpu_canvas_states()
             .into_iter()
             .any(|state| state.borrow().current_texture.is_some()))
     })
-    .unwrap_or(false)
 }
 
 /// Whether a configuration descriptor is for a supported canvas format.

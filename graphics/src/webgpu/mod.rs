@@ -3808,60 +3808,149 @@ fn handle_create_texture(
         client.objects.insert(texture_id, Resource::Invalid);
         return;
     };
-    let (device, limits) = {
+    let (device, limits, features, lost) = {
         let state = state.borrow();
-        (state.device.clone(), state.webgpu_limits.clone())
+        (
+            state.device.clone(),
+            state.webgpu_limits.clone(),
+            state.webgpu_features,
+            state.lost,
+        )
     };
     let usage_bits = descriptor.usage.bits();
-    let invalid_usage = usage_bits == 0
-        || usage_bits & !0x3f != 0
-        || (usage_bits & 0x20 != 0 && usage_bits != (0x20 | 0x10));
+    let usage = descriptor.usage;
     let size = descriptor.size;
-    let invalid_size = match descriptor.dimension {
-        wgpu::TextureDimension::D1 => {
-            size.width > limits.max_texture_dimension_1d
-                || size.height != 1
-                || size.depth_or_array_layers != 1
-        }
-        wgpu::TextureDimension::D2 => {
-            size.width > limits.max_texture_dimension_2d
-                || size.height > limits.max_texture_dimension_2d
-                || size.depth_or_array_layers > limits.max_texture_array_layers
-        }
-        wgpu::TextureDimension::D3 => {
-            size.width > limits.max_texture_dimension_3d
-                || size.height > limits.max_texture_dimension_3d
-                || size.depth_or_array_layers > limits.max_texture_dimension_3d
+    let dimension = descriptor.dimension;
+    let format = descriptor.format;
+    let format_features = format.guaranteed_format_features(features);
+    let allowed_usages = format_features.allowed_usages;
+    let invalid_usage_bits = usage_bits == 0 || usage_bits & !0x3f != 0;
+    let mut validation_message = if lost {
+        Some(String::from("device is lost"))
+    } else if invalid_usage_bits {
+        Some(String::from("texture usage is invalid"))
+    } else if !allowed_usages.contains(usage) {
+        Some(String::from("texture usage is not supported by the format"))
+    } else if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
+        Some(String::from("texture size must be greater than zero"))
+    } else if descriptor.mip_level_count == 0 {
+        Some(String::from(
+            "texture mipLevelCount must be greater than zero",
+        ))
+    } else if descriptor.sample_count != 1 && descriptor.sample_count != 4 {
+        Some(String::from("texture sampleCount must be 1 or 4"))
+    } else {
+        match dimension {
+            wgpu::TextureDimension::D1 => {
+                if size.width > limits.max_texture_dimension_1d
+                    || size.height != 1
+                    || size.depth_or_array_layers != 1
+                    || descriptor.sample_count != 1
+                    || format.is_compressed()
+                    || format.is_depth_stencil_format()
+                {
+                    Some(String::from("1d texture descriptor is invalid"))
+                } else {
+                    None
+                }
+            }
+            wgpu::TextureDimension::D2 => {
+                if size.width > limits.max_texture_dimension_2d
+                    || size.height > limits.max_texture_dimension_2d
+                    || size.depth_or_array_layers > limits.max_texture_array_layers
+                {
+                    Some(String::from("texture size exceeds device limits"))
+                } else {
+                    None
+                }
+            }
+            wgpu::TextureDimension::D3 => {
+                if size.width > limits.max_texture_dimension_3d
+                    || size.height > limits.max_texture_dimension_3d
+                    || size.depth_or_array_layers > limits.max_texture_dimension_3d
+                    || descriptor.sample_count != 1
+                {
+                    Some(String::from("3d texture descriptor is invalid"))
+                } else {
+                    None
+                }
+            }
         }
     };
+    if validation_message.is_none() && descriptor.sample_count > 1 {
+        if descriptor.mip_level_count != 1
+            || size.depth_or_array_layers != 1
+            || usage.contains(wgpu::TextureUsages::STORAGE_BINDING)
+            || !usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            || !format_features.flags.sample_count_supported(4)
+        {
+            validation_message = Some(String::from("multisampled texture descriptor is invalid"));
+        }
+    }
+    if validation_message.is_none() {
+        let max_mip_dimension = match dimension {
+            wgpu::TextureDimension::D1 => 1,
+            wgpu::TextureDimension::D2 => size.width.max(size.height),
+            wgpu::TextureDimension::D3 => {
+                size.width.max(size.height).max(size.depth_or_array_layers)
+            }
+        };
+        let max_mip_levels = u32::BITS - max_mip_dimension.leading_zeros();
+        if descriptor.mip_level_count > max_mip_levels {
+            validation_message = Some(String::from("texture mipLevelCount exceeds maximum"));
+        }
+    }
+    if validation_message.is_none() && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+        if dimension == wgpu::TextureDimension::D1 {
+            validation_message = Some(String::from("1d texture cannot be a render attachment"));
+        } else if !allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+            validation_message = Some(String::from("texture format is not renderable"));
+        }
+    }
+    if validation_message.is_none() && usage.contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT) {
+        if usage
+            != wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
+            || !descriptor.view_formats.is_empty()
+            || dimension != wgpu::TextureDimension::D2
+            || descriptor.mip_level_count != 1
+            || size.depth_or_array_layers != 1
+        {
+            validation_message = Some(String::from(
+                "TRANSIENT_ATTACHMENT texture descriptor is invalid",
+            ));
+        }
+    }
+    if validation_message.is_none() && format.is_compressed() {
+        let (block_width, block_height) = format.block_dimensions();
+        if !size.width.is_multiple_of(block_width) || !size.height.is_multiple_of(block_height) {
+            validation_message = Some(String::from("compressed texture size is not block aligned"));
+        }
+    }
+    if validation_message.is_none() {
+        for view_format in &descriptor.view_formats {
+            let compatible = *view_format == format
+                || view_format.remove_srgb_suffix() == format.remove_srgb_suffix();
+            if !compatible {
+                validation_message = Some(String::from(
+                    "texture view format is not compatible with the format",
+                ));
+                break;
+            }
+        }
+    }
     // Step 1 (Device timeline): If any of the following conditions are unsatisfied generate a validation error, invalidate t and return.
     // Step 2 (Device timeline): Set t.[[viewFormats]] to descriptor.viewFormats.
     // Step 3 (Device timeline): Create a device allocation for t where each block has an equivalent texel representation to a block with a bit representation of zero. If the allocation fails without side-effects, generate an out-of-memory error, invalidate t, and return.
-    // Note: this handler checks the usage and size requirements; the
-    // remaining GPUTextureDescriptor validation is delegated to wgpu, whose
-    // validation and out-of-memory errors surface through the device error
-    // handler.
-    if invalid_usage {
+    // Note: this handler validates GPUTextureDescriptor; the allocation is
+    // created by wgpu.
+    if let Some(message) = validation_message {
         dispatch_one_error(
             client,
             device_id,
             &state,
             GpuErrorData {
                 kind: GpuErrorKind::Validation,
-                message: String::from("texture usage is invalid"),
-            },
-        );
-        client.objects.insert(texture_id, Resource::Invalid);
-        return;
-    }
-    if invalid_size {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("texture size exceeds device limits"),
+                message,
             },
         );
         client.objects.insert(texture_id, Resource::Invalid);
@@ -3872,9 +3961,9 @@ fn handle_create_texture(
         size,
         mip_level_count: descriptor.mip_level_count,
         sample_count: descriptor.sample_count,
-        dimension: descriptor.dimension,
-        format: descriptor.format,
-        usage: descriptor.usage,
+        dimension,
+        format,
+        usage,
         view_formats: &descriptor.view_formats,
     });
     client.objects.insert(
@@ -4171,6 +4260,42 @@ fn handle_create_bind_group_layout(
         );
         client.objects.insert(layout_id, Resource::Invalid);
         return;
+    }
+    let features = state.borrow().webgpu_features;
+    for entry in &descriptor.entries {
+        if let BindingType::StorageTexture { access, format, .. } = entry.entry.ty {
+            let format_features = format.guaranteed_format_features(features);
+            let supported = format_features
+                .allowed_usages
+                .contains(TextureUsages::STORAGE_BINDING)
+                && match access {
+                    wgpu::StorageTextureAccess::WriteOnly => format_features
+                        .flags
+                        .contains(TextureFormatFeatureFlags::STORAGE_WRITE_ONLY),
+                    wgpu::StorageTextureAccess::ReadOnly => format_features
+                        .flags
+                        .contains(TextureFormatFeatureFlags::STORAGE_READ_ONLY),
+                    wgpu::StorageTextureAccess::ReadWrite => format_features
+                        .flags
+                        .contains(TextureFormatFeatureFlags::STORAGE_READ_WRITE),
+                    _ => false,
+                };
+            if !supported {
+                dispatch_one_error(
+                    client,
+                    device_id,
+                    &state,
+                    GpuErrorData {
+                        kind: GpuErrorKind::Validation,
+                        message: String::from(
+                            "storage texture format does not support the requested access",
+                        ),
+                    },
+                );
+                client.objects.insert(layout_id, Resource::Invalid);
+                return;
+            }
+        }
     }
     let entries: Vec<BindGroupLayoutEntry> =
         descriptor.entries.iter().map(|entry| entry.entry).collect();
@@ -6523,22 +6648,34 @@ fn handle_finish(
                 destination_offset,
                 size,
             } => {
-                let source_buffer = match client.objects.get(&source) {
-                    Some(Resource::Buffer(buffer_resource)) => {
-                        Some((buffer_resource.buffer.clone(), buffer_resource.size))
+                let source_resource = match client.objects.get(&source) {
+                    Some(Resource::Buffer(buffer_resource))
+                        if buffer_resource.device == device_id =>
+                    {
+                        Some((
+                            buffer_resource.buffer.clone(),
+                            buffer_resource.size,
+                            buffer_resource.usage,
+                        ))
                     }
                     _ => None,
                 };
-                let destination_buffer = match client.objects.get(&destination) {
-                    Some(Resource::Buffer(buffer_resource)) => {
-                        Some((buffer_resource.buffer.clone(), buffer_resource.size))
+                let destination_resource = match client.objects.get(&destination) {
+                    Some(Resource::Buffer(buffer_resource))
+                        if buffer_resource.device == device_id =>
+                    {
+                        Some((
+                            buffer_resource.buffer.clone(),
+                            buffer_resource.size,
+                            buffer_resource.usage,
+                        ))
                     }
                     _ => None,
                 };
                 let (
-                    Some((source_buffer, source_size)),
-                    Some((destination_buffer, destination_size)),
-                ) = (source_buffer, destination_buffer)
+                    Some((source_buffer, source_size, source_usage)),
+                    Some((destination_buffer, destination_size, destination_usage)),
+                ) = (source_resource, destination_resource)
                 else {
                     dispatch_one_error(
                         client,
@@ -6551,7 +6688,10 @@ fn handle_finish(
                     );
                     continue;
                 };
-                let valid = source_offset.is_multiple_of(4)
+                let size = size.unwrap_or_else(|| source_size.saturating_sub(source_offset));
+                let valid = source_usage.contains(wgpu::BufferUsages::COPY_SRC)
+                    && destination_usage.contains(wgpu::BufferUsages::COPY_DST)
+                    && source_offset.is_multiple_of(4)
                     && destination_offset.is_multiple_of(4)
                     && size.is_multiple_of(4)
                     && source_offset

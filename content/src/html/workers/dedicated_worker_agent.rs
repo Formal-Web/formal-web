@@ -519,6 +519,33 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
 }
 
 impl DedicatedWorkerAgentState {
+    fn queue_webgpu_reply(&mut self, reply: WebGpuReply) -> Result<(), String> {
+        let ec = self.settings.ec();
+        match reply {
+            WebGpuReply::GlobalTaskForDevice { device, steps, .. } => {
+                crate::webgpu::queue_a_global_task_for_gpudevice(ec, device, steps).map_err(
+                    |error| {
+                        format!(
+                            "worker {} failed to queue WebGPU global task for device {}: {}",
+                            self.worker_id,
+                            device.0,
+                            ec.to_rust_string(error).unwrap_or_default()
+                        )
+                    },
+                )
+            }
+            WebGpuReply::ContentTimeline { client, steps } => {
+                crate::webgpu::queue_content_timeline_steps(ec, client, steps).map_err(|error| {
+                    format!(
+                        "worker {} failed to queue WebGPU content timeline steps: {}",
+                        self.worker_id,
+                        ec.to_rust_string(error).unwrap_or_default()
+                    )
+                })
+            }
+        }
+    }
+
     /// Whether the worker's closing flag is set (close-a-worker, terminate-a
     /// -worker step 1): the event loop exits once it is.
     fn closing_flag(&mut self) -> bool {
@@ -974,12 +1001,12 @@ impl DedicatedWorkerAgentState {
                     )
                 })
             }
-            Task::RunWebGpuReply { reply } => {
+            Task::RunWebGpuContentTimeline { steps, .. } => {
                 if self.closing_flag() {
                     return Ok(());
                 }
                 let ec = self.settings.ec();
-                crate::webgpu::run_content_timeline_steps(ec, reply).map_err(|error| {
+                crate::webgpu::run_content_timeline_steps(ec, steps).map_err(|error| {
                     format!(
                         "WebGPU content timeline steps failed: {}",
                         ec.to_rust_string(error).unwrap_or_default()
@@ -1430,10 +1457,10 @@ fn run_worker_event_loop(
                 error!("worker {} inbox event error: {error}", state.worker_id);
             }
         } else if arm == webgpu_arm {
-            if let Ok(incoming) = operation.recv(&webgpu_reply_rx) {
-                state.task_queue.queue_a_task(Task::RunWebGpuReply {
-                    reply: incoming.payload,
-                });
+            if let Ok(incoming) = operation.recv(&webgpu_reply_rx)
+                && let Err(error) = state.queue_webgpu_reply(incoming.payload)
+            {
+                error!("worker {} WebGPU reply error: {error}", state.worker_id);
             }
         } else if arm == timer_arm && operation.recv(&timer_expiry).is_ok() {
             state.run_steps_after_a_timeout();

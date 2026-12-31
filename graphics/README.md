@@ -395,6 +395,16 @@ Device timeline; it is not a Queue timeline step. Each device-timeline handler
 and asynchronous continuation method carries its WebGPU spec anchor and the
 steps of the algorithm it implements.
 
+Messages back to content use `WebGpuReply::GlobalTaskForDevice` for every
+operation on a `GPUDevice`: content runs
+<https://www.w3.org/TR/webgpu/#abstract-opdef-queue-a-global-task-for-gpudevice>
+to queue the steps as a global task on the WebGPU task source with the global
+object that was used to create the device. Only `GPU.requestAdapter` and
+`GPUAdapter.requestDevice` replies use `WebGpuReply::ContentTimeline`, because
+their steps run on the content timeline captured at call time, before a device
+exists. A new reply from an operation on a `GPUDevice` names its device so it
+is delivered through `queue_global_task_for_gpudevice`.
+
 All wgpu device polling — the shared graphics device and every WebGPU
 device — runs on the one `formal-web:gpu-poll` thread. The WebGPU thread
 schedules a poll by sending the device and any presentation completion back

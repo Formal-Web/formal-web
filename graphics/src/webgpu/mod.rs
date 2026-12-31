@@ -152,6 +152,8 @@ enum BackendEvent {
     Map {
         /// The WebGPU client this entry belongs to.
         client: ClientId,
+        /// The backend device object id.
+        device: ObjectId,
         /// The backend buffer.
         buffer: ObjectId,
         /// The request id.
@@ -406,6 +408,11 @@ impl ContentTimeline {
         self.steps_sender().queue_content_timeline_steps(steps);
     }
 
+    fn queue_global_task_for_gpudevice(&self, device: ObjectId, steps: ContentTimelineSteps) {
+        self.steps_sender()
+            .queue_global_task_for_gpudevice(device, steps);
+    }
+
     fn steps_sender(&self) -> ContentTimelineStepsSender {
         ContentTimelineStepsSender {
             client: self.client,
@@ -424,11 +431,21 @@ struct ContentTimelineStepsSender {
 
 impl ContentTimelineStepsSender {
     fn queue_content_timeline_steps(&self, steps: ContentTimelineSteps) {
-        if let Err(send_error) = self.reply.send(WebGpuReply {
+        if let Err(send_error) = self.reply.send(WebGpuReply::ContentTimeline {
             client: self.client,
             steps,
         }) {
             error!("[webgpu] failed to send content timeline steps: {send_error}");
+        }
+    }
+
+    fn queue_global_task_for_gpudevice(&self, device: ObjectId, steps: ContentTimelineSteps) {
+        if let Err(send_error) = self.reply.send(WebGpuReply::GlobalTaskForDevice {
+            client: self.client,
+            device,
+            steps,
+        }) {
+            error!("[webgpu] failed to queue WebGPU global task for device: {send_error}");
         }
     }
 }
@@ -1223,12 +1240,13 @@ fn handle_backend_event(
     match event {
         BackendEvent::Map {
             client,
+            device,
             buffer,
             request,
             success,
         } => {
             if let Some(content_timeline) = clients.get_mut(&client) {
-                content_timeline.handle_map_callback(buffer, request, success);
+                content_timeline.handle_map_callback(device, buffer, request, success);
             }
         }
         BackendEvent::DeviceLost {
@@ -1683,9 +1701,11 @@ fn handle_call(
             module,
             descriptor,
         } => handle_create_shader_module(client, device, module, descriptor),
-        DeviceTimeline::GetCompilationInfoSynchronizationSteps { module, request } => {
-            handle_get_compilation_info(event_tx, future_pool, client, module, request)
-        }
+        DeviceTimeline::GetCompilationInfoSynchronizationSteps {
+            device,
+            module,
+            request,
+        } => handle_get_compilation_info(event_tx, future_pool, client, device, module, request),
         DeviceTimeline::CreateComputePipelineInitialisationSteps {
             device,
             pipeline,
@@ -2565,17 +2585,23 @@ fn handle_map_async(
     // GPUBuffer.mapAsync (device-timeline steps 1-4); the content timeline
     // steps run in content/src/webgpu/buffer.rs.
     let Some(state) = device_state(client, device_id) else {
-        client.queue_content_timeline_steps(ContentTimelineSteps::Map {
-            request,
-            result: MapResult::Failed { aborted: false },
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::Map {
+                request,
+                result: MapResult::Failed { aborted: false },
+            },
+        );
         return;
     };
     if state.borrow().lost {
-        client.queue_content_timeline_steps(ContentTimelineSteps::Map {
-            request,
-            result: MapResult::Failed { aborted: true },
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::Map {
+                request,
+                result: MapResult::Failed { aborted: true },
+            },
+        );
         return;
     }
     if !matches!(client.objects.get(&buffer_id), Some(Resource::Buffer(_))) {
@@ -2588,10 +2614,13 @@ fn handle_map_async(
                 message: String::from("buffer is invalid"),
             },
         );
-        client.queue_content_timeline_steps(ContentTimelineSteps::Map {
-            request,
-            result: MapResult::Failed { aborted: false },
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::Map {
+                request,
+                result: MapResult::Failed { aborted: false },
+            },
+        );
         return;
     }
     flush_device(&state);
@@ -2603,10 +2632,13 @@ fn handle_map_async(
             buffer_resource.destroyed,
         ),
         _ => {
-            client.queue_content_timeline_steps(ContentTimelineSteps::Map {
-                request,
-                result: MapResult::Failed { aborted: false },
-            });
+            client.queue_global_task_for_gpudevice(
+                device_id,
+                ContentTimelineSteps::Map {
+                    request,
+                    result: MapResult::Failed { aborted: false },
+                },
+            );
             return;
         }
     };
@@ -2648,10 +2680,13 @@ fn handle_map_async(
                 message,
             },
         );
-        client.queue_content_timeline_steps(ContentTimelineSteps::Map {
-            request,
-            result: MapResult::Failed { aborted: false },
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::Map {
+                request,
+                result: MapResult::Failed { aborted: false },
+            },
+        );
         return;
     }
     // Step 4 (Device timeline): Set this.[[internal state]] to "unavailable".
@@ -2672,12 +2707,14 @@ fn handle_map_async(
     // BackendEvent::Map to handle_map_callback.
     let callback_tx = event_tx.clone();
     let callback_client = client.client;
+    let callback_device = device_id;
     let callback_buffer = buffer_id;
     buffer_handle
         .slice(offset..offset + size)
         .map_async(map_mode, move |result| {
             if let Err(send_error) = callback_tx.send(BackendEvent::Map {
                 client: callback_client,
+                device: callback_device,
                 buffer: callback_buffer,
                 request,
                 success: result.is_ok(),
@@ -2690,21 +2727,33 @@ fn handle_map_async(
 
 impl ContentTimeline {
     /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
-    fn handle_map_callback(&mut self, buffer_id: ObjectId, request: RequestId, success: bool) {
+    fn handle_map_callback(
+        &mut self,
+        device_id: ObjectId,
+        buffer_id: ObjectId,
+        request: RequestId,
+        success: bool,
+    ) {
         // Note: This is the asynchronous continuation of Device timeline step 5 of GPUBuffer.mapAsync; it runs on the Device timeline, not the Queue timeline. The map success and map failure content timeline steps run in content from the issued steps.
         let Some(Resource::Buffer(buffer_resource)) = self.objects.get(&buffer_id) else {
-            self.queue_content_timeline_steps(ContentTimelineSteps::Map {
-                request,
-                result: MapResult::Failed { aborted: true },
-            });
+            self.queue_global_task_for_gpudevice(
+                device_id,
+                ContentTimelineSteps::Map {
+                    request,
+                    result: MapResult::Failed { aborted: true },
+                },
+            );
             return;
         };
         let device_id = buffer_resource.device;
         let Some(state) = device_state(self, device_id) else {
-            self.queue_content_timeline_steps(ContentTimelineSteps::Map {
-                request,
-                result: MapResult::Failed { aborted: true },
-            });
+            self.queue_global_task_for_gpudevice(
+                device_id,
+                ContentTimelineSteps::Map {
+                    request,
+                    result: MapResult::Failed { aborted: true },
+                },
+            );
             return;
         };
         if state.borrow().lost {
@@ -2733,10 +2782,13 @@ impl ContentTimeline {
                     String::from("aborted"),
                 ],
             );
-            self.queue_content_timeline_steps(ContentTimelineSteps::Map {
-                request,
-                result: MapResult::Failed { aborted: true },
-            });
+            self.queue_global_task_for_gpudevice(
+                device_id,
+                ContentTimelineSteps::Map {
+                    request,
+                    result: MapResult::Failed { aborted: true },
+                },
+            );
             return;
         }
         if !success {
@@ -2761,10 +2813,13 @@ impl ContentTimeline {
                     String::from("failed"),
                 ],
             );
-            self.queue_content_timeline_steps(ContentTimelineSteps::Map {
-                request,
-                result: MapResult::Failed { aborted: false },
-            });
+            self.queue_global_task_for_gpudevice(
+                device_id,
+                ContentTimelineSteps::Map {
+                    request,
+                    result: MapResult::Failed { aborted: false },
+                },
+            );
             return;
         }
         let bytes = if map_mode == Some(MapMode::Read) {
@@ -2806,10 +2861,13 @@ impl ContentTimeline {
                             String::from("failed"),
                         ],
                     );
-                    self.queue_content_timeline_steps(ContentTimelineSteps::Map {
-                        request,
-                        result: MapResult::Failed { aborted: false },
-                    });
+                    self.queue_global_task_for_gpudevice(
+                        device_id,
+                        ContentTimelineSteps::Map {
+                            request,
+                            result: MapResult::Failed { aborted: false },
+                        },
+                    );
                     return;
                 }
             }
@@ -2829,10 +2887,13 @@ impl ContentTimeline {
                 String::from("mapped"),
             ],
         );
-        self.queue_content_timeline_steps(ContentTimelineSteps::Map {
-            request,
-            result: MapResult::Mapped { bytes },
-        });
+        self.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::Map {
+                request,
+                result: MapResult::Mapped { bytes },
+            },
+        );
     }
 }
 
@@ -3089,23 +3150,29 @@ fn handle_get_compilation_info(
     event_tx: &Sender<BackendEvent>,
     future_pool: &FuturePool,
     client: &mut ContentTimeline,
+    device_id: ObjectId,
     module_id: ObjectId,
     request: RequestId,
 ) {
     let Some(Resource::ShaderModule(module_resource)) = client.objects.get(&module_id) else {
-        client.queue_content_timeline_steps(ContentTimelineSteps::CompilationInfo {
-            request,
-            messages: Vec::new(),
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::CompilationInfo {
+                request,
+                messages: Vec::new(),
+            },
+        );
         return;
     };
-    let device_id = module_resource.device;
     let source = module_resource.source.clone();
     let Some(state) = device_state(client, device_id) else {
-        client.queue_content_timeline_steps(ContentTimelineSteps::CompilationInfo {
-            request,
-            messages: Vec::new(),
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::CompilationInfo {
+                request,
+                messages: Vec::new(),
+            },
+        );
         return;
     };
     trace_event(
@@ -3182,10 +3249,10 @@ fn handle_get_compilation_info(
                 TimelineEventOutcome::DeviceLost => Vec::new(),
                 _ => unreachable!("compilation info listener received another timeline event"),
             };
-            steps_sender.queue_content_timeline_steps(ContentTimelineSteps::CompilationInfo {
-                request,
-                messages,
-            });
+            steps_sender.queue_global_task_for_gpudevice(
+                device_id,
+                ContentTimelineSteps::CompilationInfo { request, messages },
+            );
         }),
     );
 }
@@ -3450,10 +3517,13 @@ fn handle_create_compute_pipeline_async(
     descriptor: ComputePipelineDescriptor,
 ) {
     let Some(state) = device_state(client, device_id) else {
-        client.queue_content_timeline_steps(ContentTimelineSteps::ComputePipeline {
-            request,
-            result: ComputePipelineResult::Lost,
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::ComputePipeline {
+                request,
+                result: ComputePipelineResult::Lost,
+            },
+        );
         client.objects.insert(pipeline_id, Resource::Invalid);
         return;
     };
@@ -3522,7 +3592,10 @@ fn handle_create_compute_pipeline_async(
         ],
     );
     client.error_generated.set(errored);
-    client.queue_content_timeline_steps(ContentTimelineSteps::ComputePipeline { request, result });
+    client.queue_global_task_for_gpudevice(
+        device_id,
+        ContentTimelineSteps::ComputePipeline { request, result },
+    );
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinebase-getbindgrouplayout>
@@ -4939,10 +5012,13 @@ fn handle_create_render_pipeline_async(
     descriptor: Box<RenderPipelineDescriptor>,
 ) {
     let Some(state) = device_state(client, device_id) else {
-        client.queue_content_timeline_steps(ContentTimelineSteps::RenderPipeline {
-            request,
-            result: RenderPipelineResult::Lost,
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::RenderPipeline {
+                request,
+                result: RenderPipelineResult::Lost,
+            },
+        );
         client.objects.insert(pipeline_id, Resource::Invalid);
         return;
     };
@@ -5032,7 +5108,10 @@ fn handle_create_render_pipeline_async(
         ],
     );
     client.error_generated.set(errored);
-    client.queue_content_timeline_steps(ContentTimelineSteps::RenderPipeline { request, result });
+    client.queue_global_task_for_gpudevice(
+        device_id,
+        ContentTimelineSteps::RenderPipeline { request, result },
+    );
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createqueryset>
@@ -8071,7 +8150,10 @@ fn handle_on_submitted_work_done(
                 | TimelineEventOutcome::DeviceLost => {}
                 _ => unreachable!("work done listener received another timeline event"),
             }
-            steps_sender.queue_content_timeline_steps(ContentTimelineSteps::WorkDone { request });
+            steps_sender.queue_global_task_for_gpudevice(
+                device_id,
+                ContentTimelineSteps::WorkDone { request },
+            );
         }),
     );
     if !state.borrow().lost {
@@ -8114,10 +8196,13 @@ fn handle_pop_error_scope(client: &mut ContentTimeline, device_id: ObjectId, req
                 trace::request_id(client.client, request),
             ],
         );
-        client.queue_content_timeline_steps(ContentTimelineSteps::ErrorScope {
-            request,
-            result: ErrorScopeResult::OperationError,
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::ErrorScope {
+                request,
+                result: ErrorScopeResult::OperationError,
+            },
+        );
         return;
     };
     flush_device(&state);
@@ -8134,10 +8219,13 @@ fn handle_pop_error_scope(client: &mut ContentTimeline, device_id: ObjectId, req
                 trace::request_id(client.client, request),
             ],
         );
-        client.queue_content_timeline_steps(ContentTimelineSteps::ErrorScope {
-            request,
-            result: ErrorScopeResult::Error(None),
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::ErrorScope {
+                request,
+                result: ErrorScopeResult::Error(None),
+            },
+        );
         return;
     }
     // Step 2 (Device timeline): If any of the following requirements are unmet: this.[[errorScopeStack]].size must be > 0. Then issue the following steps on contentTimeline and return:
@@ -8154,10 +8242,13 @@ fn handle_pop_error_scope(client: &mut ContentTimeline, device_id: ObjectId, req
                 trace::request_id(client.client, request),
             ],
         );
-        client.queue_content_timeline_steps(ContentTimelineSteps::ErrorScope {
-            request,
-            result: ErrorScopeResult::OperationError,
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::ErrorScope {
+                request,
+                result: ErrorScopeResult::OperationError,
+            },
+        );
         return;
     };
     // Step 4 (Device timeline): Let error be any one of the items in scope.[[errors]], or null if there are none.
@@ -8179,10 +8270,13 @@ fn handle_pop_error_scope(client: &mut ContentTimeline, device_id: ObjectId, req
             trace::request_id(client.client, request),
         ],
     );
-    client.queue_content_timeline_steps(ContentTimelineSteps::ErrorScope {
-        request,
-        result: ErrorScopeResult::Error(error),
-    });
+    client.queue_global_task_for_gpudevice(
+        device_id,
+        ContentTimelineSteps::ErrorScope {
+            request,
+            result: ErrorScopeResult::Error(error),
+        },
+    );
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-destroy>
@@ -8231,11 +8325,14 @@ impl ContentTimeline {
         // Step 2 (Device timeline): Issue the following steps on the content timeline of device.[[content device]]:
         // Step 2.1 (Content timeline): Resolve device.lost with a new GPUDeviceLostInfo with reason set to reason and message set to an implementation-defined value.
         // Note: content resolves device.lost from this DeviceLost reply.
-        self.queue_content_timeline_steps(ContentTimelineSteps::DeviceLost {
-            device: device_id,
-            reason,
-            message,
-        });
+        self.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::DeviceLost {
+                device: device_id,
+                reason,
+                message,
+            },
+        );
         // Step 3 (Device timeline): Complete any outstanding steps that are waiting until device becomes lost.
         // Note: each pending timeline-event listener issues its steps with the
         // device-lost outcome, in registration order.
@@ -8367,10 +8464,13 @@ fn dispatch_one_error(
         ],
     );
     if !captured {
-        client.queue_content_timeline_steps(ContentTimelineSteps::UncapturedError {
-            device: device_id,
-            error,
-        });
+        client.queue_global_task_for_gpudevice(
+            device_id,
+            ContentTimelineSteps::UncapturedError {
+                device: device_id,
+                error,
+            },
+        );
     }
 }
 

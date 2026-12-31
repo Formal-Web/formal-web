@@ -25,11 +25,13 @@ use std::rc::Rc;
 use ipc::IpcSharedRegion;
 use ipc_messages::graphics::GraphicsCommand;
 use ipc_messages::webgpu::{
-    ClientId, ContentTimelineSteps, DeviceTimeline, ObjectId, RequestId, WebGpuCommand, WebGpuReply,
+    ClientId, ContentTimelineSteps, DeviceTimeline, ObjectId, RequestId, WebGpuCommand,
 };
 use js_engine::{Completion, ExecutionContext};
 use wgpu_types::{Features, TextureFormat};
 
+use crate::html::GlobalScope;
+use crate::html::event_loop::Task;
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::adapter::GpuAdapter;
@@ -122,14 +124,77 @@ pub(crate) fn add_pending(
     })
 }
 
-/// Run the content-timeline steps carried by a WebGPU reply.
+fn queue_webgpu_task(global_scope: &GlobalScope, task: Task) -> Result<(), String> {
+    global_scope.task_sources()?.task_queue().queue_a_task(task);
+    Ok(())
+}
+
+/// <https://www.w3.org/TR/webgpu/#abstract-opdef-queue-a-global-task-for-gpudevice>
+pub(crate) fn queue_a_global_task_for_gpudevice(
+    ec: &mut dyn ExecutionContext<Types>,
+    device: ObjectId,
+    steps: ContentTimelineSteps,
+) -> Completion<(), Types> {
+    // Step 1: Queue a global task on the WebGPU task source, with the global object that was used to create device, and the steps steps.
+    // Note: The caller runs in the realm of the global object that was used
+    // to create device, and the task is queued on that realm's event loop; the
+    // TaskQueue shares one channel across task sources, so the WebGPU task
+    // source is the variant queued here.
+    with_global_scope(ec, |global_scope, ec| {
+        assert!(
+            global_scope.webgpu_device(device, ec).is_some(),
+            "WebGPU device {} is not registered in its creation global object",
+            device.0
+        );
+        let client = global_scope
+            .webgpu_client_id()
+            .expect("WebGPU device's global object has a client id");
+        queue_webgpu_task(
+            global_scope,
+            Task::RunWebGpuContentTimeline {
+                client,
+                device: Some(device),
+                steps,
+            },
+        )
+        .map_err(|error| ec.new_type_error(&error))
+    })
+}
+
+/// Queue content timeline steps of a graphics reply on the realm that captured
+/// the content timeline for GPU.requestAdapter or GPUAdapter.requestDevice.
+pub(crate) fn queue_content_timeline_steps(
+    ec: &mut dyn ExecutionContext<Types>,
+    client: ClientId,
+    steps: ContentTimelineSteps,
+) -> Completion<(), Types> {
+    with_global_scope(ec, |global_scope, ec| {
+        assert_eq!(
+            global_scope.webgpu_client_id(),
+            Some(client),
+            "WebGPU content timeline steps target a different client"
+        );
+        queue_webgpu_task(
+            global_scope,
+            Task::RunWebGpuContentTimeline {
+                client,
+                device: None,
+                steps,
+            },
+        )
+        .map_err(|error| ec.new_type_error(&error))
+    })
+}
+
+/// Run a WebGPU content-timeline task's steps in the task's realm.
 pub(crate) fn run_content_timeline_steps(
     ec: &mut dyn ExecutionContext<Types>,
-    reply: WebGpuReply,
+    steps: ContentTimelineSteps,
 ) -> Completion<(), Types> {
-    let client = reply.client;
-    let steps = reply.steps;
     with_global_scope(ec, |global_scope, ec| {
+        let client = global_scope
+            .webgpu_client_id()
+            .expect("WebGPU content timeline steps require a client id");
         match steps {
             ContentTimelineSteps::Adapter { request, adapter } => {
                 Gpu::resolve_request_adapter(

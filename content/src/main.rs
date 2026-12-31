@@ -121,7 +121,7 @@ use ipc_messages::media::{
 };
 use ipc_messages::network::Request as NetworkRequest;
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
-use ipc_messages::webgpu::WebGpuReply;
+use ipc_messages::webgpu::{ClientId, ContentTimelineSteps, ObjectId, WebGpuReply};
 use log::{debug, error, info, warn};
 use std::{
     cell::{Cell, RefCell},
@@ -6173,7 +6173,11 @@ impl ContentProcess {
             Task::RunFileReader { document_id, task } => {
                 self.run_file_reader_task(document_id, task)
             }
-            Task::RunWebGpuReply { reply } => self.run_webgpu_reply_task(reply),
+            Task::RunWebGpuContentTimeline {
+                client,
+                device,
+                steps,
+            } => self.run_webgpu_content_timeline_task(client, device, steps),
         };
 
         #[cfg(all(boa_backend, feature = "wasm"))]
@@ -6203,27 +6207,97 @@ impl ContentProcess {
         Ok(())
     }
 
-    fn run_webgpu_reply_task(&mut self, reply: WebGpuReply) -> Result<(), String> {
+    fn run_webgpu_content_timeline_task(
+        &mut self,
+        client: ClientId,
+        device: Option<ObjectId>,
+        steps: ContentTimelineSteps,
+    ) -> Result<(), String> {
+        let Some(document_id) = self.webgpu_document(client, device) else {
+            return Ok(());
+        };
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return Ok(());
+        };
+        let ec = content_document.settings.ec();
+        crate::webgpu::run_content_timeline_steps(ec, steps).map_err(|error| {
+            format!(
+                "WebGPU content timeline steps failed: {}",
+                ec.to_rust_string(error).unwrap_or_default()
+            )
+        })
+    }
+
+    fn queue_webgpu_reply(&mut self, reply: WebGpuReply) -> Result<(), String> {
+        match reply {
+            WebGpuReply::GlobalTaskForDevice {
+                client,
+                device,
+                steps,
+            } => {
+                let Some(document_id) = self.webgpu_document(client, Some(device)) else {
+                    return Ok(());
+                };
+                let Some(content_document) = self.documents.get_mut(&document_id) else {
+                    return Ok(());
+                };
+                let ec = content_document.settings.ec();
+                crate::webgpu::queue_a_global_task_for_gpudevice(ec, device, steps).map_err(
+                    |error| {
+                        format!(
+                            "failed to queue WebGPU global task for device {}: {}",
+                            device.0,
+                            ec.to_rust_string(error).unwrap_or_default()
+                        )
+                    },
+                )
+            }
+            WebGpuReply::ContentTimeline { client, steps } => {
+                let Some(document_id) = self.webgpu_document(client, None) else {
+                    return Ok(());
+                };
+                let Some(content_document) = self.documents.get_mut(&document_id) else {
+                    return Ok(());
+                };
+                let ec = content_document.settings.ec();
+                crate::webgpu::queue_content_timeline_steps(ec, client, steps).map_err(|error| {
+                    format!(
+                        "failed to queue WebGPU content timeline steps: {}",
+                        ec.to_rust_string(error).unwrap_or_default()
+                    )
+                })
+            }
+        }
+    }
+
+    fn webgpu_document(
+        &mut self,
+        client: ClientId,
+        device: Option<ObjectId>,
+    ) -> Option<DocumentId> {
         let document_ids: Vec<DocumentId> = self.documents.keys().copied().collect();
         for document_id in document_ids {
             let Some(content_document) = self.documents.get_mut(&document_id) else {
                 continue;
             };
             let ec = content_document.settings.ec();
-            let matches = with_global_scope(ec, |global_scope, _ec| {
-                Ok(global_scope.webgpu_client_id() == Some(reply.client))
-            })
-            .unwrap_or(false);
-            if matches {
-                return crate::webgpu::run_content_timeline_steps(ec, reply).map_err(|error| {
-                    format!(
-                        "WebGPU content timeline steps failed: {}",
-                        ec.to_rust_string(error).unwrap_or_default()
-                    )
-                });
+            let matches = with_global_scope(ec, |global_scope, ec| {
+                Ok(global_scope.webgpu_client_id() == Some(client)
+                    && match device {
+                        Some(device) => global_scope.webgpu_device(device, ec).is_some(),
+                        None => true,
+                    })
+            });
+            match matches {
+                Ok(true) => return Some(document_id),
+                Ok(false) => {}
+                Err(error) => error!(
+                    "failed to inspect WebGPU client on document {document_id:?}: {}",
+                    ec.to_rust_string(error).unwrap_or_default()
+                ),
             }
         }
-        Ok(())
+        None
     }
 
     fn drain_webgpu_after_task(&mut self) {
@@ -7223,9 +7297,9 @@ fn run_content_message_loop(
                 } else if arm == webgpu_reply_arm {
                     match operation.recv(&process.webgpu_reply_rx) {
                         Ok(incoming) => {
-                            process.task_queue.queue_a_task(Task::RunWebGpuReply {
-                                reply: incoming.payload,
-                            });
+                            if let Err(error) = process.queue_webgpu_reply(incoming.payload) {
+                                error!("WebGPU reply error: {error}");
+                            }
                         }
                         Err(_) => return Ok(()),
                     }

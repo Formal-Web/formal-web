@@ -721,6 +721,8 @@ pub enum DeviceTimeline {
         descriptor: ShaderModuleDescriptor,
     },
     GetCompilationInfoSynchronizationSteps {
+        /// The `device` field.
+        device: ObjectId,
         /// The `module` field.
         module: ObjectId,
         /// The request id this message answers.
@@ -1094,13 +1096,29 @@ pub enum ContentTimelineSteps {
     },
 }
 
-/// A WebGPU reply from the graphics process to a content client.
+/// A WebGPU message from the graphics process to a content client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WebGpuReply {
-    /// The client this reply belongs to.
-    pub client: ClientId,
-    /// The content timeline steps.
-    pub steps: ContentTimelineSteps,
+pub enum WebGpuReply {
+    /// A global task for a GPUDevice: the graphics process issues content
+    /// timeline steps from an operation on `device`.
+    /// <https://www.w3.org/TR/webgpu/#abstract-opdef-queue-a-global-task-for-gpudevice>
+    GlobalTaskForDevice {
+        /// The WebGPU client whose global object was used to create `device`.
+        client: ClientId,
+        /// The device the task is queued for.
+        device: ObjectId,
+        /// The content timeline steps the task runs.
+        steps: ContentTimelineSteps,
+    },
+    /// Content timeline steps issued on the content timeline captured by
+    /// `GPU.requestAdapter` or `GPUAdapter.requestDevice`, before any device
+    /// exists.
+    ContentTimeline {
+        /// The WebGPU client whose content timeline captured the steps.
+        client: ClientId,
+        /// The content timeline steps.
+        steps: ContentTimelineSteps,
+    },
 }
 
 /// Map a WebGPU feature name to the wgpu feature bit.

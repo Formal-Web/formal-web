@@ -179,6 +179,7 @@ impl GpuShaderModule {
             ec,
             self.client,
             DeviceTimeline::GetCompilationInfoSynchronizationSteps {
+                device: self.device,
                 module: self.handle.id(),
                 request,
             },

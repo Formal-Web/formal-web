@@ -2,19 +2,20 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::webgpu::{
-    Call, ClientId, ComputePipelineResult, GpuErrorData, GpuErrorKind, ObjectId, RequestId,
+    ClientId, ComputePipelineResult, DeviceTimeline, GpuErrorData, GpuErrorKind, ObjectId,
+    RequestId,
 };
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::html::GlobalScope;
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::error::GpuPipelineError;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{send_call, trace_create_object, trace_promise_settled, trace_resolve_object};
+use crate::webgpu::{send_call, trace_client, trace_id};
 use crate::webidl::bindings::create_interface_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -136,11 +137,21 @@ impl GpuRenderPipeline {
         // Step 2: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-3 run in graphics
         // handle_get_bind_group_layout.
-        trace_create_object(ec, self.client, layout, self.device, "bindGroupLayout");
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "CreateObject",
+            vec![
+                trace_id(self.client, layout.0),
+                trace_id(self.client, self.device.0),
+                String::from("bindGroupLayout"),
+                trace_client(self.client),
+            ],
+        );
         send_call(
             ec,
             self.client,
-            Call::GetBindGroupLayout {
+            DeviceTimeline::GetBindGroupLayoutInitialisationSteps {
                 device: self.device,
                 pipeline: self.handle.id(),
                 layout,
@@ -210,11 +221,21 @@ impl GpuComputePipeline {
         // Step 2: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-3 run in graphics
         // handle_get_bind_group_layout.
-        trace_create_object(ec, self.client, layout, self.device, "bindGroupLayout");
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "CreateObject",
+            vec![
+                trace_id(self.client, layout.0),
+                trace_id(self.client, self.device.0),
+                String::from("bindGroupLayout"),
+                trace_client(self.client),
+            ],
+        );
         send_call(
             ec,
             self.client,
-            Call::GetBindGroupLayout {
+            DeviceTimeline::GetBindGroupLayoutInitialisationSteps {
                 device: self.device,
                 pipeline: self.handle.id(),
                 layout,
@@ -269,6 +290,7 @@ impl GpuComputePipeline {
                 request.0
             );
         };
+        // Note: These are the content timeline steps issued by the subsequent Device timeline steps that step 3 of GPUDevice.createComputePipelineAsync listens for; the call-time content timeline steps ran in create_compute_pipeline_async.
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {
                 // Step 1.1.1: Resolve promise with pipeline.
@@ -277,15 +299,29 @@ impl GpuComputePipeline {
                 })?;
                 let domain = GpuComputePipeline::new(client, device, next_object, handle, label);
                 let object = create_interface_value::<Types, GpuComputePipeline>(domain, ec)?;
-                trace_resolve_object(ec, client, pipeline, device, "computePipeline");
-                trace_promise_settled(ec, client, request);
+                log_tla_event(
+                    ec,
+                    "WebGPU",
+                    "ResolveObject",
+                    vec![
+                        trace_id(client, pipeline.0),
+                        trace_id(client, device.0),
+                        String::from("computePipeline"),
+                        trace_client(client),
+                    ],
+                );
                 resolvers.resolve(object, ec).map(|_| ())
             }
             ComputePipelineResult::ValidationError(error) => {
-                trace_promise_settled(ec, client, request);
                 // Step 2.1: Reject promise with a GPUPipelineError with reason "internal".
                 // Step 3.1: Reject promise with a GPUPipelineError with reason "validation".
                 // Note: the error kind selects the reason in pipeline_error_from_data.
+                log_tla_event(
+                    ec,
+                    "WebGPU",
+                    "Settle",
+                    vec![trace_id(client, request.0), trace_client(client)],
+                );
                 let object = pipeline_error_from_data(error, ec)?;
                 resolvers.reject(object, ec).map(|_| ())
             }
@@ -321,6 +357,7 @@ impl GpuRenderPipeline {
                 request.0
             );
         };
+        // Note: These are the content timeline steps issued by the subsequent Device timeline steps that step 3 of GPUDevice.createRenderPipelineAsync listens for; the call-time content timeline steps ran in create_render_pipeline_async.
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {
                 // Step 1.1.1: Resolve promise with pipeline.
@@ -329,15 +366,29 @@ impl GpuRenderPipeline {
                 })?;
                 let domain = GpuRenderPipeline::new(client, device, next_object, handle, label);
                 let object = create_interface_value::<Types, GpuRenderPipeline>(domain, ec)?;
-                trace_resolve_object(ec, client, pipeline, device, "renderPipeline");
-                trace_promise_settled(ec, client, request);
+                log_tla_event(
+                    ec,
+                    "WebGPU",
+                    "ResolveObject",
+                    vec![
+                        trace_id(client, pipeline.0),
+                        trace_id(client, device.0),
+                        String::from("renderPipeline"),
+                        trace_client(client),
+                    ],
+                );
                 resolvers.resolve(object, ec).map(|_| ())
             }
             ComputePipelineResult::ValidationError(error) => {
-                trace_promise_settled(ec, client, request);
                 // Step 2.1: Reject promise with a GPUPipelineError with reason "internal".
                 // Step 3.1: Reject promise with a GPUPipelineError with reason "validation".
                 // Note: the error kind selects the reason in pipeline_error_from_data.
+                log_tla_event(
+                    ec,
+                    "WebGPU",
+                    "Settle",
+                    vec![trace_id(client, request.0), trace_client(client)],
+                );
                 let object = pipeline_error_from_data(error, ec)?;
                 resolvers.reject(object, ec).map(|_| ())
             }

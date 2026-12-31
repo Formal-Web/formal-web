@@ -2,15 +2,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::webgpu::{
-    Call, ClientId, CommandEncoderAction, ComputeOp, DebugGroupAction, EncoderOp, ObjectId,
-    RenderOp, RenderPassDescriptorData, RenderPassTimestampWritesData,
+    ClientId, CommandEncoderAction, ComputeOp, DebugGroupAction, DeviceTimeline, EncoderOp,
+    ObjectId, RenderOp, RenderPassDescriptorData, RenderPassTimestampWritesData,
 };
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
 use wgpu_types::{IndexFormat, TexelCopyBufferInfo};
 
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::colors_and_vectors::{
     GpuColor, GpuExtent3d, validate_gpucolor_shape, validate_gpuextent3d_shape,
     validate_gpuorigin3d_shape,
@@ -22,7 +22,7 @@ use crate::webgpu::pipeline::GpuRenderPipeline;
 use crate::webgpu::query_set::GpuQuerySet;
 use crate::webgpu::texture::GpuTexelCopyTextureInfo;
 use crate::webgpu::{bind_group::GpuBindGroup, buffer::GpuBuffer};
-use crate::webgpu::{send_call, trace_create_object};
+use crate::webgpu::{send_call, trace_client, trace_id};
 use crate::webidl::AllowSharedBufferSource;
 use crate::webidl::buffer_source::typed_array_element_byte_size;
 use crate::webidl::dom_exception::dom_exception_named_value;
@@ -114,7 +114,7 @@ impl GpuCommandEncoder {
         send_call(
             ec,
             self.client,
-            Call::CommandEncoderAction {
+            DeviceTimeline::CommandEncoderSubsequentSteps {
                 encoder: self.encoder,
                 action,
             },
@@ -165,11 +165,9 @@ impl GpuCommandEncoder {
     ) -> Completion<GpuRenderPassEncoder, Types> {
         // Step 1 (Content timeline): For each non-null colorAttachment in descriptor.colorAttachments:
         // Step 1.1 (Content timeline): If colorAttachment.clearValue is provided:
-        for clear_value in &descriptor.color_clear_values {
-            if let Some(clear_value) = clear_value {
-                // Step 1.1.1 (Content timeline): ? validate GPUColor shape(colorAttachment.clearValue).
-                validate_gpucolor_shape(clear_value, ec)?;
-            }
+        for clear_value in descriptor.color_clear_values.iter().flatten() {
+            // Step 1.1.1 (Content timeline): ? validate GPUColor shape(colorAttachment.clearValue).
+            validate_gpucolor_shape(clear_value, ec)?;
         }
         // Step 2 (Content timeline): Let pass be a new GPURenderPassEncoder object.
         // Step 3 (Content timeline): Issue the initialization steps on the Device timeline of this.
@@ -397,17 +395,21 @@ impl GpuCommandEncoder {
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(command_buffer_id))
         })?;
-        trace_create_object(
+        log_tla_event(
             ec,
-            self.client,
-            command_buffer_id,
-            self.device,
-            "commandBuffer",
+            "WebGPU",
+            "CreateObject",
+            vec![
+                trace_id(self.client, command_buffer_id.0),
+                trace_id(self.client, self.device.0),
+                String::from("commandBuffer"),
+                trace_client(self.client),
+            ],
         );
         send_call(
             ec,
             self.client,
-            Call::Finish {
+            DeviceTimeline::CommandEncoderFinishSteps {
                 device: self.device,
                 command_buffer: command_buffer_id,
                 encoder: self.encoder,
@@ -470,7 +472,7 @@ impl GpuComputePassEncoder {
         send_call(
             ec,
             self.client,
-            Call::CommandEncoderAction {
+            DeviceTimeline::CommandEncoderSubsequentSteps {
                 encoder: self.encoder,
                 action,
             },
@@ -709,7 +711,7 @@ impl GpuRenderPassEncoder {
         send_call(
             ec,
             self.client,
-            Call::CommandEncoderAction {
+            DeviceTimeline::CommandEncoderSubsequentSteps {
                 encoder: self.encoder,
                 action,
             },

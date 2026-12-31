@@ -37,9 +37,13 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
   alone and append a message to the target device's device timeline queue.
   The content resolution actions consume `contentTimelineQueues` in order and
   perform every promise completion in the model: `AdapterCreated`,
-  `DeviceCreated`, `ResolveObject`, `DeviceLostResolved`, `UncapturedError`,
-  and `Settle` (with `completedRequests` updated only by these content
-  actions).
+  `DeviceCreated`, `ResolveObject`, `MapAsyncRejectedCall`,
+  `DeviceLostResolved`, `UncapturedError`, and `Settle` (with
+  `completedRequests` updated only by these content actions). `BufferUnmapCall`
+  models the content timeline steps of `GPUBuffer.unmap`: rejecting the
+  pending map, detaching the mapping's ArrayBuffer views, clearing the active
+  mapping, and issuing the device timeline steps; `GetMappedRangeCall` records
+  mapping view creation.
 - Device timeline: there is one device timeline queue per device timeline
   (adapter and device initialization use the new object's id until the
   content device wrapper exists; device operations use the owning device's
@@ -47,7 +51,11 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
   objects (`owners`, `kinds`, `invalid`, `lost`, `destroyed`, `unavailable`,
   `dependencies`), calls into wgpu by appending a job to the target queue
   timeline queue, and appends the content-timeline steps issued by device loss
-  and device-lost listener completion.
+  and device-lost listener completion. `AdapterReady`, `DeviceReady`,
+  `PipelineComplete`, and `CompilationInfoComplete` are Device timeline
+  continuations of the asynchronous wgpu calls started by device timeline
+  steps, tracked in `pendingDeviceTimelineEvents`; they are not queue timeline
+  steps.
 - Queue timeline (wgpu): there is one queue timeline queue per GPUQueue
   (`queueTimelineQueues`). A completion removes its job and issues the
   resulting steps: resolution steps append a message to the owning global's
@@ -90,14 +98,15 @@ around those `wgpu` calls, not `wgpu`'s internal object storage.
 | `SubmitCommandBuffersUnique` | a submit listing the same command buffer twice generates an error |
 | `ErrorScopesFollowSpec` | an error is captured by the current matching scope, a pop returns an error from the popped scope or null, and an empty stack rejects with OperationError |
 | `LostDeviceGeneratesNoError` | no error is generated for a device that is lost |
-| `UsageScopesCompatible` | every recorded usage scope validation result agrees with the compatible usage list rules for its subresource usage lists |
+| `UsageScopesCompatible` | every recorded usage scope validation result agrees with the compatible usage list rules for its stored subresource usage lists |
 | `TypeOK` | buffer unavailable/destroyed states are disjoint, every tracked resource, command buffer and completed request belongs to a created object/call, every owned resource belongs to a backend device, and every script device/queue belongs to a created content device |
 | `SettledOnce`, `AllPromisesSettled`, `AllUncapturedErrorsDelivered` | each traced promise settles exactly once, every promise settles, and every uncaptured error is delivered |
 
-Content traces script calls and settlements (`MapAsync`, `MapAsyncRejected`,
-`OnSubmittedWorkDone`, `RequestAdapter`, `RequestDevice`,
-`CreateComputePipelineAsync`, `CreateRenderPipelineAsync`,
-`GetCompilationInfo`, `PopErrorScopeCall`, `CreateObject`, `ResolveObject`,
+Content traces script calls and settlements (`MapAsyncCall`,
+`MapAsyncRejectedCall`, `GetMappedRangeCall`, `OnSubmittedWorkDoneCall`,
+`RequestAdapterCall`, `RequestDeviceCall`,
+`CreateComputePipelineAsyncCall`, `CreateRenderPipelineAsyncCall`,
+`GetCompilationInfoCall`, `PopErrorScopeCall`, `CreateObject`, `ResolveObject`,
 `AdapterCreated`, `DeviceCreated`, `BufferUnmapCall`, `BufferDestroyCall`,
 `TextureDestroyCall`, `QuerySetDestroyCall`, `DeviceDestroyCall`,
 `PushErrorScopeCall`, `QueueSubmitCall`, `QueueWriteBufferCall`,
@@ -105,16 +114,17 @@ Content traces script calls and settlements (`MapAsync`, `MapAsyncRejected`,
 `DeviceLostResolved`). Graphics traces device-timeline calls (`Create`,
 `Finish`, `Submit`, `WriteBuffer`, `WriteTexture`, `MapAsyncDevice`,
 `UnmapDevice`, `RequestAdapterDevice`, `RequestDeviceDevice`,
-`OnSubmittedWorkDoneDevice`, `GetCompilationInfoDevice`, `State`,
-`LoseDevice`, `DeviceLostResolved`, `PushErrorScope`,
-`PopErrorScope`, and `Error`), resource usage scope validations
-(`UsageScopeEntry` and `UsageScopeResult`, emitted at compute dispatch, render
-pass end and render bundle finish), and queue-timeline completions
-(`AdapterReady`, `DeviceReady`, `PipelineComplete`, `MapComplete`,
-`WorkDoneComplete`, `CompilationInfoComplete`). Every WebGPU trace event
-carries the client's content timeline id as its last argument. The model
-comments map each action to the corresponding WebGPU algorithm steps, and each
-property quotes the spec prose or step it checks.
+`OnSubmittedWorkDoneDevice`, `GetCompilationInfoDevice`, `SetUnavailable`,
+`SetAvailable`, `DestroyObject`, `LoseDevice`, `DeviceLostResolved`,
+`PushErrorScope`, `PopErrorScope`, and `DispatchError`), device-timeline
+asynchronous continuations
+(`AdapterReady`, `DeviceReady`, `PipelineComplete`, `CompilationInfoComplete`),
+resource usage scope validations (`UsageScopeEntry` and `UsageScopeResult`,
+emitted at compute dispatch, render pass end and render bundle finish), and
+queue-timeline completions (`MapComplete`, `WorkDoneComplete`). Every WebGPU
+trace event carries the client's content timeline id as its last argument. The
+model comments map each action to the corresponding WebGPU algorithm steps,
+and each property quotes the spec prose or step it checks.
 
 `Finish` and `FinishRenderBundle` trace the objects named by the recorded
 operations as dependencies. Content-side promise rejections that return

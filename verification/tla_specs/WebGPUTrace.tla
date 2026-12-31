@@ -3,36 +3,40 @@ EXTENDS Naturals, Sequences, WebGPUTraceData
 
 VARIABLES calls, settles, scriptObjects, scriptKinds, scriptDevices,
           scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
+          scriptMappings, scriptMappedViews,
           deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues,
           backendAdapters, adapterState, backendDevices, backendQueues,
           backendDeviceAdapter, owners, kinds, invalid, lost, dependencies,
           unavailable, destroyed, commandBuffers, errorScopes,
-          uncapturedPending, completedRequests, lostResolved, usageScopes,
-          usageViolations, acceptedInvalid, acceptedDuplicate,
-          acceptedUnusable, acceptedQueueState, stateViolations,
-          scopeViolations, lostViolations, trace_index
+          uncapturedPending, completedRequests, pendingDeviceTimelineEvents,
+          lostResolved, usageScopes, usageScopeResults, acceptedInvalid,
+          acceptedDuplicate, acceptedUnusable, acceptedQueueState,
+          stateViolations, scopeViolations, lostViolations, trace_index
 
 modelVars == <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
                scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
+               scriptMappings, scriptMappedViews,
                deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues,
                backendAdapters, adapterState, backendDevices, backendQueues,
                backendDeviceAdapter, owners, kinds, invalid, lost,
                dependencies, unavailable, destroyed, commandBuffers,
-               errorScopes, uncapturedPending, completedRequests, lostResolved,
-               usageScopes, usageViolations, acceptedInvalid,
-               acceptedDuplicate, acceptedUnusable, acceptedQueueState,
-               stateViolations, scopeViolations, lostViolations>>
+               errorScopes, uncapturedPending, completedRequests,
+               pendingDeviceTimelineEvents, lostResolved, usageScopes,
+               usageScopeResults, acceptedInvalid, acceptedDuplicate,
+               acceptedUnusable, acceptedQueueState, stateViolations,
+               scopeViolations, lostViolations>>
 
 vars == <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
           scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
+          scriptMappings, scriptMappedViews,
           deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues,
           backendAdapters, adapterState, backendDevices, backendQueues,
           backendDeviceAdapter, owners, kinds, invalid, lost, dependencies,
           unavailable, destroyed, commandBuffers, errorScopes,
-          uncapturedPending, completedRequests, lostResolved, usageScopes,
-          usageViolations, acceptedInvalid, acceptedDuplicate,
-          acceptedUnusable, acceptedQueueState, stateViolations,
-          scopeViolations, lostViolations, trace_index>>
+          uncapturedPending, completedRequests, pendingDeviceTimelineEvents,
+          lostResolved, usageScopes, usageScopeResults, acceptedInvalid,
+          acceptedDuplicate, acceptedUnusable, acceptedQueueState,
+          stateViolations, scopeViolations, lostViolations, trace_index>>
 
 Base == INSTANCE WebGPU WITH
     Promises <- {}, Devices <- {}, Objects <- {},
@@ -60,21 +64,23 @@ Done ==
 
 Next ==
     \* Content timeline calls and object creation.
-    \/ Step("MapAsync") /\
-          Base!MapAsyncCall(Arg(1), Arg(2), Arg(3), TimelineArg)
-    \/ Step("MapAsyncRejected") /\
+    \/ Step("MapAsyncCall") /\
+          Base!MapAsyncCall(Arg(1), Arg(2), Arg(3), Arg(4), TimelineArg)
+    \/ Step("MapAsyncRejectedCall") /\
           Base!MapAsyncRejectedCall(Arg(1), Arg(2), Arg(3), TimelineArg)
-    \/ Step("OnSubmittedWorkDone") /\
+    \/ Step("GetMappedRangeCall") /\
+          Base!GetMappedRangeCall(Arg(1), TimelineArg)
+    \/ Step("OnSubmittedWorkDoneCall") /\
           Base!OnSubmittedWorkDoneCall(Arg(1), Arg(2), TimelineArg)
-    \/ Step("RequestAdapter") /\
+    \/ Step("RequestAdapterCall") /\
           Base!RequestAdapterCall(Arg(1), Arg(3), TimelineArg)
-    \/ Step("RequestDevice") /\
+    \/ Step("RequestDeviceCall") /\
           Base!RequestDeviceCall(Arg(1), Arg(2), Arg(3), TimelineArg)
-    \/ Step("CreateComputePipelineAsync") /\
+    \/ Step("CreateComputePipelineAsyncCall") /\
           Base!CreateComputePipelineAsyncCall(Arg(1), Arg(2), Arg(3), TimelineArg)
-    \/ Step("CreateRenderPipelineAsync") /\
+    \/ Step("CreateRenderPipelineAsyncCall") /\
           Base!CreateRenderPipelineAsyncCall(Arg(1), Arg(2), Arg(3), TimelineArg)
-    \/ Step("GetCompilationInfo") /\
+    \/ Step("GetCompilationInfoCall") /\
           Base!GetCompilationInfoCall(Arg(1), Arg(2), Arg(3), TimelineArg)
     \/ Step("PopErrorScopeCall") /\
           Base!PopErrorScopeCall(Arg(1), Arg(2), TimelineArg)
@@ -128,31 +134,33 @@ Next ==
           Base!WriteTexture(Arg(1), Arg(3), Arg(2) = "errored")
     \/ Step("MapAsyncDevice") /\
           Base!MapAsyncDevice(Arg(1), Arg(3), Arg(2) = "errored")
-    \/ Step("State") /\ Arg(2) = "unavailable" /\ Base!SetUnavailable(Arg(1))
-    \/ Step("State") /\ Arg(2) = "available" /\ Base!SetAvailable(Arg(1))
-    \/ Step("State") /\ Arg(2) = "destroyed" /\ Base!DestroyObject(Arg(1))
+    \/ Step("SetUnavailable") /\ Base!SetUnavailable(Arg(1))
+    \/ Step("SetAvailable") /\ Base!SetAvailable(Arg(1))
+    \/ Step("DestroyObject") /\ Base!DestroyObject(Arg(1))
     \/ Step("PushErrorScope") /\ Base!PushErrorScope(Arg(1), Arg(2))
     \/ Step("PopErrorScope") /\ Base!PopErrorScope(Arg(1), Arg(2), Arg(3))
-    \/ Step("Error") /\ Base!DispatchError(Arg(1), Arg(2), Arg(3))
+    \/ Step("DispatchError") /\ Base!DispatchError(Arg(1), Arg(2), Arg(3))
     \/ Step("UncapturedError") /\
           Base!UncapturedError(Arg(1), Arg(2), TimelineArg)
     \/ Step("LoseDevice") /\ Base!LoseDevice(Arg(1), Arg(2))
     \/ Step("DeviceLostResolved") /\
           Base!DeviceLostResolved(Arg(1), Arg(2), TimelineArg)
 
-    \* Queue timeline (wgpu) completions.
+    \* Device timeline asynchronous continuations.
     \/ Step("AdapterReady") /\
           Base!AdapterReady(Arg(1), Arg(2), Arg(3))
     \/ Step("DeviceReady") /\
           Base!DeviceReady(Arg(1), Arg(2), Arg(3), Arg(4))
     \/ Step("PipelineComplete") /\
           Base!PipelineComplete(Arg(1), Arg(2), Arg(3))
+    \/ Step("CompilationInfoComplete") /\
+          Base!CompilationInfoComplete(Arg(1), Arg(2))
+
+    \* Queue timeline (wgpu) completions.
     \/ Step("MapComplete") /\
           Base!MapComplete(Arg(1), Arg(2), Arg(3), Arg(4))
     \/ Step("WorkDoneComplete") /\
           Base!WorkDoneComplete(Arg(1), Arg(2))
-    \/ Step("CompilationInfoComplete") /\
-          Base!CompilationInfoComplete(Arg(1), Arg(2))
 
     \* Resource usage scopes.
     \/ Step("UsageScopeEntry") /\

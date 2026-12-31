@@ -2,19 +2,18 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::webgpu::{
-    Call, ClientId, CompilationMessageData, CompilationMessageKind, ObjectId, RequestId,
+    ClientId, CompilationMessageData, CompilationMessageKind, DeviceTimeline, ObjectId, RequestId,
 };
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::html::GlobalScope;
 use crate::js::Types;
+use crate::js::platform_objects::log_tla_event;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{
-    add_pending, send_call, trace_get_compilation_info_call, trace_promise_settled,
-};
+use crate::webgpu::{add_pending, send_call, trace_client, trace_id};
 use crate::webidl::bindings::create_interface_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -157,18 +156,29 @@ impl GpuShaderModule {
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
+        // Note: These are the Content timeline steps of GPUShaderModule.getCompilationInfo; the Device timeline synchronization steps run in graphics handle_get_compilation_info and the later Content timeline steps run in resolve_get_compilation_info.
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
         // Step 3: Issue the synchronization steps on the Device timeline of this.
         let request = RequestId(self.next_request.get());
         self.next_request.set(request.0 + 1);
-        trace_get_compilation_info_call(ec, self.client, request, self.device, self.handle.id());
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "GetCompilationInfoCall",
+            vec![
+                trace_id(self.client, request.0),
+                trace_id(self.client, self.device.0),
+                trace_id(self.client, self.handle.id().0),
+                trace_client(self.client),
+            ],
+        );
         add_pending(ec, WebGpuPending::CompilationInfo { request, resolvers })?;
         send_call(
             ec,
             self.client,
-            Call::GetCompilationInfo {
+            DeviceTimeline::GetCompilationInfoSynchronizationSteps {
                 module: self.handle.id(),
                 request,
             },
@@ -198,7 +208,13 @@ impl GpuShaderModule {
         let client = global_scope
             .webgpu_client_id()
             .expect("WebGPU getCompilationInfo reply requires a client id");
-        trace_promise_settled(ec, client, request);
+        // Note: These are the "Content timeline steps" issued by step 2 (Device timeline) of GPUShaderModule.getCompilationInfo; the call-time content timeline steps ran in get_compilation_info.
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "Settle",
+            vec![trace_id(client, request.0), trace_client(client)],
+        );
         // Step 1 (Content timeline): Let info be a new GPUCompilationInfo.
         // Step 2 (Content timeline): Let messages be a list of any errors, warnings, or informational messages generated during shader module creation for this, or the empty list [] if the device was lost.
         // Step 3 (Content timeline): For each message in messages: ...

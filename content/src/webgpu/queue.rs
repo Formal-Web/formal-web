@@ -3,14 +3,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use ipc::IpcSharedRegion;
-use ipc_messages::webgpu::{Call, ClientId, ObjectId, RequestId};
+use ipc_messages::webgpu::{ClientId, DeviceTimeline, ObjectId, RequestId};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 use wgpu_types::TexelCopyBufferLayout;
 
 use crate::html::GlobalScope;
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::buffer::GpuBuffer;
 use crate::webgpu::colors_and_vectors::{
     GpuExtent3d, validate_gpuextent3d_shape, validate_gpuorigin3d_shape,
@@ -20,10 +20,7 @@ use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pending::WebGpuPending;
 use crate::webgpu::texture::GpuTexelCopyTextureInfo;
-use crate::webgpu::{
-    add_pending, send_call, send_call_with_shmem, trace_method_call, trace_promise_call,
-    trace_promise_settled,
-};
+use crate::webgpu::{add_pending, send_call, send_call_with_shmem, trace_client, trace_id};
 use crate::webidl::buffer_source::{AllowSharedBufferSource, typed_array_element_byte_size};
 use crate::webidl::dom_exception::dom_exception_named_value;
 
@@ -86,13 +83,14 @@ impl GpuQueue {
             .iter()
             .map(|command_buffer| command_buffer.handle.id())
             .collect();
-        let mut trace_objects = vec![queue];
-        trace_objects.extend(ids.iter().copied());
-        trace_method_call(ec, self.client, "QueueSubmitCall", trace_objects);
+        let mut trace_args = vec![trace_id(self.client, queue.0)];
+        trace_args.extend(ids.iter().map(|id| trace_id(self.client, id.0)));
+        trace_args.push(trace_client(self.client));
+        log_tla_event(ec, "WebGPU", "QueueSubmitCall", trace_args);
         send_call(
             ec,
             self.client,
-            Call::Submit {
+            DeviceTimeline::QueueSubmitSubsequentSteps {
                 queue,
                 command_buffers: ids,
             },
@@ -108,13 +106,23 @@ impl GpuQueue {
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
+        // Note: These are the Content timeline steps of GPUQueue.onSubmittedWorkDone; the Device timeline synchronization steps run in graphics handle_on_submitted_work_done and the later Content timeline step runs in resolve_on_submitted_work_done.
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
         // Step 3: Issue the synchronization steps on the Device timeline of this.
         let request = RequestId(self.next_request.get());
         self.next_request.set(request.0 + 1);
-        trace_promise_call(ec, "OnSubmittedWorkDone", self.client, request, self.device);
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "OnSubmittedWorkDoneCall",
+            vec![
+                trace_id(self.client, request.0),
+                trace_id(self.client, self.device.0),
+                trace_client(self.client),
+            ],
+        );
         add_pending(
             ec,
             WebGpuPending::WorkDone {
@@ -126,7 +134,7 @@ impl GpuQueue {
         send_call(
             ec,
             self.client,
-            Call::OnSubmittedWorkDone {
+            DeviceTimeline::OnSubmittedWorkDoneSynchronizationSteps {
                 queue: self.handle.id(),
                 request,
             },
@@ -150,8 +158,14 @@ impl GpuQueue {
                 request.0
             );
         };
-        trace_promise_settled(ec, client, request);
+        // Note: This is the "Content timeline steps" block issued by step 2 (Device timeline) of GPUQueue.onSubmittedWorkDone; the call-time content timeline steps ran in on_submitted_work_done.
         // Step 1 (Content timeline): Resolve promise.
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "Settle",
+            vec![trace_id(client, request.0), trace_client(client)],
+        );
         resolvers.resolve(ec.value_undefined(), ec).map(|_| ())
     }
 
@@ -217,11 +231,20 @@ impl GpuQueue {
         shmem.insert(0usize, IpcSharedRegion::from_bytes(&contents));
         let queue = self.handle.id();
         let target = buffer.state.borrow().buffer;
-        trace_method_call(ec, self.client, "QueueWriteBufferCall", vec![queue, target]);
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "QueueWriteBufferCall",
+            vec![
+                trace_id(self.client, queue.0),
+                trace_id(self.client, target.0),
+                trace_client(self.client),
+            ],
+        );
         send_call_with_shmem(
             ec,
             self.client,
-            Call::WriteBuffer {
+            DeviceTimeline::QueueWriteBufferSubsequentSteps {
                 queue,
                 buffer: target,
                 offset: buffer_offset,
@@ -256,16 +279,20 @@ impl GpuQueue {
         shmem.insert(0usize, IpcSharedRegion::from_bytes(&contents));
         let queue = self.handle.id();
         let destination = destination.to_texel_copy_texture_info();
-        trace_method_call(
+        log_tla_event(
             ec,
-            self.client,
+            "WebGPU",
             "QueueWriteTextureCall",
-            vec![queue, destination.texture],
+            vec![
+                trace_id(self.client, queue.0),
+                trace_id(self.client, destination.texture.0),
+                trace_client(self.client),
+            ],
         );
         send_call_with_shmem(
             ec,
             self.client,
-            Call::WriteTexture {
+            DeviceTimeline::QueueWriteTextureSubsequentSteps {
                 queue,
                 destination,
                 data_shmem_key: 0,

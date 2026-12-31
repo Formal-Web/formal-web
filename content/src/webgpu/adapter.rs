@@ -2,20 +2,17 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use ipc_messages::webgpu::{
-    AdapterReply, Call, ClientId, DeviceRequestError, ObjectId, RequestId, feature_names,
+    AdapterReply, ClientId, DeviceRequestError, DeviceTimeline, ObjectId, RequestId, feature_names,
 };
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 use wgpu_types::{AdapterInfo, Features, Limits};
 
 use crate::html::GlobalScope;
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::device::{GpuDevice, register_device};
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{
-    add_pending, next_object_id, send_call, trace_device_created, trace_promise_settled,
-    trace_request_device_call,
-};
+use crate::webgpu::{add_pending, next_object_id, send_call, trace_client, trace_id};
 use crate::webidl::bindings::create_interface_value;
 use crate::webidl::dom_exception::dom_exception_named_value;
 
@@ -454,6 +451,7 @@ impl GpuAdapter {
         descriptor: DeviceDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
+        // Note: These are the Content timeline steps of GPUAdapter.requestDevice; the Device timeline initialization steps run in graphics handle_request_device and the resolution Content timeline steps run in resolve_request_device.
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
@@ -469,7 +467,17 @@ impl GpuAdapter {
         let queue = next_object_id(&self.next_object);
         let label = descriptor.label.clone();
         let features = descriptor.required_features;
-        trace_request_device_call(ec, self.client, request, device, self.adapter);
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "RequestDeviceCall",
+            vec![
+                trace_id(self.client, request.0),
+                trace_id(self.client, device.0),
+                trace_id(self.client, self.adapter.0),
+                trace_client(self.client),
+            ],
+        );
         add_pending(
             ec,
             WebGpuPending::Device {
@@ -487,7 +495,7 @@ impl GpuAdapter {
         send_call(
             ec,
             self.client,
-            Call::RequestDevice {
+            DeviceTimeline::RequestDeviceInitialisationSteps {
                 request,
                 adapter: self.adapter,
                 device,
@@ -532,6 +540,7 @@ impl GpuAdapter {
                 request.0
             );
         };
+        // Note: These are the "Content timeline steps" issued by step 3.5 (Device timeline) of GPUAdapter.requestDevice, and by steps 1 and 2 (Device timeline) on rejection; the initial content timeline steps ran in request_device.
         match result {
             Ok(limits) => {
                 consumed.set(true);
@@ -563,20 +572,39 @@ impl GpuAdapter {
                     .and_then(|data| data.downcast_ref::<GpuDevice>().cloned())
                     .ok_or_else(|| ec.new_type_error("GPUDevice wrapper has no platform data"))?;
                 register_device(registered, device, ec)?;
-                trace_device_created(ec, client, request, device, queue);
-                trace_promise_settled(ec, client, request);
                 // Step 5 (Content timeline): Resolve promise with gpuDevice.
+                log_tla_event(
+                    ec,
+                    "WebGPU",
+                    "DeviceCreated",
+                    vec![
+                        trace_id(client, request.0),
+                        trace_id(client, device.0),
+                        trace_id(client, queue.0),
+                        trace_client(client),
+                    ],
+                );
                 resolvers.resolve(object, ec).map(|_| ())
             }
             Err(DeviceRequestError::TypeError(message)) => {
-                trace_promise_settled(ec, client, request);
                 // Step 1.1: Reject promise with a TypeError.
+                log_tla_event(
+                    ec,
+                    "WebGPU",
+                    "Settle",
+                    vec![trace_id(client, request.0), trace_client(client)],
+                );
                 let reason = ec.new_type_error(&message);
                 resolvers.reject(reason, ec).map(|_| ())
             }
             Err(DeviceRequestError::OperationError(message)) => {
-                trace_promise_settled(ec, client, request);
                 // Step 2.3: Reject promise with an OperationError.
+                log_tla_event(
+                    ec,
+                    "WebGPU",
+                    "Settle",
+                    vec![trace_id(client, request.0), trace_client(client)],
+                );
                 let reason = dom_exception_named_value("OperationError", &message, ec);
                 resolvers.reject(reason, ec).map(|_| ())
             }

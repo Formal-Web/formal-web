@@ -2,21 +2,18 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc::IpcSharedRegion;
-use ipc_messages::webgpu::{Call, ClientId, MapResult, ObjectId, RequestId};
+use ipc_messages::webgpu::{ClientId, DeviceTimeline, MapResult, ObjectId, RequestId};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
 use crate::html::GlobalScope;
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::error::{abort_error, operation_error};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{
-    add_pending, send_call, send_call_with_shmem, trace_map_async_call, trace_method_call,
-    trace_promise_settled,
-};
+use crate::webgpu::{add_pending, send_call, send_call_with_shmem, trace_client, trace_id};
 use crate::webidl::{create_array_buffer_from_bytes, rejected_promise};
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -196,6 +193,7 @@ impl GpuBuffer {
         size: Option<u64>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
+        // Note: These are the Content timeline steps of GPUBuffer.mapAsync; the Device timeline validation steps run in graphics handle_map_async and the later Content timeline steps run in resolve_map_reply.
         // Step 1: Let contentTimeline be the current Content timeline.
         let (device, client, buffer_size, buffer) = {
             let state = self.state.borrow();
@@ -204,11 +202,24 @@ impl GpuBuffer {
         // Step 2: If this.mapState is not "unmapped":
         if self.state.borrow().map_state != MapState::Unmapped {
             // Step 2.1: Issue the early-reject steps on the Device timeline of this.[[device]].
-            send_call(ec, client, Call::MapAsyncEarlyReject { device })?;
+            send_call(
+                ec,
+                client,
+                DeviceTimeline::MapAsyncEarlyRejectSteps { device },
+            )?;
             let request = RequestId(self.next_request.get());
             self.next_request.set(request.0 + 1);
-            trace_map_async_call(ec, "MapAsyncRejected", client, request, device, buffer);
-            trace_promise_settled(ec, client, request);
+            log_tla_event(
+                ec,
+                "WebGPU",
+                "MapAsyncRejectedCall",
+                vec![
+                    trace_id(client, request.0),
+                    trace_id(client, device.0),
+                    trace_id(client, buffer.0),
+                    trace_client(client),
+                ],
+            );
             // Step 2.2: Return a promise rejected with OperationError.
             let reason = operation_error(ec);
             let promise = rejected_promise(reason, ec)?;
@@ -220,7 +231,19 @@ impl GpuBuffer {
         let request = RequestId(self.next_request.get());
         self.next_request.set(request.0 + 1);
         let range_size = size.unwrap_or_else(|| buffer_size.saturating_sub(offset));
-        trace_map_async_call(ec, "MapAsync", client, request, device, buffer);
+        let mode = if mode_flags == 0x1 { "read" } else { "write" };
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "MapAsyncCall",
+            vec![
+                trace_id(client, request.0),
+                trace_id(client, device.0),
+                trace_id(client, buffer.0),
+                String::from(mode),
+                trace_client(client),
+            ],
+        );
         {
             let mut state = self.state.borrow_mut();
             state.pending_map = Some(request);
@@ -244,7 +267,7 @@ impl GpuBuffer {
         send_call(
             ec,
             client,
-            Call::MapAsync {
+            DeviceTimeline::MapAsyncValidationSteps {
                 device,
                 buffer,
                 request,
@@ -265,13 +288,13 @@ impl GpuBuffer {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
         let offset = offset.unwrap_or(0);
-        let (buffer_size, mapping_info) = {
+        let (buffer_size, client, buffer, mapping_info) = {
             let state = self.state.borrow();
             let range = state
                 .mapping
                 .as_ref()
                 .map(|mapping| (mapping.offset, mapping.size, mapping.bytes.clone()));
-            (state.size, range)
+            (state.size, state.client, state.buffer, range)
         };
         // Step 1: If size is missing:
         let range_size = size.unwrap_or_else(|| buffer_size.saturating_sub(offset));
@@ -311,6 +334,12 @@ impl GpuBuffer {
             ec.set_array_buffer_detach_key(&array_buffer, key)?;
         }
         // Step 6: Append view to this.[[mapping]].views.
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "GetMappedRangeCall",
+            vec![trace_id(client, buffer.0), trace_client(client)],
+        );
         self.views.borrow_mut(ec).push(MappedView {
             offset,
             size: range_size,
@@ -342,6 +371,7 @@ pub(crate) fn unmap_shared(
     shared: &BufferShared,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    // Note: These are the Content timeline steps of GPUBuffer.unmap; step 7 issues the Device timeline subsequent steps, which run in graphics handle_unmap.
     let (client, buffer, pending_map) = {
         let state = shared.state.borrow();
         (state.client, state.buffer, state.pending_map)
@@ -349,7 +379,7 @@ pub(crate) fn unmap_shared(
     // Step 1: If this.[[pending_map]] is not null:
     if let Some(request) = pending_map {
         // Step 1.1: Reject this.[[pending_map]] with an AbortError.
-        reject_pending_map(ec, client, request)?;
+        reject_pending_map(ec, request)?;
         // Step 1.2: Set this.[[pending_map]] to null.
         shared.state.borrow_mut().pending_map = None;
         shared.state.borrow_mut().map_state = MapState::Unmapped;
@@ -362,11 +392,16 @@ pub(crate) fn unmap_shared(
         // wgpu map is cancelled on the backend with Unmap so a late map callback
         // cannot leave the buffer mapped.
         if pending_map.is_some() {
-            trace_method_call(ec, client, "BufferUnmapCall", vec![buffer]);
+            log_tla_event(
+                ec,
+                "WebGPU",
+                "BufferUnmapCall",
+                vec![trace_id(client, buffer.0), trace_client(client)],
+            );
             send_call(
                 ec,
                 client,
-                Call::Unmap {
+                DeviceTimeline::BufferUnmapSubsequentSteps {
                     buffer,
                     data_shmem_key: None,
                     data_len: 0,
@@ -414,7 +449,12 @@ pub(crate) fn unmap_shared(
     // Step 7: Issue the subsequent steps on the Device timeline of this.[[device]].
     // Note: the device timeline steps write the bytes on the queue timeline
     // and mark the buffer available; the backend performs them.
-    trace_method_call(ec, client, "BufferUnmapCall", vec![buffer]);
+    log_tla_event(
+        ec,
+        "WebGPU",
+        "BufferUnmapCall",
+        vec![trace_id(client, buffer.0), trace_client(client)],
+    );
     if let Some(data) = buffer_update {
         let mut shmem = std::collections::HashMap::new();
         let region = IpcSharedRegion::from_bytes(&data);
@@ -422,7 +462,7 @@ pub(crate) fn unmap_shared(
         send_call_with_shmem(
             ec,
             client,
-            Call::Unmap {
+            DeviceTimeline::BufferUnmapSubsequentSteps {
                 buffer,
                 data_shmem_key: Some(0),
                 data_len: data.len(),
@@ -433,7 +473,7 @@ pub(crate) fn unmap_shared(
         send_call(
             ec,
             client,
-            Call::Unmap {
+            DeviceTimeline::BufferUnmapSubsequentSteps {
                 buffer,
                 data_shmem_key: None,
                 data_len: 0,
@@ -454,14 +494,22 @@ impl GpuBuffer {
         // Step 2: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the graphics process sets the device-timeline destroyed state in
         // handle_destroy_buffer.
-        trace_method_call(ec, client, "BufferDestroyCall", vec![buffer]);
-        send_call(ec, client, Call::DestroyBuffer { buffer })
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "BufferDestroyCall",
+            vec![trace_id(client, buffer.0), trace_client(client)],
+        );
+        send_call(
+            ec,
+            client,
+            DeviceTimeline::BufferDestroySubsequentSteps { buffer },
+        )
     }
 }
 
 fn reject_pending_map(
     ec: &mut dyn ExecutionContext<Types>,
-    client: ClientId,
     request: RequestId,
 ) -> Completion<(), Types> {
     let pending = with_global_scope(ec, |global_scope, ec| {
@@ -480,7 +528,6 @@ fn reject_pending_map(
         global_scope.cancel_webgpu_map(request, device);
         Ok(())
     })?;
-    trace_promise_settled(ec, client, request);
     let reason = abort_error(ec);
     resolvers.reject(reason, ec).map(|_| ())
 }
@@ -493,6 +540,7 @@ impl GpuBuffer {
         result: MapResult,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        // Note: These are the "Content timeline steps" issued by the map success and map failure steps of GPUBuffer.mapAsync's device timeline step 5; the call-time content timeline steps ran in map_async.
         // Step 1 (Content timeline): If this.[[pending_map]] != p:
         // Note: unmap() removes the pending entry and records a cancellation;
         // the promise was already rejected with AbortError, so the remaining
@@ -527,7 +575,12 @@ impl GpuBuffer {
             request.0
         );
         let client = state.borrow().client;
-        trace_promise_settled(ec, client, request);
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "Settle",
+            vec![trace_id(client, request.0), trace_client(client)],
+        );
         match result {
             MapResult::Mapped { bytes } => {
                 // Step 2 (Content timeline): Assert p is pending.

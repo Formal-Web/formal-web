@@ -3,20 +3,17 @@ use std::rc::Rc;
 
 use ipc_messages::graphics::GraphicsCommand;
 use ipc_messages::webgpu::{
-    AdapterOptions, AdapterReply, Call, ClientId, ObjectId, RequestId, WebGpuCommand,
+    AdapterOptions, AdapterReply, ClientId, DeviceTimeline, ObjectId, RequestId, WebGpuCommand,
 };
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::html::GlobalScope;
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::adapter::{GpuAdapter, WgslLanguageFeatures};
 use crate::webgpu::pending::WebGpuPending;
-use crate::webgpu::{
-    add_pending, send_call, trace_adapter_created, trace_promise_call_without_device,
-    trace_promise_settled,
-};
+use crate::webgpu::{add_pending, send_call, trace_client, trace_id};
 use crate::webidl::bindings::create_interface_value;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -74,13 +71,24 @@ impl Gpu {
         options: AdapterOptions,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
+        // Note: These are the initial Content timeline steps of GPU.requestAdapter; the Device timeline steps run in graphics handle_request_adapter and the resolution Content timeline steps run in resolve_request_adapter.
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
         // Step 3: Issue the initialization steps on the Device timeline of this.
         let request = self.allocate_request();
         let adapter = self.allocate_object();
-        trace_promise_call_without_device(ec, "RequestAdapter", self.client, request, adapter);
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "RequestAdapterCall",
+            vec![
+                trace_id(self.client, request.0),
+                String::from("none"),
+                trace_id(self.client, adapter.0),
+                trace_client(self.client),
+            ],
+        );
         add_pending(
             ec,
             WebGpuPending::Adapter {
@@ -94,7 +102,7 @@ impl Gpu {
         send_call(
             ec,
             self.client,
-            Call::RequestAdapter {
+            DeviceTimeline::RequestAdapterInitialisationSteps {
                 request,
                 adapter,
                 options,
@@ -128,6 +136,7 @@ impl Gpu {
             );
         };
         let gpu = Gpu::from_shared(client, next_object, next_request);
+        // Note: These are the "Content timeline steps" issued by step 4 (Device timeline) of GPU.requestAdapter; the initial content timeline steps ran in request_adapter.
         // Step 1 (Content timeline): If adapter is not null:
         let value = if let Some(reply) = adapter {
             // Step 1.1 (Content timeline): Resolve promise with a new GPUAdapter encapsulating adapter.
@@ -139,13 +148,27 @@ impl Gpu {
                 reply,
             );
             let value = create_interface_value::<Types, GpuAdapter>(adapter, ec)?;
-            trace_adapter_created(ec, client, request, adapter_id);
+            log_tla_event(
+                ec,
+                "WebGPU",
+                "AdapterCreated",
+                vec![
+                    trace_id(client, request.0),
+                    trace_id(client, adapter_id.0),
+                    trace_client(client),
+                ],
+            );
             value
         } else {
             // Step 1.2 (Content timeline): Resolve promise with null.
+            log_tla_event(
+                ec,
+                "WebGPU",
+                "Settle",
+                vec![trace_id(client, request.0), trace_client(client)],
+            );
             ec.value_null()
         };
-        trace_promise_settled(ec, client, request);
         resolvers.resolve(value, ec).map(|_| ())
     }
 

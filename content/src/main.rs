@@ -6215,9 +6215,9 @@ impl ContentProcess {
             })
             .unwrap_or(false);
             if matches {
-                return crate::webgpu::handle_webgpu_reply(ec, reply).map_err(|error| {
+                return crate::webgpu::run_content_timeline_steps(ec, reply).map_err(|error| {
                     format!(
-                        "WebGPU reply failed: {}",
+                        "WebGPU content timeline steps failed: {}",
                         ec.to_rust_string(error).unwrap_or_default()
                     )
                 });

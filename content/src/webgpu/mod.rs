@@ -25,13 +25,13 @@ use std::rc::Rc;
 use ipc::IpcSharedRegion;
 use ipc_messages::graphics::GraphicsCommand;
 use ipc_messages::webgpu::{
-    Call, ClientId, ObjectId, RequestId, WebGpuCommand, WebGpuReply, WebGpuReplyBody,
+    ClientId, ContentTimelineSteps, DeviceTimeline, ObjectId, RequestId, WebGpuCommand, WebGpuReply,
 };
 use js_engine::{Completion, ExecutionContext};
 use wgpu_types::{Features, TextureFormat};
 
 use crate::js::Types;
-use crate::js::platform_objects::{log_tla_event, with_global_scope};
+use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::adapter::GpuAdapter;
 use crate::webgpu::buffer::GpuBuffer;
 use crate::webgpu::canvas::has_current_canvas_texture;
@@ -49,227 +49,6 @@ pub(crate) fn trace_id(client: ClientId, id: usize) -> String {
 /// The content timeline id of the global that owns a WebGPU client.
 pub(crate) fn trace_client(client: ClientId) -> String {
     client.uuid.to_string()
-}
-
-/// Trace the call that created a promise the ordering constraints cover.
-#[track_caller]
-pub(crate) fn trace_promise_call(
-    ec: &mut dyn ExecutionContext<Types>,
-    event: &str,
-    client: ClientId,
-    request: RequestId,
-    device: ObjectId,
-) {
-    let args = vec![
-        trace_id(client, request.0),
-        trace_id(client, device.0),
-        trace_client(client),
-    ];
-    log_tla_event(ec, "WebGPU", event, args);
-}
-
-/// Trace a GPUAdapter.requestDevice call with the adapter it targets.
-#[track_caller]
-pub(crate) fn trace_request_device_call(
-    ec: &mut dyn ExecutionContext<Types>,
-    client: ClientId,
-    request: RequestId,
-    device: ObjectId,
-    adapter: ObjectId,
-) {
-    let args = vec![
-        trace_id(client, request.0),
-        trace_id(client, device.0),
-        trace_id(client, adapter.0),
-        trace_client(client),
-    ];
-    log_tla_event(ec, "WebGPU", "RequestDevice", args);
-}
-
-/// Trace a GPUBuffer.mapAsync call with the buffer it targets.
-#[track_caller]
-pub(crate) fn trace_map_async_call(
-    ec: &mut dyn ExecutionContext<Types>,
-    event: &str,
-    client: ClientId,
-    request: RequestId,
-    device: ObjectId,
-    buffer: ObjectId,
-) {
-    let args = vec![
-        trace_id(client, request.0),
-        trace_id(client, device.0),
-        trace_id(client, buffer.0),
-        trace_client(client),
-    ];
-    log_tla_event(ec, "WebGPU", event, args);
-}
-
-/// Trace a getCompilationInfo call with the shader module it targets.
-#[track_caller]
-pub(crate) fn trace_get_compilation_info_call(
-    ec: &mut dyn ExecutionContext<Types>,
-    client: ClientId,
-    request: RequestId,
-    device: ObjectId,
-    module: ObjectId,
-) {
-    let args = vec![
-        trace_id(client, request.0),
-        trace_id(client, device.0),
-        trace_id(client, module.0),
-        trace_client(client),
-    ];
-    log_tla_event(ec, "WebGPU", "GetCompilationInfo", args);
-}
-
-/// Trace an asynchronous pipeline creation call with its pipeline id.
-#[track_caller]
-pub(crate) fn trace_async_pipeline_call(
-    ec: &mut dyn ExecutionContext<Types>,
-    event: &str,
-    client: ClientId,
-    request: RequestId,
-    device: ObjectId,
-    pipeline: ObjectId,
-) {
-    let args = vec![
-        trace_id(client, request.0),
-        trace_id(client, device.0),
-        trace_id(client, pipeline.0),
-        trace_client(client),
-    ];
-    log_tla_event(ec, "WebGPU", event, args);
-}
-
-/// Trace the content-timeline creation of a script-visible WebGPU object.
-#[track_caller]
-pub(crate) fn trace_create_object(
-    ec: &mut dyn ExecutionContext<Types>,
-    client: ClientId,
-    object: ObjectId,
-    device: ObjectId,
-    kind: &str,
-) {
-    let args = vec![
-        trace_id(client, object.0),
-        trace_id(client, device.0),
-        String::from(kind),
-        trace_client(client),
-    ];
-    log_tla_event(ec, "WebGPU", "CreateObject", args);
-}
-
-/// Trace the content-timeline creation of an async-created pipeline wrapper.
-#[track_caller]
-pub(crate) fn trace_resolve_object(
-    ec: &mut dyn ExecutionContext<Types>,
-    client: ClientId,
-    object: ObjectId,
-    device: ObjectId,
-    kind: &str,
-) {
-    let args = vec![
-        trace_id(client, object.0),
-        trace_id(client, device.0),
-        String::from(kind),
-        trace_client(client),
-    ];
-    log_tla_event(ec, "WebGPU", "ResolveObject", args);
-}
-
-/// Trace an adapter created by the content-timeline resolution steps.
-#[track_caller]
-pub(crate) fn trace_adapter_created(
-    ec: &mut dyn ExecutionContext<Types>,
-    client: ClientId,
-    request: RequestId,
-    adapter: ObjectId,
-) {
-    let args = vec![
-        trace_id(client, request.0),
-        trace_id(client, adapter.0),
-        trace_client(client),
-    ];
-    log_tla_event(ec, "WebGPU", "AdapterCreated", args);
-}
-
-/// Trace a device and queue created by the content-timeline resolution steps.
-#[track_caller]
-pub(crate) fn trace_device_created(
-    ec: &mut dyn ExecutionContext<Types>,
-    client: ClientId,
-    request: RequestId,
-    device: ObjectId,
-    queue: ObjectId,
-) {
-    let args = vec![
-        trace_id(client, request.0),
-        trace_id(client, device.0),
-        trace_id(client, queue.0),
-        trace_client(client),
-    ];
-    log_tla_event(ec, "WebGPU", "DeviceCreated", args);
-}
-
-/// Trace a script-timeline method call with its object-id arguments.
-#[track_caller]
-pub(crate) fn trace_method_call(
-    ec: &mut dyn ExecutionContext<Types>,
-    client: ClientId,
-    event: &str,
-    objects: Vec<ObjectId>,
-) {
-    let mut args: Vec<String> = objects
-        .into_iter()
-        .map(|object| trace_id(client, object.0))
-        .collect();
-    args.push(trace_client(client));
-    log_tla_event(ec, "WebGPU", event, args);
-}
-
-/// Trace a script-timeline event with already-rendered trace arguments.
-#[track_caller]
-pub(crate) fn trace_event(
-    ec: &mut dyn ExecutionContext<Types>,
-    client: ClientId,
-    event: &str,
-    mut args: Vec<String>,
-) {
-    args.push(trace_client(client));
-    log_tla_event(ec, "WebGPU", event, args);
-}
-
-/// Trace the settlement of such a promise, where script can observe the order.
-#[track_caller]
-pub(crate) fn trace_promise_settled(
-    ec: &mut dyn ExecutionContext<Types>,
-    client: ClientId,
-    request: RequestId,
-) {
-    log_tla_event(
-        ec,
-        "WebGPU",
-        "Settle",
-        vec![trace_id(client, request.0), trace_client(client)],
-    );
-}
-
-/// Trace a promise call made on `navigator.gpu`, which has no GPUDevice.
-pub(crate) fn trace_promise_call_without_device(
-    ec: &mut dyn ExecutionContext<Types>,
-    event: &str,
-    client: ClientId,
-    request: RequestId,
-    adapter: ObjectId,
-) {
-    let args = vec![
-        trace_id(client, request.0),
-        String::from("none"),
-        trace_id(client, adapter.0),
-        trace_client(client),
-    ];
-    log_tla_event(ec, "WebGPU", event, args);
 }
 
 /// <https://www.w3.org/TR/webgpu/#abstract-opdef-validate-texture-format-required-features>
@@ -302,7 +81,7 @@ pub(crate) fn next_request_id(next: &Rc<Cell<usize>>) -> RequestId {
 pub(crate) fn send_call(
     ec: &mut dyn ExecutionContext<Types>,
     client: ClientId,
-    call: Call,
+    call: DeviceTimeline,
 ) -> Completion<(), Types> {
     send_call_with_shmem(ec, client, call, HashMap::new())
 }
@@ -310,14 +89,17 @@ pub(crate) fn send_call(
 pub(crate) fn send_call_with_shmem(
     ec: &mut dyn ExecutionContext<Types>,
     client: ClientId,
-    call: Call,
+    call: DeviceTimeline,
     shmem: HashMap<usize, IpcSharedRegion>,
 ) -> Completion<(), Types> {
     with_global_scope(ec, |global_scope, _ec| {
         let graphics_sender = global_scope
             .graphics_sender()
             .expect("WebGPU command requires a graphics sender");
-        let command = GraphicsCommand::WebGpu(WebGpuCommand::Call { client, call });
+        let command = GraphicsCommand::WebGpu(WebGpuCommand::DeviceTimeline {
+            client,
+            steps: call,
+        });
         let result = if shmem.is_empty() {
             graphics_sender.send(command)
         } else {
@@ -340,16 +122,16 @@ pub(crate) fn add_pending(
     })
 }
 
-/// Queue the event-loop task that runs a WebGPU reply.
-pub(crate) fn handle_webgpu_reply(
+/// Run the content-timeline steps carried by a WebGPU reply.
+pub(crate) fn run_content_timeline_steps(
     ec: &mut dyn ExecutionContext<Types>,
     reply: WebGpuReply,
 ) -> Completion<(), Types> {
     let client = reply.client;
-    let body = reply.body;
+    let steps = reply.steps;
     with_global_scope(ec, |global_scope, ec| {
-        match body {
-            WebGpuReplyBody::Adapter { request, adapter } => {
+        match steps {
+            ContentTimelineSteps::Adapter { request, adapter } => {
                 Gpu::resolve_request_adapter(
                     global_scope,
                     client,
@@ -358,7 +140,7 @@ pub(crate) fn handle_webgpu_reply(
                     ec,
                 )?;
             }
-            WebGpuReplyBody::Device {
+            ContentTimelineSteps::Device {
                 request,
                 device,
                 queue,
@@ -374,22 +156,22 @@ pub(crate) fn handle_webgpu_reply(
                     ec,
                 )?;
             }
-            WebGpuReplyBody::Map { request, result } => {
+            ContentTimelineSteps::Map { request, result } => {
                 GpuBuffer::resolve_map_reply(global_scope, request, result, ec)?;
             }
-            WebGpuReplyBody::WorkDone { request } => {
+            ContentTimelineSteps::WorkDone { request } => {
                 GpuQueue::resolve_on_submitted_work_done(global_scope, client, request, ec)?;
             }
-            WebGpuReplyBody::ErrorScope { request, result } => {
+            ContentTimelineSteps::ErrorScope { request, result } => {
                 GpuDevice::resolve_pop_error_scope(global_scope, request, result, ec)?;
             }
-            WebGpuReplyBody::UncapturedError { device, error } => {
+            ContentTimelineSteps::UncapturedError { device, error } => {
                 GpuDevice::resolve_uncaptured_error(device, error, ec)?;
             }
-            WebGpuReplyBody::CompilationInfo { request, messages } => {
+            ContentTimelineSteps::CompilationInfo { request, messages } => {
                 GpuShaderModule::resolve_get_compilation_info(global_scope, request, messages, ec)?;
             }
-            WebGpuReplyBody::ComputePipeline { request, result } => {
+            ContentTimelineSteps::ComputePipeline { request, result } => {
                 GpuComputePipeline::resolve_create_compute_pipeline(
                     global_scope,
                     client,
@@ -398,7 +180,7 @@ pub(crate) fn handle_webgpu_reply(
                     ec,
                 )?;
             }
-            WebGpuReplyBody::RenderPipeline { request, result } => {
+            ContentTimelineSteps::RenderPipeline { request, result } => {
                 GpuRenderPipeline::resolve_create_render_pipeline(
                     global_scope,
                     client,
@@ -407,7 +189,7 @@ pub(crate) fn handle_webgpu_reply(
                     ec,
                 )?;
             }
-            WebGpuReplyBody::DeviceLost {
+            ContentTimelineSteps::DeviceLost {
                 device,
                 reason,
                 message,
@@ -456,9 +238,9 @@ pub(crate) fn flush_if_needed(ec: &mut dyn ExecutionContext<Types>) -> Completio
         let graphics_sender = global_scope
             .graphics_sender()
             .expect("WebGPU flush requires a graphics sender");
-        let command = GraphicsCommand::WebGpu(WebGpuCommand::Call {
+        let command = GraphicsCommand::WebGpu(WebGpuCommand::DeviceTimeline {
             client,
-            call: Call::Flush,
+            steps: DeviceTimeline::Flush,
         });
         if let Err(send_error) = graphics_sender.send(command) {
             log::error!("failed to flush WebGPU work: {send_error}");

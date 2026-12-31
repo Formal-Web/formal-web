@@ -269,6 +269,7 @@ async function queueOperationValidation() {
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
   await mapBuffer.mapAsync(GPUMapMode.READ);
+  mapBuffer.getMappedRange();
   device.queue.writeBuffer(mapBuffer, 0, new Uint8Array(4));
   mapBuffer.unmap();
   device.queue.writeBuffer(mapBuffer, 0, new Uint8Array(4));

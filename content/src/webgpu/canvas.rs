@@ -4,7 +4,7 @@ use std::rc::Rc;
 use ipc_messages::content::{CanvasId, DocumentId, Event as ContentEvent};
 use ipc_messages::graphics::GraphicsCommand;
 use ipc_messages::webgpu::{
-    Call, CanvasAlphaMode, CanvasPresentationData, ClientId, ObjectId, WebGpuCommand,
+    CanvasAlphaMode, CanvasPresentationData, ClientId, DeviceTimeline, ObjectId, WebGpuCommand,
 };
 use js_engine::{Completion, ExecutionContext, gc_struct};
 use wgpu_types::{
@@ -13,10 +13,10 @@ use wgpu_types::{
 
 use crate::html::{GlobalScopeKind, HTMLElement, OffscreenCanvas, canvas_dimensions_from_element};
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::send_call;
 use crate::webgpu::texture::GpuTexture;
-use crate::webgpu::{trace_create_object, validate_texture_format_required_features};
+use crate::webgpu::{trace_client, trace_id, validate_texture_format_required_features};
 use crate::webidl::dom_exception::invalid_state_error_value;
 
 /// The canvas a ``GPUCanvasContext`` is bound to.
@@ -191,7 +191,7 @@ impl GpuCanvasContext {
         send_call(
             ec,
             client,
-            Call::ConfigureCanvas {
+            DeviceTimeline::ConfigureCanvasSteps {
                 device,
                 format,
                 view_formats,
@@ -273,12 +273,16 @@ impl GpuCanvasContext {
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(texture_id))
         })?;
-        trace_create_object(
+        log_tla_event(
             ec,
-            configuration.client,
-            texture_id,
-            configuration.device,
-            "texture",
+            "WebGPU",
+            "CreateObject",
+            vec![
+                trace_id(configuration.client, texture_id.0),
+                trace_id(configuration.client, configuration.device.0),
+                String::from("texture"),
+                trace_client(configuration.client),
+            ],
         );
         let texture_descriptor = TextureDescriptor {
             usage: descriptor.usage
@@ -291,7 +295,7 @@ impl GpuCanvasContext {
         send_call(
             ec,
             configuration.client,
-            Call::CreateCanvasTexture {
+            DeviceTimeline::CreateCanvasTextureInitialisationSteps {
                 device: configuration.device,
                 texture: texture_id,
                 canvas_id: self.state.borrow().canvas_id,
@@ -397,9 +401,9 @@ pub(crate) fn take_presentations(
             let graphics_sender = global_scope
                 .graphics_sender()
                 .expect("WebGPU canvas presentation requires a graphics sender");
-            let command = GraphicsCommand::WebGpu(WebGpuCommand::Call {
+            let command = GraphicsCommand::WebGpu(WebGpuCommand::DeviceTimeline {
                 client,
-                call: Call::Present { presentations },
+                steps: DeviceTimeline::Present { presentations },
             });
             if let Err(error) = graphics_sender.send(command) {
                 log::error!("failed to send WebGPU Present command: {error}");

@@ -1,16 +1,16 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ipc_messages::webgpu::{Call, ClientId, ObjectId};
+use ipc_messages::webgpu::{ClientId, DeviceTimeline, ObjectId};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
 use wgpu_types::{QuerySetDescriptor, QueryType};
 
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
-use crate::webgpu::{send_call, trace_create_object, trace_method_call};
+use crate::webgpu::{send_call, trace_client, trace_id};
 
 /// <https://www.w3.org/TR/webgpu/#gpuqueryset>
 #[gc_struct]
@@ -78,8 +78,20 @@ impl GpuQuerySet {
             return Ok(());
         }
         let query_set = self.handle.id();
-        trace_method_call(ec, self.client, "QuerySetDestroyCall", vec![query_set]);
-        send_call(ec, self.client, Call::DestroyQuerySet { query_set })
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "QuerySetDestroyCall",
+            vec![
+                trace_id(self.client, query_set.0),
+                trace_client(self.client),
+            ],
+        );
+        send_call(
+            ec,
+            self.client,
+            DeviceTimeline::QuerySetDestroySubsequentSteps { query_set },
+        )
     }
 
     pub(crate) fn create(
@@ -94,11 +106,21 @@ impl GpuQuerySet {
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(id))
         })?;
-        trace_create_object(ec, client, id, device, "querySet");
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "CreateObject",
+            vec![
+                trace_id(client, id.0),
+                trace_id(client, device.0),
+                String::from("querySet"),
+                trace_client(client),
+            ],
+        );
         send_call(
             ec,
             client,
-            Call::CreateQuerySet {
+            DeviceTimeline::CreateQuerySetInitialisationSteps {
                 device,
                 query_set: id,
                 descriptor: descriptor.clone(),

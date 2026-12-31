@@ -1,16 +1,16 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ipc_messages::webgpu::{Call, ClientId, ObjectId};
+use ipc_messages::webgpu::{ClientId, DeviceTimeline, ObjectId};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
 use wgpu_types::SamplerDescriptor;
 
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
-use crate::webgpu::{send_call, trace_create_object};
+use crate::webgpu::{send_call, trace_client, trace_id};
 
 /// <https://www.w3.org/TR/webgpu/#gpusampler>
 #[gc_struct]
@@ -42,11 +42,21 @@ impl GpuSampler {
         let handle = with_global_scope(ec, |global_scope, _ec| {
             Ok(global_scope.webgpu_object_handle(sampler_id))
         })?;
-        trace_create_object(ec, client, sampler_id, device, "sampler");
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "CreateObject",
+            vec![
+                trace_id(client, sampler_id.0),
+                trace_id(client, device.0),
+                String::from("sampler"),
+                trace_client(client),
+            ],
+        );
         send_call(
             ec,
             client,
-            Call::CreateSampler {
+            DeviceTimeline::CreateSamplerInitialisationSteps {
                 device,
                 sampler: sampler_id,
                 descriptor: descriptor.clone(),

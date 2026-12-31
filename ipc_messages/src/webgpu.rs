@@ -639,10 +639,10 @@ pub enum CompilationMessageKind {
     Info,
 }
 
-/// A WebGPU call sent from content to the graphics process.
+/// Steps issued to the Device timeline by the content timeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Call {
-    RequestAdapter {
+pub enum DeviceTimeline {
+    RequestAdapterInitialisationSteps {
         /// The request id this message answers.
         request: RequestId,
         /// The backend adapter object id.
@@ -650,7 +650,7 @@ pub enum Call {
         /// The `options` field.
         options: AdapterOptions,
     },
-    RequestDevice {
+    RequestDeviceInitialisationSteps {
         /// The request id this message answers.
         request: RequestId,
         /// The backend adapter object id.
@@ -666,7 +666,7 @@ pub enum Call {
         /// <https://www.w3.org/TR/webgpu/#dom-gpudevicedescriptor-requiredlimits>
         required_limits: Vec<(String, u64)>,
     },
-    CreateBuffer {
+    CreateBufferInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The backend buffer object id.
@@ -674,11 +674,11 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: BufferDescriptor<String>,
     },
-    DestroyBuffer {
+    BufferDestroySubsequentSteps {
         /// The backend buffer object id.
         buffer: ObjectId,
     },
-    MapAsync {
+    MapAsyncValidationSteps {
         /// The backend device object id.
         device: ObjectId,
         /// The backend buffer object id.
@@ -692,7 +692,7 @@ pub enum Call {
         /// The byte length of the range.
         size: u64,
     },
-    Unmap {
+    BufferUnmapSubsequentSteps {
         /// The backend buffer object id.
         buffer: ObjectId,
         /// The `data_shmem_key` field.
@@ -700,7 +700,7 @@ pub enum Call {
         /// The `data_len` field.
         data_len: usize,
     },
-    WriteBuffer {
+    QueueWriteBufferSubsequentSteps {
         /// The `queue` field.
         queue: ObjectId,
         /// The backend buffer object id.
@@ -712,7 +712,7 @@ pub enum Call {
         /// The `data_len` field.
         data_len: usize,
     },
-    CreateShaderModule {
+    CreateShaderModuleInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `module` field.
@@ -720,13 +720,13 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: ShaderModuleDescriptor,
     },
-    GetCompilationInfo {
+    GetCompilationInfoSynchronizationSteps {
         /// The `module` field.
         module: ObjectId,
         /// The request id this message answers.
         request: RequestId,
     },
-    CreateComputePipeline {
+    CreateComputePipelineInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `pipeline` field.
@@ -734,7 +734,7 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: ComputePipelineDescriptor,
     },
-    CreateComputePipelineAsync {
+    CreateComputePipelineAsyncInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `pipeline` field.
@@ -744,7 +744,7 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: ComputePipelineDescriptor,
     },
-    GetBindGroupLayout {
+    GetBindGroupLayoutInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `pipeline` field.
@@ -754,7 +754,7 @@ pub enum Call {
         /// The bind group index.
         index: u32,
     },
-    CreateBindGroup {
+    CreateBindGroupInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The backend bind group object id.
@@ -762,19 +762,19 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: BindGroupDescriptor,
     },
-    CreateCommandEncoder {
+    CreateCommandEncoderInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The backend command encoder object id.
         encoder: ObjectId,
     },
-    CommandEncoderAction {
+    CommandEncoderSubsequentSteps {
         /// The backend command encoder object id.
         encoder: ObjectId,
         /// The action to perform.
         action: CommandEncoderAction,
     },
-    Finish {
+    CommandEncoderFinishSteps {
         /// The `device` field.
         device: ObjectId,
         /// The command buffer object id.
@@ -782,39 +782,39 @@ pub enum Call {
         /// The backend command encoder object id.
         encoder: ObjectId,
     },
-    Submit {
+    QueueSubmitSubsequentSteps {
         /// The `queue` field.
         queue: ObjectId,
         /// The `command_buffers` field.
         command_buffers: Vec<ObjectId>,
     },
-    OnSubmittedWorkDone {
+    OnSubmittedWorkDoneSynchronizationSteps {
         /// The `queue` field.
         queue: ObjectId,
         /// The request id this message answers.
         request: RequestId,
     },
-    PushErrorScope {
+    PushErrorScopeSubsequentSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `filter` field.
         filter: ErrorFilter,
     },
-    PopErrorScope {
+    PopErrorScopeCheckSteps {
         /// The `device` field.
         device: ObjectId,
         /// The request id this message answers.
         request: RequestId,
     },
-    DestroyDevice {
+    DeviceDestroySubsequentSteps {
         /// The `device` field.
         device: ObjectId,
     },
-    MapAsyncEarlyReject {
+    MapAsyncEarlyRejectSteps {
         /// The backend device object id.
         device: ObjectId,
     },
-    CreateTexture {
+    CreateTextureInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `texture` field.
@@ -822,11 +822,11 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
     },
-    DestroyTexture {
+    TextureDestroySubsequentSteps {
         /// The `texture` field.
         texture: ObjectId,
     },
-    CreateTextureView {
+    CreateTextureViewInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `texture` field.
@@ -838,7 +838,7 @@ pub enum Call {
         /// <https://www.w3.org/TR/webgpu/#dom-gputextureviewdescriptor-swizzle>
         swizzle: String,
     },
-    ConfigureCanvas {
+    ConfigureCanvasSteps {
         /// The `device` field.
         device: ObjectId,
         /// <https://www.w3.org/TR/webgpu/#dom-gpucanvasconfiguration-format>
@@ -850,7 +850,7 @@ pub enum Call {
         /// The canvas height in pixels.
         height: u32,
     },
-    CreateSampler {
+    CreateSamplerInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `sampler` field.
@@ -858,7 +858,7 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: SamplerDescriptor<String>,
     },
-    CreateBindGroupLayout {
+    CreateBindGroupLayoutInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `layout` field.
@@ -866,7 +866,7 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: BindGroupLayoutDescriptor,
     },
-    CreatePipelineLayout {
+    CreatePipelineLayoutInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `layout` field.
@@ -874,7 +874,7 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: PipelineLayoutDescriptor,
     },
-    CreateRenderPipeline {
+    CreateRenderPipelineInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `pipeline` field.
@@ -882,7 +882,7 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: Box<RenderPipelineDescriptor>,
     },
-    CreateRenderPipelineAsync {
+    CreateRenderPipelineAsyncInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `pipeline` field.
@@ -892,7 +892,7 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: Box<RenderPipelineDescriptor>,
     },
-    WriteTexture {
+    QueueWriteTextureSubsequentSteps {
         /// The `queue` field.
         queue: ObjectId,
         /// The destination object id.
@@ -906,7 +906,7 @@ pub enum Call {
         /// The byte length of the range.
         size: Extent3d,
     },
-    CreateCanvasTexture {
+    CreateCanvasTextureInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The `texture` field.
@@ -922,7 +922,7 @@ pub enum Call {
         /// The `presentations` field.
         presentations: Vec<CanvasPresentationData>,
     },
-    CreateQuerySet {
+    CreateQuerySetInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The backend query set object id.
@@ -930,11 +930,11 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: QuerySetDescriptor<String>,
     },
-    DestroyQuerySet {
+    QuerySetDestroySubsequentSteps {
         /// The backend query set object id.
         query_set: ObjectId,
     },
-    CreateRenderBundleEncoder {
+    CreateRenderBundleEncoderInitialisationSteps {
         /// The `device` field.
         device: ObjectId,
         /// The backend render bundle encoder object id.
@@ -942,13 +942,13 @@ pub enum Call {
         /// The descriptor carried by the operation.
         descriptor: RenderBundleEncoderDescriptorData,
     },
-    RenderBundleEncoderAction {
+    RenderBundleEncoderSubsequentSteps {
         /// The backend render bundle encoder object id.
         encoder: ObjectId,
         /// The action to perform.
         action: RenderBundleEncoderAction,
     },
-    FinishRenderBundle {
+    FinishRenderBundleFinishSteps {
         /// The `device` field.
         device: ObjectId,
         /// The backend render bundle encoder object id.
@@ -986,11 +986,11 @@ pub enum WebGpuCommand {
         /// The `canvas_id` field.
         canvas_id: crate::content::CanvasId,
     },
-    Call {
+    DeviceTimeline {
         /// The `client` field.
         client: ClientId,
-        /// The `call` field.
-        call: Call,
+        /// The `steps` field.
+        steps: DeviceTimeline,
     },
 }
 
@@ -1025,9 +1025,9 @@ pub enum ComputePipelineResult {
 
 pub type RenderPipelineResult = ComputePipelineResult;
 
-/// The body of a WebGPU reply from the graphics process.
+/// Steps issued to a content timeline by the graphics process.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum WebGpuReplyBody {
+pub enum ContentTimelineSteps {
     Adapter {
         /// The request id this message answers.
         request: RequestId,
@@ -1099,8 +1099,8 @@ pub enum WebGpuReplyBody {
 pub struct WebGpuReply {
     /// The client this reply belongs to.
     pub client: ClientId,
-    /// The reply payload.
-    pub body: WebGpuReplyBody,
+    /// The content timeline steps.
+    pub steps: ContentTimelineSteps,
 }
 
 /// Map a WebGPU feature name to the wgpu feature bit.

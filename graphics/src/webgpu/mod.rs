@@ -21,14 +21,14 @@ use ipc::{IpcSender, IpcSharedRegion, SharedBytes};
 use ipc_messages::content::CanvasId;
 use ipc_messages::webgpu::{
     AdapterOptions, AdapterReply, BindGroupDescriptor, BindGroupLayoutDescriptor,
-    BindGroupResourceDescriptor, Call, CanvasAlphaMode, CanvasPresentationData, ClientId,
+    BindGroupResourceDescriptor, CanvasAlphaMode, CanvasPresentationData, ClientId,
     CommandEncoderAction, CompilationMessageData, CompilationMessageKind, ComputeOp,
-    ComputePipelineDescriptor, ComputePipelineResult, DebugGroupAction, DeviceRequestError,
-    EncoderOp, ErrorFilter, ErrorScopeResult, GpuErrorData, GpuErrorKind, MapResult, ObjectId,
-    PipelineLayoutDescriptor, RenderBundleEncoderAction, RenderBundleEncoderDescriptorData,
-    RenderOp, RenderPassDescriptorData, RenderPassTimestampWritesData, RenderPipelineDescriptor,
-    RenderPipelineResult, RequestId, ShaderModuleDescriptor, VertexBufferLayoutData, WebGpuCommand,
-    WebGpuReply, WebGpuReplyBody,
+    ComputePipelineDescriptor, ComputePipelineResult, ContentTimelineSteps, DebugGroupAction,
+    DeviceRequestError, DeviceTimeline, EncoderOp, ErrorFilter, ErrorScopeResult, GpuErrorData,
+    GpuErrorKind, MapResult, ObjectId, PipelineLayoutDescriptor, RenderBundleEncoderAction,
+    RenderBundleEncoderDescriptorData, RenderOp, RenderPassDescriptorData,
+    RenderPassTimestampWritesData, RenderPipelineDescriptor, RenderPipelineResult, RequestId,
+    ShaderModuleDescriptor, VertexBufferLayoutData, WebGpuCommand, WebGpuReply,
 };
 use log::{error, info};
 use usage::{Subresource, Usage, UsageScope};
@@ -377,12 +377,12 @@ impl Drop for WebGpuRuntime {
     }
 }
 
-struct ClientState {
-    /// The WebGPU client this entry belongs to.
+struct ContentTimeline {
+    /// The WebGPU client this content timeline belongs to.
     client: ClientId,
-    /// The channel replies are sent on.
+    /// The channel content timeline steps are sent on.
     reply: IpcSender<WebGpuReply>,
-    /// The per-client backend object table.
+    /// The per-content-timeline backend object table.
     objects: HashMap<ObjectId, Resource>,
     /// Objects whose content-side wrappers were collected while live command
     /// work still referenced them.
@@ -401,34 +401,34 @@ struct ClientState {
     next_presentation_texture_id: u64,
 }
 
-impl ClientState {
-    fn reply(&self, body: WebGpuReplyBody) {
-        self.reply_sender().send(body);
+impl ContentTimeline {
+    fn queue_content_timeline_steps(&self, steps: ContentTimelineSteps) {
+        self.steps_sender().queue_content_timeline_steps(steps);
     }
 
-    fn reply_sender(&self) -> ClientReply {
-        ClientReply {
+    fn steps_sender(&self) -> ContentTimelineStepsSender {
+        ContentTimelineStepsSender {
             client: self.client,
             reply: self.reply.clone(),
         }
     }
 }
 
-/// A cloned reply channel for a client, carried by timeline-event steps.
-struct ClientReply {
-    /// The WebGPU client this reply belongs to.
+/// A cloned sender for content timeline steps, carried by timeline-event steps.
+struct ContentTimelineStepsSender {
+    /// The WebGPU client this content timeline belongs to.
     client: ClientId,
-    /// The client's reply sender.
+    /// The content timeline's reply sender.
     reply: IpcSender<WebGpuReply>,
 }
 
-impl ClientReply {
-    fn send(&self, body: WebGpuReplyBody) {
+impl ContentTimelineStepsSender {
+    fn queue_content_timeline_steps(&self, steps: ContentTimelineSteps) {
         if let Err(send_error) = self.reply.send(WebGpuReply {
             client: self.client,
-            body,
+            steps,
         }) {
-            error!("[webgpu] failed to send reply: {send_error}");
+            error!("[webgpu] failed to send content timeline steps: {send_error}");
         }
     }
 }
@@ -483,7 +483,7 @@ fn texture_aspect_label(aspect: wgpu::TextureAspect) -> &'static str {
     }
 }
 
-fn bind_group_usage_scope(client: &ClientState, group: Option<ObjectId>) -> UsageScope {
+fn bind_group_usage_scope(client: &ContentTimeline, group: Option<ObjectId>) -> UsageScope {
     let Some(group) = group else {
         return UsageScope::default();
     };
@@ -493,7 +493,7 @@ fn bind_group_usage_scope(client: &ClientState, group: Option<ObjectId>) -> Usag
     }
 }
 
-fn render_op_usage_scope(client: &ClientState, op: &RenderOp) -> UsageScope {
+fn render_op_usage_scope(client: &ContentTimeline, op: &RenderOp) -> UsageScope {
     let mut scope = UsageScope::default();
     match op {
         RenderOp::SetBindGroup { group, .. } => {
@@ -521,7 +521,7 @@ fn render_op_usage_scope(client: &ClientState, op: &RenderOp) -> UsageScope {
 }
 
 fn render_pass_usage_scope(
-    client: &ClientState,
+    client: &ContentTimeline,
     descriptor: &RenderPassDescriptorData,
 ) -> UsageScope {
     let mut scope = UsageScope::default();
@@ -952,7 +952,7 @@ fn run_webgpu_thread(
     });
     let (event_tx, event_rx) = unbounded::<BackendEvent>();
     let future_pool = FuturePool::new(2);
-    let mut clients: HashMap<ClientId, ClientState> = HashMap::new();
+    let mut clients: HashMap<ClientId, ContentTimeline> = HashMap::new();
     let mut trace_sender: Option<TraceSender> = None;
 
     loop {
@@ -996,7 +996,7 @@ fn run_webgpu_thread(
                             })
                             .collect();
                         for device_id in device_ids {
-                            lose_device(&client, device_id, DeviceLostReason::Unknown, message.clone());
+                            client.lose_device(device_id, DeviceLostReason::Unknown, message.clone());
                         }
                         client.objects.clear();
                     }
@@ -1016,8 +1016,8 @@ fn run_webgpu_thread(
     }
 
     drop(future_pool);
-    for client in clients.values() {
-        dispatch_all_errors(client);
+    for content_timeline in clients.values() {
+        content_timeline.dispatch_all_errors();
     }
     clients.clear();
 }
@@ -1027,7 +1027,7 @@ fn command_client_id(command: &WebGpuCommand) -> Option<ClientId> {
         WebGpuCommand::RegisterClient { client, .. } => *client,
         WebGpuCommand::ReleaseClient { client } => *client,
         WebGpuCommand::ReleaseObjects { client, .. } => *client,
-        WebGpuCommand::Call { client, .. } => *client,
+        WebGpuCommand::DeviceTimeline { client, .. } => *client,
         WebGpuCommand::ReleaseCanvas { .. } => return None,
     })
 }
@@ -1047,7 +1047,7 @@ fn handle_incoming(
     event_tx: &Sender<BackendEvent>,
     future_pool: &FuturePool,
     presentation_tx: &Sender<WebGpuPresentationEvent>,
-    clients: &mut HashMap<ClientId, ClientState>,
+    clients: &mut HashMap<ClientId, ContentTimeline>,
     trace_sender: &Option<TraceSender>,
     incoming: WebGpuIncoming,
 ) {
@@ -1056,7 +1056,7 @@ fn handle_incoming(
             info!("[webgpu] register client {client:?}");
             clients.insert(
                 client,
-                ClientState {
+                ContentTimeline {
                     client,
                     reply,
                     objects: HashMap::new(),
@@ -1091,42 +1091,39 @@ fn handle_incoming(
                     })
                     .collect();
                 for device_id in device_ids {
-                    lose_device(
-                        &released,
-                        device_id,
-                        DeviceLostReason::Unknown,
-                        String::new(),
-                    );
+                    released.lose_device(device_id, DeviceLostReason::Unknown, String::new());
                 }
                 released.objects.clear();
             }
         }
         WebGpuCommand::ReleaseObjects { client, objects } => {
-            if let Some(client_state) = clients.get_mut(&client) {
-                client_state.pending_releases.extend(objects);
-                flush_pending_releases(client_state);
+            if let Some(content_timeline) = clients.get_mut(&client) {
+                content_timeline.pending_releases.extend(objects);
+                flush_pending_releases(content_timeline);
             }
         }
-        WebGpuCommand::Call { client, call } => {
-            let Some(client_state) = clients.get_mut(&client) else {
-                error!("[webgpu] call for unregistered client {client:?}");
+        WebGpuCommand::DeviceTimeline { client, steps } => {
+            let Some(content_timeline) = clients.get_mut(&client) else {
+                error!("[webgpu] device timeline steps for unregistered client {client:?}");
                 return;
             };
-            let finish_resources = match &call {
-                Call::Finish { encoder, .. } => match client_state.objects.get(encoder) {
-                    Some(Resource::CommandEncoder(encoder)) => {
-                        Some(collect_command_buffer_resources(
-                            &client_state.objects,
-                            &encoder.operations,
-                        ))
+            let finish_resources = match &steps {
+                DeviceTimeline::CommandEncoderFinishSteps { encoder, .. } => {
+                    match content_timeline.objects.get(encoder) {
+                        Some(Resource::CommandEncoder(encoder)) => {
+                            Some(collect_command_buffer_resources(
+                                &content_timeline.objects,
+                                &encoder.operations,
+                            ))
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                },
-                Call::FinishRenderBundle { encoder, .. } => {
-                    match client_state.objects.get(encoder) {
+                }
+                DeviceTimeline::FinishRenderBundleFinishSteps { encoder, .. } => {
+                    match content_timeline.objects.get(encoder) {
                         Some(Resource::RenderBundleEncoder(encoder)) => {
                             Some(collect_render_bundle_resources(
-                                &client_state.objects,
+                                &content_timeline.objects,
                                 &encoder.operations,
                             ))
                         }
@@ -1135,22 +1132,24 @@ fn handle_incoming(
                 }
                 _ => None,
             };
-            let mapped_at_creation_buffer = match &call {
-                Call::CreateBuffer {
+            let mapped_at_creation_buffer = match &steps {
+                DeviceTimeline::CreateBufferInitialisationSteps {
                     buffer, descriptor, ..
                 } if descriptor.mapped_at_creation => Some(*buffer),
                 _ => None,
             };
-            let map_async_request = match &call {
-                Call::MapAsync {
+            let map_async_request = match &steps {
+                DeviceTimeline::MapAsyncValidationSteps {
                     buffer, request, ..
                 } => Some((*buffer, *request)),
                 _ => None,
             };
-            let mut traced = client_state.trace_sender.as_ref().and_then(|_| {
-                trace::traced_operation(&call, |queue| match client_state.objects.get(&queue) {
-                    Some(Resource::Queue { device }) => Some(*device),
-                    _ => None,
+            let mut traced = content_timeline.trace_sender.as_ref().and_then(|_| {
+                trace::traced_operation(&steps, |queue| {
+                    match content_timeline.objects.get(&queue) {
+                        Some(Resource::Queue { device }) => Some(*device),
+                        _ => None,
+                    }
                 })
             });
             if let (Some(operation), Some(resources)) = (traced.as_mut(), finish_resources.as_ref())
@@ -1163,54 +1162,51 @@ fn handle_incoming(
                         .collect(),
                 );
             }
-            client_state.error_generated.set(false);
+            content_timeline.error_generated.set(false);
             handle_call(
                 instance,
                 event_tx,
                 future_pool,
                 presentation_tx,
-                client_state,
-                call,
+                content_timeline,
+                steps,
                 &incoming.shmem_regions,
             );
-            dispatch_all_errors(client_state);
-            flush_pending_releases(client_state);
-            if let Some(sender) = &client_state.trace_sender
+            content_timeline.dispatch_all_errors();
+            flush_pending_releases(content_timeline);
+            if let Some(sender) = &content_timeline.trace_sender
                 && let Some(operation) = traced
             {
                 trace::log_operation(
                     sender,
-                    client_state.client,
+                    content_timeline.client,
                     operation,
-                    client_state.error_generated.get(),
+                    content_timeline.error_generated.get(),
                 );
             }
             if let Some(buffer) = mapped_at_creation_buffer
-                && matches!(client_state.objects.get(&buffer), Some(Resource::Buffer(_)))
+                && matches!(
+                    content_timeline.objects.get(&buffer),
+                    Some(Resource::Buffer(_))
+                )
             {
                 trace_event(
-                    client_state,
-                    "State",
-                    vec![
-                        trace::trace_id(client_state.client, buffer),
-                        String::from("unavailable"),
-                    ],
+                    content_timeline,
+                    "SetUnavailable",
+                    vec![trace::trace_id(content_timeline.client, buffer)],
                 );
             }
             if let Some((buffer, request)) = map_async_request
                 && matches!(
-                    client_state.objects.get(&buffer),
+                    content_timeline.objects.get(&buffer),
                     Some(Resource::Buffer(resource))
                         if resource.current_map == Some(request)
                 )
             {
                 trace_event(
-                    client_state,
-                    "State",
-                    vec![
-                        trace::trace_id(client_state.client, buffer),
-                        String::from("unavailable"),
-                    ],
+                    content_timeline,
+                    "SetUnavailable",
+                    vec![trace::trace_id(content_timeline.client, buffer)],
                 );
             }
         }
@@ -1219,7 +1215,7 @@ fn handle_incoming(
 
 fn handle_backend_event(
     event_tx: &Sender<BackendEvent>,
-    clients: &mut HashMap<ClientId, ClientState>,
+    clients: &mut HashMap<ClientId, ContentTimeline>,
     poll_request_tx: &Sender<WebGpuPollRequest>,
     event: BackendEvent,
     presentation_tx: &Sender<WebGpuPresentationEvent>,
@@ -1231,8 +1227,8 @@ fn handle_backend_event(
             request,
             success,
         } => {
-            if let Some(client_state) = clients.get_mut(&client) {
-                handle_map_callback(client_state, buffer, request, success);
+            if let Some(content_timeline) = clients.get_mut(&client) {
+                content_timeline.handle_map_callback(buffer, request, success);
             }
         }
         BackendEvent::DeviceLost {
@@ -1241,13 +1237,13 @@ fn handle_backend_event(
             reason,
             message,
         } => {
-            if let Some(client_state) = clients.get_mut(&client) {
-                lose_device(client_state, device, reason, message);
+            if let Some(content_timeline) = clients.get_mut(&client) {
+                content_timeline.lose_device(device, reason, message);
             }
         }
         BackendEvent::Errors { client } => {
-            if let Some(client_state) = clients.get(&client) {
-                dispatch_all_errors(client_state);
+            if let Some(content_timeline) = clients.get(&client) {
+                content_timeline.dispatch_all_errors();
             }
         }
         BackendEvent::AdapterReady {
@@ -1257,62 +1253,13 @@ fn handle_backend_event(
             force_fallback_adapter,
             result,
         } => {
-            if let Some(client_state) = clients.get_mut(&client) {
-                let Some(adapter) = result else {
-                    trace_event(
-                        client_state,
-                        "AdapterReady",
-                        vec![
-                            trace::request_id(client_state.client, request),
-                            trace::trace_id(client_state.client, adapter_id),
-                            String::from("null"),
-                        ],
-                    );
-                    client_state.reply(WebGpuReplyBody::Adapter {
-                        request,
-                        adapter: None,
-                    });
-                    return;
-                };
-                let raw_features = adapter.features();
-                let raw_limits = adapter.limits();
-                let downlevel_flags = adapter.get_downlevel_capabilities().flags;
-                let features = raw_features & Features::all_webgpu_mask();
-                let limits = limits::webgpu_adapter_limits(&raw_limits, raw_features);
-                let info = adapter.get_info();
-                let is_fallback_adapter =
-                    info.device_type == wgpu::DeviceType::Cpu || force_fallback_adapter;
-                let reply = AdapterReply {
-                    features,
-                    limits: limits.clone(),
-                    info,
-                    is_fallback_adapter,
-                };
-                client_state.objects.insert(
-                    adapter_id,
-                    Resource::Adapter(Box::new(AdapterResource {
-                        adapter,
-                        consumed: false,
-                        features,
-                        limits,
-                        raw_features,
-                        raw_limits,
-                        downlevel_flags,
-                    })),
-                );
-                trace_event(
-                    client_state,
-                    "AdapterReady",
-                    vec![
-                        trace::request_id(client_state.client, request),
-                        trace::trace_id(client_state.client, adapter_id),
-                        String::from("adapter"),
-                    ],
-                );
-                client_state.reply(WebGpuReplyBody::Adapter {
+            if let Some(content_timeline) = clients.get_mut(&client) {
+                content_timeline.handle_adapter_ready(
                     request,
-                    adapter: Some(Box::new(reply)),
-                });
+                    adapter_id,
+                    force_fallback_adapter,
+                    result,
+                );
             }
         }
         BackendEvent::DeviceReady {
@@ -1327,65 +1274,20 @@ fn handle_backend_event(
             downlevel_flags,
             result,
         } => {
-            if let Some(client_state) = clients.get_mut(&client) {
-                let limits = *limits;
-                let outcome = if result.is_ok() {
-                    "created"
-                } else {
-                    "operation-error"
-                };
-                trace_event(
-                    client_state,
-                    "DeviceReady",
-                    vec![
-                        trace::request_id(client_state.client, request),
-                        trace::trace_id(client_state.client, device_id),
-                        trace::trace_id(client_state.client, queue_id),
-                        String::from(outcome),
-                    ],
+            if let Some(content_timeline) = clients.get_mut(&client) {
+                content_timeline.handle_device_ready(
+                    event_tx,
+                    poll_request_tx,
+                    request,
+                    adapter_id,
+                    device_id,
+                    queue_id,
+                    *limits,
+                    features,
+                    internal_features,
+                    downlevel_flags,
+                    result,
                 );
-                match result {
-                    Ok(device_and_queue) => {
-                        let (device, queue) = *device_and_queue;
-                        if let Some(Resource::Adapter(adapter_resource)) =
-                            client_state.objects.get_mut(&adapter_id)
-                        {
-                            adapter_resource.consumed = true;
-                        }
-                        let state = create_device_state(
-                            event_tx,
-                            poll_request_tx.clone(),
-                            client,
-                            device_id,
-                            device,
-                            queue,
-                            limits.clone(),
-                            features,
-                            internal_features,
-                            downlevel_flags,
-                        );
-                        client_state
-                            .objects
-                            .insert(device_id, Resource::Device(Rc::new(RefCell::new(state))));
-                        client_state
-                            .objects
-                            .insert(queue_id, Resource::Queue { device: device_id });
-                        client_state.reply(WebGpuReplyBody::Device {
-                            request,
-                            device: device_id,
-                            queue: queue_id,
-                            result: Ok(Box::new(limits)),
-                        });
-                    }
-                    Err(message) => {
-                        client_state.reply(WebGpuReplyBody::Device {
-                            request,
-                            device: device_id,
-                            queue: queue_id,
-                            result: Err(DeviceRequestError::OperationError(message)),
-                        });
-                    }
-                }
             }
         }
         BackendEvent::TimelineEvent {
@@ -1394,29 +1296,8 @@ fn handle_backend_event(
             event,
             data,
         } => {
-            if let Some(client_state) = clients.get(&client)
-                && let Some(state) = device_state(client_state, device)
-            {
-                let listener_pending = state
-                    .borrow()
-                    .timeline_listeners
-                    .iter()
-                    .any(|(listener_event, _)| *listener_event == event);
-                if listener_pending {
-                    let event_name = match &data {
-                        TimelineEventData::WorkDone => "WorkDoneComplete",
-                        TimelineEventData::CompilationInfo(_) => "CompilationInfoComplete",
-                    };
-                    trace_event(
-                        client_state,
-                        event_name,
-                        vec![
-                            trace::request_id(client_state.client, event),
-                            trace::trace_id(client_state.client, device),
-                        ],
-                    );
-                }
-                complete_timeline_event(&state, event, data);
+            if let Some(content_timeline) = clients.get(&client) {
+                content_timeline.handle_timeline_event(device, event, data);
             }
         }
         BackendEvent::PresentationDone(done) => {
@@ -1466,6 +1347,217 @@ fn handle_backend_event(
     }
 }
 
+impl ContentTimeline {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
+    fn handle_adapter_ready(
+        &mut self,
+        request: RequestId,
+        adapter_id: ObjectId,
+        force_fallback_adapter: bool,
+        result: Option<wgpu::Adapter>,
+    ) {
+        // Note: This is the asynchronous continuation of the Device timeline of GPU.requestAdapter (step 3's adapter selection runs on the future pool); it is not a Queue timeline step.
+        // Step 3 (Device timeline): Set adapter to either:
+        // Step 4 (Device timeline): Issue the resolution steps on contentTimeline.
+        let Some(adapter) = result else {
+            trace_event(
+                self,
+                "AdapterReady",
+                vec![
+                    trace::request_id(self.client, request),
+                    trace::trace_id(self.client, adapter_id),
+                    String::from("null"),
+                ],
+            );
+            self.queue_content_timeline_steps(ContentTimelineSteps::Adapter {
+                request,
+                adapter: None,
+            });
+            return;
+        };
+        let raw_features = adapter.features();
+        let raw_limits = adapter.limits();
+        let downlevel_flags = adapter.get_downlevel_capabilities().flags;
+        let features = raw_features & Features::all_webgpu_mask();
+        let limits = limits::webgpu_adapter_limits(&raw_limits, raw_features);
+        let info = adapter.get_info();
+        let is_fallback_adapter =
+            info.device_type == wgpu::DeviceType::Cpu || force_fallback_adapter;
+        let reply = AdapterReply {
+            features,
+            limits: limits.clone(),
+            info,
+            is_fallback_adapter,
+        };
+        self.objects.insert(
+            adapter_id,
+            Resource::Adapter(Box::new(AdapterResource {
+                adapter,
+                consumed: false,
+                features,
+                limits,
+                raw_features,
+                raw_limits,
+                downlevel_flags,
+            })),
+        );
+        trace_event(
+            self,
+            "AdapterReady",
+            vec![
+                trace::request_id(self.client, request),
+                trace::trace_id(self.client, adapter_id),
+                String::from("adapter"),
+            ],
+        );
+        self.queue_content_timeline_steps(ContentTimelineSteps::Adapter {
+            request,
+            adapter: Some(Box::new(reply)),
+        });
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
+    #[allow(clippy::too_many_arguments)]
+    fn handle_device_ready(
+        &mut self,
+        event_tx: &Sender<BackendEvent>,
+        poll_request_tx: &Sender<WebGpuPollRequest>,
+        request: RequestId,
+        adapter_id: ObjectId,
+        device_id: ObjectId,
+        queue_id: ObjectId,
+        limits: Limits,
+        features: Features,
+        internal_features: Features,
+        downlevel_flags: DownlevelFlags,
+        result: Result<Box<(wgpu::Device, wgpu::Queue)>, String>,
+    ) {
+        // Note: This is the asynchronous continuation of Device timeline step 3.4 of GPUAdapter.requestDevice (wgpu device creation runs on the future pool); it is not a Queue timeline step. The content timeline steps run in content from the issued steps.
+        // Step 3.4 (Device timeline): Let device be the result of creating a new device from adapter with descriptor.
+        // Step 3.5 (Device timeline): Set adapter.[[adapter]].[[state]] to
+        let outcome = if result.is_ok() {
+            "created"
+        } else {
+            "operation-error"
+        };
+        trace_event(
+            self,
+            "DeviceReady",
+            vec![
+                trace::request_id(self.client, request),
+                trace::trace_id(self.client, device_id),
+                trace::trace_id(self.client, queue_id),
+                String::from(outcome),
+            ],
+        );
+        match result {
+            Ok(device_and_queue) => {
+                let (device, queue) = *device_and_queue;
+                if let Some(Resource::Adapter(adapter_resource)) = self.objects.get_mut(&adapter_id)
+                {
+                    adapter_resource.consumed = true;
+                }
+                let state = create_device_state(
+                    event_tx,
+                    poll_request_tx.clone(),
+                    self.client,
+                    device_id,
+                    device,
+                    queue,
+                    limits.clone(),
+                    features,
+                    internal_features,
+                    downlevel_flags,
+                );
+                self.objects
+                    .insert(device_id, Resource::Device(Rc::new(RefCell::new(state))));
+                self.objects
+                    .insert(queue_id, Resource::Queue { device: device_id });
+                self.queue_content_timeline_steps(ContentTimelineSteps::Device {
+                    request,
+                    device: device_id,
+                    queue: queue_id,
+                    result: Ok(Box::new(limits)),
+                });
+            }
+            Err(message) => {
+                self.queue_content_timeline_steps(ContentTimelineSteps::Device {
+                    request,
+                    device: device_id,
+                    queue: queue_id,
+                    result: Err(DeviceRequestError::OperationError(message)),
+                });
+            }
+        }
+    }
+
+    fn handle_timeline_event(&self, device: ObjectId, event: RequestId, data: TimelineEventData) {
+        match data {
+            TimelineEventData::WorkDone => self.handle_work_done_complete(device, event),
+            TimelineEventData::CompilationInfo(messages) => {
+                self.handle_compilation_info_complete(device, event, messages)
+            }
+        }
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
+    fn handle_work_done_complete(&self, device: ObjectId, event: RequestId) {
+        // Note: This is the queue timeline completion that Device timeline step 1 waits on; step 2's subsequent content timeline steps run in content from the issued steps.
+        // Step 1 (Device timeline): Let event occur upon the completion of all currently-enqueued operations.
+        // Step 2 (Device timeline): Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
+        let Some(state) = device_state(self, device) else {
+            return;
+        };
+        let listener_pending = state
+            .borrow()
+            .timeline_listeners
+            .iter()
+            .any(|(listener_event, _)| *listener_event == event);
+        if listener_pending {
+            trace_event(
+                self,
+                "WorkDoneComplete",
+                vec![
+                    trace::request_id(self.client, event),
+                    trace::trace_id(self.client, device),
+                ],
+            );
+        }
+        complete_timeline_event(&state, event, TimelineEventData::WorkDone);
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#dom-gpushadermodule-getcompilationinfo>
+    fn handle_compilation_info_complete(
+        &self,
+        device: ObjectId,
+        event: RequestId,
+        messages: Vec<CompilationMessageData>,
+    ) {
+        // Note: This is the shader module creation completion that Device timeline step 1 waits on; it is not a Queue timeline step, and step 2's subsequent content timeline steps run in content from the issued steps.
+        // Step 1 (Device timeline): Let event occur upon the (successful or unsuccessful) completion of shader module creation for this.
+        // Step 2 (Device timeline): Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
+        let Some(state) = device_state(self, device) else {
+            return;
+        };
+        let listener_pending = state
+            .borrow()
+            .timeline_listeners
+            .iter()
+            .any(|(listener_event, _)| *listener_event == event);
+        if listener_pending {
+            trace_event(
+                self,
+                "CompilationInfoComplete",
+                vec![
+                    trace::request_id(self.client, event),
+                    trace::trace_id(self.client, device),
+                ],
+            );
+        }
+        complete_timeline_event(&state, event, TimelineEventData::CompilationInfo(messages));
+    }
+}
+
 /// <https://www.w3.org/TR/webgpu/#abstract-opdef-listen-for-timeline-event>
 fn listen_for_timeline_event(
     state: &Rc<RefCell<DeviceState>>,
@@ -1510,12 +1602,12 @@ fn handle_call(
     event_tx: &Sender<BackendEvent>,
     future_pool: &FuturePool,
     presentation_tx: &Sender<WebGpuPresentationEvent>,
-    client: &mut ClientState,
-    call: Call,
+    client: &mut ContentTimeline,
+    call: DeviceTimeline,
     shmem_regions: &HashMap<usize, IpcSharedRegion>,
 ) {
     match call {
-        Call::RequestAdapter {
+        DeviceTimeline::RequestAdapterInitialisationSteps {
             request,
             adapter,
             options,
@@ -1528,7 +1620,7 @@ fn handle_call(
             adapter,
             options,
         ),
-        Call::RequestDevice {
+        DeviceTimeline::RequestDeviceInitialisationSteps {
             request,
             adapter,
             device,
@@ -1548,13 +1640,15 @@ fn handle_call(
             required_features,
             required_limits,
         ),
-        Call::CreateBuffer {
+        DeviceTimeline::CreateBufferInitialisationSteps {
             device,
             buffer,
             descriptor,
         } => handle_create_buffer(client, device, buffer, descriptor),
-        Call::DestroyBuffer { buffer } => handle_destroy_buffer(client, buffer),
-        Call::MapAsync {
+        DeviceTimeline::BufferDestroySubsequentSteps { buffer } => {
+            handle_destroy_buffer(client, buffer)
+        }
+        DeviceTimeline::MapAsyncValidationSteps {
             device,
             buffer,
             request,
@@ -1564,12 +1658,12 @@ fn handle_call(
         } => handle_map_async(
             event_tx, client, device, buffer, request, mode_flags, offset, size,
         ),
-        Call::Unmap {
+        DeviceTimeline::BufferUnmapSubsequentSteps {
             buffer,
             data_shmem_key,
             data_len,
         } => handle_unmap(client, buffer, data_shmem_key, data_len, shmem_regions),
-        Call::WriteBuffer {
+        DeviceTimeline::QueueWriteBufferSubsequentSteps {
             queue,
             buffer,
             offset,
@@ -1584,58 +1678,64 @@ fn handle_call(
             data_len,
             shmem_regions,
         ),
-        Call::CreateShaderModule {
+        DeviceTimeline::CreateShaderModuleInitialisationSteps {
             device,
             module,
             descriptor,
         } => handle_create_shader_module(client, device, module, descriptor),
-        Call::GetCompilationInfo { module, request } => {
+        DeviceTimeline::GetCompilationInfoSynchronizationSteps { module, request } => {
             handle_get_compilation_info(event_tx, future_pool, client, module, request)
         }
-        Call::CreateComputePipeline {
+        DeviceTimeline::CreateComputePipelineInitialisationSteps {
             device,
             pipeline,
             descriptor,
         } => handle_create_compute_pipeline(client, device, pipeline, descriptor),
-        Call::CreateComputePipelineAsync {
+        DeviceTimeline::CreateComputePipelineAsyncInitialisationSteps {
             device,
             pipeline,
             request,
             descriptor,
         } => handle_create_compute_pipeline_async(client, device, pipeline, request, descriptor),
-        Call::GetBindGroupLayout {
+        DeviceTimeline::GetBindGroupLayoutInitialisationSteps {
             device,
             pipeline,
             layout,
             index,
         } => handle_get_bind_group_layout(client, device, pipeline, layout, index),
-        Call::CreateBindGroup {
+        DeviceTimeline::CreateBindGroupInitialisationSteps {
             device,
             group,
             descriptor,
         } => handle_create_bind_group(client, device, group, descriptor),
-        Call::CreateCommandEncoder { device, encoder } => {
+        DeviceTimeline::CreateCommandEncoderInitialisationSteps { device, encoder } => {
             handle_create_command_encoder(client, device, encoder)
         }
-        Call::CommandEncoderAction { encoder, action } => {
+        DeviceTimeline::CommandEncoderSubsequentSteps { encoder, action } => {
             handle_command_encoder_action(client, encoder, action)
         }
-        Call::Finish {
+        DeviceTimeline::CommandEncoderFinishSteps {
             device,
             command_buffer,
             encoder,
         } => handle_finish(client, device, command_buffer, encoder),
-        Call::Submit {
+        DeviceTimeline::QueueSubmitSubsequentSteps {
             queue,
             command_buffers,
         } => handle_submit(client, queue, command_buffers),
-        Call::OnSubmittedWorkDone { queue, request } => {
+        DeviceTimeline::OnSubmittedWorkDoneSynchronizationSteps { queue, request } => {
             handle_on_submitted_work_done(event_tx, client, queue, request)
         }
-        Call::PushErrorScope { device, filter } => handle_push_error_scope(client, device, filter),
-        Call::PopErrorScope { device, request } => handle_pop_error_scope(client, device, request),
-        Call::DestroyDevice { device } => handle_destroy_device(client, device),
-        Call::MapAsyncEarlyReject { device } => {
+        DeviceTimeline::PushErrorScopeSubsequentSteps { device, filter } => {
+            handle_push_error_scope(client, device, filter)
+        }
+        DeviceTimeline::PopErrorScopeCheckSteps { device, request } => {
+            handle_pop_error_scope(client, device, request)
+        }
+        DeviceTimeline::DeviceDestroySubsequentSteps { device } => {
+            handle_destroy_device(client, device)
+        }
+        DeviceTimeline::MapAsyncEarlyRejectSteps { device } => {
             if let Some(state) = device_state(client, device) {
                 dispatch_one_error(
                     client,
@@ -1648,59 +1748,61 @@ fn handle_call(
                 );
             }
         }
-        Call::Flush => flush_all_devices(client),
-        Call::FlushQueue { queue } => {
+        DeviceTimeline::Flush => flush_all_devices(client),
+        DeviceTimeline::FlushQueue { queue } => {
             if let Some(state) = queue_device(client, queue) {
                 flush_device(&state);
             }
         }
-        Call::CreateTexture {
+        DeviceTimeline::CreateTextureInitialisationSteps {
             device,
             texture,
             descriptor,
         } => handle_create_texture(client, device, texture, descriptor, None),
-        Call::DestroyTexture { texture } => handle_destroy_texture(client, texture),
-        Call::CreateTextureView {
+        DeviceTimeline::TextureDestroySubsequentSteps { texture } => {
+            handle_destroy_texture(client, texture)
+        }
+        DeviceTimeline::CreateTextureViewInitialisationSteps {
             device,
             texture,
             view,
             descriptor,
             swizzle,
         } => handle_create_texture_view(client, device, texture, view, descriptor, swizzle),
-        Call::ConfigureCanvas {
+        DeviceTimeline::ConfigureCanvasSteps {
             device,
             format,
             view_formats,
             width,
             height,
         } => handle_configure_canvas(client, device, format, view_formats, width, height),
-        Call::CreateSampler {
+        DeviceTimeline::CreateSamplerInitialisationSteps {
             device,
             sampler,
             descriptor,
         } => handle_create_sampler(client, device, sampler, descriptor),
-        Call::CreateBindGroupLayout {
+        DeviceTimeline::CreateBindGroupLayoutInitialisationSteps {
             device,
             layout,
             descriptor,
         } => handle_create_bind_group_layout(client, device, layout, descriptor),
-        Call::CreatePipelineLayout {
+        DeviceTimeline::CreatePipelineLayoutInitialisationSteps {
             device,
             layout,
             descriptor,
         } => handle_create_pipeline_layout(client, device, layout, descriptor),
-        Call::CreateRenderPipeline {
+        DeviceTimeline::CreateRenderPipelineInitialisationSteps {
             device,
             pipeline,
             descriptor,
         } => handle_create_render_pipeline(client, device, pipeline, descriptor),
-        Call::CreateRenderPipelineAsync {
+        DeviceTimeline::CreateRenderPipelineAsyncInitialisationSteps {
             device,
             pipeline,
             request,
             descriptor,
         } => handle_create_render_pipeline_async(client, device, pipeline, request, descriptor),
-        Call::WriteTexture {
+        DeviceTimeline::QueueWriteTextureSubsequentSteps {
             queue,
             destination,
             data_shmem_key,
@@ -1717,7 +1819,7 @@ fn handle_call(
             size,
             shmem_regions,
         ),
-        Call::CreateCanvasTexture {
+        DeviceTimeline::CreateCanvasTextureInitialisationSteps {
             device,
             texture,
             canvas_id,
@@ -1730,15 +1832,15 @@ fn handle_call(
             descriptor,
             Some((canvas_id, alpha_mode)),
         ),
-        Call::Present { presentations } => {
+        DeviceTimeline::Present { presentations } => {
             handle_present(event_tx, presentation_tx, client, presentations)
         }
-        Call::CreateQuerySet {
+        DeviceTimeline::CreateQuerySetInitialisationSteps {
             device,
             query_set,
             descriptor,
         } => handle_create_query_set(client, device, query_set, descriptor),
-        Call::DestroyQuerySet { query_set } => {
+        DeviceTimeline::QuerySetDestroySubsequentSteps { query_set } => {
             let destroyed = match client.objects.get_mut(&query_set) {
                 Some(Resource::QuerySet(resource)) if !resource.destroyed => {
                     resource.destroyed = true;
@@ -1749,23 +1851,20 @@ fn handle_call(
             if destroyed {
                 trace_event(
                     client,
-                    "State",
-                    vec![
-                        trace::trace_id(client.client, query_set),
-                        String::from("destroyed"),
-                    ],
+                    "DestroyObject",
+                    vec![trace::trace_id(client.client, query_set)],
                 );
             }
         }
-        Call::CreateRenderBundleEncoder {
+        DeviceTimeline::CreateRenderBundleEncoderInitialisationSteps {
             device,
             encoder,
             descriptor,
         } => handle_create_render_bundle_encoder(client, device, encoder, descriptor),
-        Call::RenderBundleEncoderAction { encoder, action } => {
+        DeviceTimeline::RenderBundleEncoderSubsequentSteps { encoder, action } => {
             handle_render_bundle_encoder_action(client, encoder, action)
         }
-        Call::FinishRenderBundle {
+        DeviceTimeline::FinishRenderBundleFinishSteps {
             device,
             encoder,
             bundle,
@@ -1778,17 +1877,17 @@ fn handle_request_adapter(
     instance: &Instance,
     event_tx: &Sender<BackendEvent>,
     future_pool: &FuturePool,
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     request: RequestId,
     adapter_id: ObjectId,
     options: AdapterOptions,
 ) {
+    // Note: This runs the Device timeline initialization steps of GPU.requestAdapter. Step 3's adapter selection runs asynchronously on the FuturePool but stays on the Device timeline; its continuation is handle_adapter_ready.
     // Step 1.1 (Device timeline): options.featureLevel must be a feature level string.
     // Step 1.2 (Device timeline): Let adapter be null, issue the resolution steps on contentTimeline, and return.
-    // Note: the resolution steps run in content when it receives this empty
-    // Adapter reply.
+    // Note: the resolution steps run in content when it receives this empty Adapter reply.
     if options.feature_level.is_none() {
-        client.reply(WebGpuReplyBody::Adapter {
+        client.queue_content_timeline_steps(ContentTimelineSteps::Adapter {
             request,
             adapter: None,
         });
@@ -1817,12 +1916,8 @@ fn handle_request_adapter(
     let event_tx = event_tx.clone();
     future_pool.spawn(move || {
         // Step 3 (Device timeline): Set adapter to either: A new adapter object chosen according to the rules in § 4.2.2 Adapter Selection and the criteria in options, adhering to § 4.2.1 Adapter Capability Guarantees, with the capabilities determined in an implementation-defined way by the user agent. null, if the user agent is unable to return an adapter, or makes an implementation-defined choice not to return an adapter.
+        // Note: This future still runs on the Device timeline; step 4 is issued from handle_adapter_ready when this call returns.
         let adapter = pollster::block_on(instance.request_adapter(&adapter_options)).ok();
-        // Step 4 (Device timeline): Issue the resolution steps on contentTimeline.
-        // Note: steps 3.1-3.4 (adapter properties) and the content-timeline
-        // resolution run in content from this BackendEvent::AdapterReady reply;
-        // handle_backend_event computes features, limits, info and
-        // is_fallback_adapter.
         if let Err(send_error) = event_tx.send(BackendEvent::AdapterReady {
             client: client_id,
             request,
@@ -1840,7 +1935,7 @@ fn handle_request_adapter(
 fn handle_request_device(
     event_tx: &Sender<BackendEvent>,
     future_pool: &FuturePool,
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     request: RequestId,
     adapter_id: ObjectId,
     device_id: ObjectId,
@@ -1849,8 +1944,9 @@ fn handle_request_device(
     required_features: Features,
     required_limits: Vec<(String, u64)>,
 ) {
+    // Note: This runs the Device timeline initialization steps (steps 1-3) of GPUAdapter.requestDevice. Step 3.4's wgpu device creation runs asynchronously on the FuturePool but stays on the Device timeline; its continuation is handle_device_ready.
     let Some(Resource::Adapter(adapter_resource)) = client.objects.get(&adapter_id) else {
-        client.reply(WebGpuReplyBody::Device {
+        client.queue_content_timeline_steps(ContentTimelineSteps::Device {
             request,
             device: device_id,
             queue: queue_id,
@@ -1871,7 +1967,7 @@ fn handle_request_device(
     // Step 1 (Device timeline): If any of the following requirements are unmet: The set of values in descriptor.requiredFeatures must be a subset of those in adapter.[[features]]. Then issue the following steps on contentTimeline and return:
     // Step 1.1 (Content timeline): Reject promise with a TypeError.
     if !adapter_features.contains(required_features) {
-        client.reply(WebGpuReplyBody::Device {
+        client.queue_content_timeline_steps(ContentTimelineSteps::Device {
             request,
             device: device_id,
             queue: queue_id,
@@ -1885,7 +1981,7 @@ fn handle_request_device(
     // Step 2.1 (Device timeline): adapter.[[state]] must not be "consumed".
     // Step 2.3 (Device timeline): Reject promise with an OperationError.
     if consumed {
-        client.reply(WebGpuReplyBody::Device {
+        client.queue_content_timeline_steps(ContentTimelineSteps::Device {
             request,
             device: device_id,
             queue: queue_id,
@@ -1904,7 +2000,7 @@ fn handle_request_device(
     for (name, requested_value) in &required_limits {
         // Step 2.2.1 (Device timeline): key must be the name of a member of supported limits.
         let Some(adapter_value) = limits::value(&adapter_limits, name) else {
-            client.reply(WebGpuReplyBody::Device {
+            client.queue_content_timeline_steps(ContentTimelineSteps::Device {
                 request,
                 device: device_id,
                 queue: queue_id,
@@ -1921,7 +2017,7 @@ fn handle_request_device(
                 || *requested_value >= (1u64 << 32)
                 || !requested_value.is_power_of_two())
         {
-            client.reply(WebGpuReplyBody::Device {
+            client.queue_content_timeline_steps(ContentTimelineSteps::Device {
                 request,
                 device: device_id,
                 queue: queue_id,
@@ -1938,7 +2034,7 @@ fn handle_request_device(
             *requested_value > adapter_value
         };
         if better {
-            client.reply(WebGpuReplyBody::Device {
+            client.queue_content_timeline_steps(ContentTimelineSteps::Device {
                 request,
                 device: device_id,
                 queue: queue_id,
@@ -1949,7 +2045,7 @@ fn handle_request_device(
             return;
         }
         if !limits::apply_requested_limit(&mut device_limits, name, *requested_value) {
-            client.reply(WebGpuReplyBody::Device {
+            client.queue_content_timeline_steps(ContentTimelineSteps::Device {
                 request,
                 device: device_id,
                 queue: queue_id,
@@ -1984,6 +2080,7 @@ fn handle_request_device(
     let event_tx = event_tx.clone();
     future_pool.spawn(move || {
         // Step 3.4 (Device timeline): Let device be the result of creating a new device from adapter with descriptor.
+        // Note: This future still runs on the Device timeline; step 3.5 and the content timeline steps run in handle_device_ready when this call returns.
         let device_descriptor = wgpu::DeviceDescriptor {
             label: Some(label.as_str()),
             required_features: internal_features,
@@ -1993,9 +2090,6 @@ fn handle_request_device(
         let result = pollster::block_on(adapter.request_device(&device_descriptor))
             .map(Box::new)
             .map_err(|device_error| format!("requestDevice failed: {device_error}"));
-        // Step 3.5 (Device timeline): Set adapter.[[adapter]].[[state]] to "consumed".
-        // Note: the state update and the content-timeline device creation steps
-        // run in handle_backend_event::DeviceReady from this reply.
         if let Err(send_error) = event_tx.send(BackendEvent::DeviceReady {
             client: client_id,
             request,
@@ -2073,14 +2167,14 @@ fn create_device_state(
     }
 }
 
-fn device_state(client: &ClientState, device_id: ObjectId) -> Option<Rc<RefCell<DeviceState>>> {
+fn device_state(client: &ContentTimeline, device_id: ObjectId) -> Option<Rc<RefCell<DeviceState>>> {
     match client.objects.get(&device_id) {
         Some(Resource::Device(state)) => Some(Rc::clone(state)),
         _ => None,
     }
 }
 
-fn trace_event(client: &ClientState, event: &str, args: Vec<String>) {
+fn trace_event(client: &ContentTimeline, event: &str, args: Vec<String>) {
     if let Some(sender) = &client.trace_sender {
         let mut args = args;
         args.push(trace::client_id(client.client));
@@ -2088,14 +2182,14 @@ fn trace_event(client: &ClientState, event: &str, args: Vec<String>) {
     }
 }
 
-fn next_usage_scope_id(client: &mut ClientState) -> String {
+fn next_usage_scope_id(client: &mut ContentTimeline) -> String {
     let id = format!("{}:scope{}", client.client.uuid, client.next_usage_scope);
     client.next_usage_scope += 1;
     id
 }
 
 fn log_usage_scope(
-    client: &ClientState,
+    client: &ContentTimeline,
     scope_id: &str,
     scope: &UsageScope,
     passed_validation: bool,
@@ -2340,7 +2434,7 @@ fn collect_render_bundle_resources(
     resources
 }
 
-fn queue_device(client: &ClientState, queue_id: ObjectId) -> Option<Rc<RefCell<DeviceState>>> {
+fn queue_device(client: &ContentTimeline, queue_id: ObjectId) -> Option<Rc<RefCell<DeviceState>>> {
     match client.objects.get(&queue_id) {
         Some(Resource::Queue { device }) => device_state(client, *device),
         _ => None,
@@ -2349,7 +2443,7 @@ fn queue_device(client: &ClientState, queue_id: ObjectId) -> Option<Rc<RefCell<D
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbuffer>
 fn handle_create_buffer(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     buffer_id: ObjectId,
     descriptor: BufferDescriptor<String>,
@@ -2419,7 +2513,7 @@ fn handle_create_buffer(
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-destroy>
-fn handle_destroy_buffer(client: &mut ClientState, buffer_id: ObjectId) {
+fn handle_destroy_buffer(client: &mut ContentTimeline, buffer_id: ObjectId) {
     let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
         return;
     };
@@ -2449,11 +2543,8 @@ fn handle_destroy_buffer(client: &mut ClientState, buffer_id: ObjectId) {
     if destroyed {
         trace_event(
             client,
-            "State",
-            vec![
-                trace::trace_id(client.client, buffer_id),
-                String::from("destroyed"),
-            ],
+            "DestroyObject",
+            vec![trace::trace_id(client.client, buffer_id)],
         );
     }
 }
@@ -2462,7 +2553,7 @@ fn handle_destroy_buffer(client: &mut ClientState, buffer_id: ObjectId) {
 #[allow(clippy::too_many_arguments)]
 fn handle_map_async(
     event_tx: &Sender<BackendEvent>,
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     buffer_id: ObjectId,
     request: RequestId,
@@ -2474,14 +2565,14 @@ fn handle_map_async(
     // GPUBuffer.mapAsync (device-timeline steps 1-4); the content timeline
     // steps run in content/src/webgpu/buffer.rs.
     let Some(state) = device_state(client, device_id) else {
-        client.reply(WebGpuReplyBody::Map {
+        client.queue_content_timeline_steps(ContentTimelineSteps::Map {
             request,
             result: MapResult::Failed { aborted: false },
         });
         return;
     };
     if state.borrow().lost {
-        client.reply(WebGpuReplyBody::Map {
+        client.queue_content_timeline_steps(ContentTimelineSteps::Map {
             request,
             result: MapResult::Failed { aborted: true },
         });
@@ -2497,7 +2588,7 @@ fn handle_map_async(
                 message: String::from("buffer is invalid"),
             },
         );
-        client.reply(WebGpuReplyBody::Map {
+        client.queue_content_timeline_steps(ContentTimelineSteps::Map {
             request,
             result: MapResult::Failed { aborted: false },
         });
@@ -2512,7 +2603,7 @@ fn handle_map_async(
             buffer_resource.destroyed,
         ),
         _ => {
-            client.reply(WebGpuReplyBody::Map {
+            client.queue_content_timeline_steps(ContentTimelineSteps::Map {
                 request,
                 result: MapResult::Failed { aborted: false },
             });
@@ -2557,7 +2648,7 @@ fn handle_map_async(
                 message,
             },
         );
-        client.reply(WebGpuReplyBody::Map {
+        client.queue_content_timeline_steps(ContentTimelineSteps::Map {
             request,
             result: MapResult::Failed { aborted: false },
         });
@@ -2597,169 +2688,157 @@ fn handle_map_async(
     send_poll_request(&state, event_tx);
 }
 
-/// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
-fn handle_map_callback(
-    client: &mut ClientState,
-    buffer_id: ObjectId,
-    request: RequestId,
-    success: bool,
-) {
-    // Note: this is the device-timeline completion continuation of step 5 of
-    // GPUBuffer.mapAsync: the map success and map failure content-timeline
-    // steps run in content when it receives the Map reply.
-    let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
-        client.reply(WebGpuReplyBody::Map {
-            request,
-            result: MapResult::Failed { aborted: true },
-        });
-        return;
-    };
-    let device_id = buffer_resource.device;
-    let Some(state) = device_state(client, device_id) else {
-        client.reply(WebGpuReplyBody::Map {
-            request,
-            result: MapResult::Failed { aborted: true },
-        });
-        return;
-    };
-    if state.borrow().lost {
-        return;
-    }
-    let current = buffer_resource.current_map;
-    let destroyed = buffer_resource.destroyed;
-    let map_mode = buffer_resource.map_mode;
-    let map_offset = buffer_resource.map_offset;
-    let map_size = buffer_resource.map_size;
-    let buffer_handle = buffer_resource.buffer.clone();
-    // Step 1 (Device timeline): Set deviceLost to true if this.[[device]] is lost, and false otherwise.
-    // Step 2 (Device timeline): If deviceLost:
-    // Step 2.2 (Device timeline): Let internalStateAtCompletion be this.[[internal state]].
-    // Step 2.3 (Device timeline): Let dataForMappedRegion be the contents of this starting at offset offset, for rangeSize bytes.
-    // Step 2.4 (Device timeline): Issue the map success steps on the contentTimeline.
-    // Note: the device-lost check already returned; a map cancelled by unmap()
-    // or a destroyed buffer reports an aborted failure to content instead of
-    // running the success steps.
-    if current != Some(request) || destroyed {
-        trace_event(
-            client,
-            "MapComplete",
-            vec![
-                trace::request_id(client.client, request),
-                trace::trace_id(client.client, device_id),
-                trace::trace_id(client.client, buffer_id),
-                String::from("aborted"),
-            ],
-        );
-        client.reply(WebGpuReplyBody::Map {
-            request,
-            result: MapResult::Failed { aborted: true },
-        });
-        return;
-    }
-    if !success {
-        if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id) {
-            buffer_resource.current_map = None;
-            buffer_resource.mapped = false;
+impl ContentTimeline {
+    /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
+    fn handle_map_callback(&mut self, buffer_id: ObjectId, request: RequestId, success: bool) {
+        // Note: This is the asynchronous continuation of Device timeline step 5 of GPUBuffer.mapAsync; it runs on the Device timeline, not the Queue timeline. The map success and map failure content timeline steps run in content from the issued steps.
+        let Some(Resource::Buffer(buffer_resource)) = self.objects.get(&buffer_id) else {
+            self.queue_content_timeline_steps(ContentTimelineSteps::Map {
+                request,
+                result: MapResult::Failed { aborted: true },
+            });
+            return;
+        };
+        let device_id = buffer_resource.device;
+        let Some(state) = device_state(self, device_id) else {
+            self.queue_content_timeline_steps(ContentTimelineSteps::Map {
+                request,
+                result: MapResult::Failed { aborted: true },
+            });
+            return;
+        };
+        if state.borrow().lost {
+            return;
         }
-        if !destroyed {
+        let current = buffer_resource.current_map;
+        let destroyed = buffer_resource.destroyed;
+        let map_mode = buffer_resource.map_mode;
+        let map_offset = buffer_resource.map_offset;
+        let map_size = buffer_resource.map_size;
+        let buffer_handle = buffer_resource.buffer.clone();
+        // Step 1 (Device timeline): Set deviceLost to true if this.[[device]] is lost, and false otherwise.
+        // Step 2 (Device timeline): If deviceLost:
+        // Step 2.2 (Device timeline): Let internalStateAtCompletion be this.[[internal state]].
+        // Step 2.3 (Device timeline): Let dataForMappedRegion be the contents of this starting at offset offset, for rangeSize bytes.
+        // Step 2.4 (Device timeline): Issue the map success steps on the contentTimeline.
+        // Note: the device-lost check already returned; a map cancelled by unmap() or a destroyed buffer reports an aborted failure to content instead of running the success steps.
+        if current != Some(request) || destroyed {
             trace_event(
-                client,
-                "State",
+                self,
+                "MapComplete",
                 vec![
-                    trace::trace_id(client.client, buffer_id),
-                    String::from("available"),
+                    trace::request_id(self.client, request),
+                    trace::trace_id(self.client, device_id),
+                    trace::trace_id(self.client, buffer_id),
+                    String::from("aborted"),
                 ],
             );
+            self.queue_content_timeline_steps(ContentTimelineSteps::Map {
+                request,
+                result: MapResult::Failed { aborted: true },
+            });
+            return;
         }
-        trace_event(
-            client,
-            "MapComplete",
-            vec![
-                trace::request_id(client.client, request),
-                trace::trace_id(client.client, device_id),
-                trace::trace_id(client.client, buffer_id),
-                String::from("failed"),
-            ],
-        );
-        client.reply(WebGpuReplyBody::Map {
-            request,
-            result: MapResult::Failed { aborted: false },
-        });
-        return;
-    }
-    let bytes = if map_mode == Some(MapMode::Read) {
-        match buffer_handle
-            .slice(map_offset..map_offset + map_size)
-            .get_mapped_range()
-        {
-            Ok(view) => Some(SharedBytes::from_vec(view.to_vec())),
-            Err(map_error) => {
-                dispatch_one_error(
-                    client,
-                    device_id,
-                    &state,
-                    GpuErrorData {
-                        kind: GpuErrorKind::Validation,
-                        message: format!("failed to read mapped range: {map_error}"),
-                    },
+        if !success {
+            if let Some(Resource::Buffer(buffer_resource)) = self.objects.get_mut(&buffer_id) {
+                buffer_resource.current_map = None;
+                buffer_resource.mapped = false;
+            }
+            if !destroyed {
+                trace_event(
+                    self,
+                    "SetAvailable",
+                    vec![trace::trace_id(self.client, buffer_id)],
                 );
-                if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id)
-                {
-                    buffer_resource.current_map = None;
-                    buffer_resource.mapped = false;
-                }
-                if !destroyed {
+            }
+            trace_event(
+                self,
+                "MapComplete",
+                vec![
+                    trace::request_id(self.client, request),
+                    trace::trace_id(self.client, device_id),
+                    trace::trace_id(self.client, buffer_id),
+                    String::from("failed"),
+                ],
+            );
+            self.queue_content_timeline_steps(ContentTimelineSteps::Map {
+                request,
+                result: MapResult::Failed { aborted: false },
+            });
+            return;
+        }
+        let bytes = if map_mode == Some(MapMode::Read) {
+            match buffer_handle
+                .slice(map_offset..map_offset + map_size)
+                .get_mapped_range()
+            {
+                Ok(view) => Some(SharedBytes::from_vec(view.to_vec())),
+                Err(map_error) => {
+                    dispatch_one_error(
+                        self,
+                        device_id,
+                        &state,
+                        GpuErrorData {
+                            kind: GpuErrorKind::Validation,
+                            message: format!("failed to read mapped range: {map_error}"),
+                        },
+                    );
+                    if let Some(Resource::Buffer(buffer_resource)) =
+                        self.objects.get_mut(&buffer_id)
+                    {
+                        buffer_resource.current_map = None;
+                        buffer_resource.mapped = false;
+                    }
+                    if !destroyed {
+                        trace_event(
+                            self,
+                            "SetAvailable",
+                            vec![trace::trace_id(self.client, buffer_id)],
+                        );
+                    }
                     trace_event(
-                        client,
-                        "State",
+                        self,
+                        "MapComplete",
                         vec![
-                            trace::trace_id(client.client, buffer_id),
-                            String::from("available"),
+                            trace::request_id(self.client, request),
+                            trace::trace_id(self.client, device_id),
+                            trace::trace_id(self.client, buffer_id),
+                            String::from("failed"),
                         ],
                     );
+                    self.queue_content_timeline_steps(ContentTimelineSteps::Map {
+                        request,
+                        result: MapResult::Failed { aborted: false },
+                    });
+                    return;
                 }
-                trace_event(
-                    client,
-                    "MapComplete",
-                    vec![
-                        trace::request_id(client.client, request),
-                        trace::trace_id(client.client, device_id),
-                        trace::trace_id(client.client, buffer_id),
-                        String::from("failed"),
-                    ],
-                );
-                client.reply(WebGpuReplyBody::Map {
-                    request,
-                    result: MapResult::Failed { aborted: false },
-                });
-                return;
             }
+        } else {
+            None
+        };
+        if let Some(Resource::Buffer(buffer_resource)) = self.objects.get_mut(&buffer_id) {
+            buffer_resource.mapped = true;
         }
-    } else {
-        None
-    };
-    if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id) {
-        buffer_resource.mapped = true;
+        trace_event(
+            self,
+            "MapComplete",
+            vec![
+                trace::request_id(self.client, request),
+                trace::trace_id(self.client, device_id),
+                trace::trace_id(self.client, buffer_id),
+                String::from("mapped"),
+            ],
+        );
+        self.queue_content_timeline_steps(ContentTimelineSteps::Map {
+            request,
+            result: MapResult::Mapped { bytes },
+        });
     }
-    trace_event(
-        client,
-        "MapComplete",
-        vec![
-            trace::request_id(client.client, request),
-            trace::trace_id(client.client, device_id),
-            trace::trace_id(client.client, buffer_id),
-            String::from("mapped"),
-        ],
-    );
-    client.reply(WebGpuReplyBody::Map {
-        request,
-        result: MapResult::Mapped { bytes },
-    });
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-unmap>
 fn handle_unmap(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     buffer_id: ObjectId,
     data_shmem_key: Option<usize>,
     data_len: usize,
@@ -2838,21 +2917,11 @@ fn handle_unmap(
         buffer_resource.current_map = None;
         buffer_resource.mapped = false;
     }
-    if !destroyed && had_mapping {
-        trace_event(
-            client,
-            "State",
-            vec![
-                trace::trace_id(client.client, buffer_id),
-                String::from("available"),
-            ],
-        );
-    }
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
 fn handle_write_buffer(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     queue_id: ObjectId,
     buffer_id: ObjectId,
     offset: u64,
@@ -2950,7 +3019,7 @@ fn handle_write_buffer(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createshadermodule>
 fn handle_create_shader_module(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     module_id: ObjectId,
     descriptor: ShaderModuleDescriptor,
@@ -3019,12 +3088,12 @@ fn handle_create_shader_module(
 fn handle_get_compilation_info(
     event_tx: &Sender<BackendEvent>,
     future_pool: &FuturePool,
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     module_id: ObjectId,
     request: RequestId,
 ) {
     let Some(Resource::ShaderModule(module_resource)) = client.objects.get(&module_id) else {
-        client.reply(WebGpuReplyBody::CompilationInfo {
+        client.queue_content_timeline_steps(ContentTimelineSteps::CompilationInfo {
             request,
             messages: Vec::new(),
         });
@@ -3033,7 +3102,7 @@ fn handle_get_compilation_info(
     let device_id = module_resource.device;
     let source = module_resource.source.clone();
     let Some(state) = device_state(client, device_id) else {
-        client.reply(WebGpuReplyBody::CompilationInfo {
+        client.queue_content_timeline_steps(ContentTimelineSteps::CompilationInfo {
             request,
             messages: Vec::new(),
         });
@@ -3049,7 +3118,7 @@ fn handle_get_compilation_info(
         ],
     );
     let client_id = client.client;
-    let reply = client.reply_sender();
+    let steps_sender = client.steps_sender();
     // Step 1 (Device timeline): Let event occur upon the (successful or unsuccessful) completion of shader module creation for this.
     // Note: the future worker waits for compilation and sends the completion
     // through BackendEvent::TimelineEvent.
@@ -3113,7 +3182,10 @@ fn handle_get_compilation_info(
                 TimelineEventOutcome::DeviceLost => Vec::new(),
                 _ => unreachable!("compilation info listener received another timeline event"),
             };
-            reply.send(WebGpuReplyBody::CompilationInfo { request, messages });
+            steps_sender.queue_content_timeline_steps(ContentTimelineSteps::CompilationInfo {
+                request,
+                messages,
+            });
         }),
     );
 }
@@ -3126,7 +3198,7 @@ struct ResolvedPipelineLayout {
 }
 
 fn resolve_pipeline_layout(
-    client: &ClientState,
+    client: &ContentTimeline,
     device_id: ObjectId,
     layout_id: Option<ObjectId>,
 ) -> Result<ResolvedPipelineLayout, String> {
@@ -3167,7 +3239,7 @@ fn resolve_pipeline_layout(
 }
 
 fn parsed_shader_module(
-    client: &ClientState,
+    client: &ContentTimeline,
     module_id: ObjectId,
     device_id: ObjectId,
 ) -> Result<Rc<shader_validation::ParsedShaderModule>, String> {
@@ -3184,7 +3256,7 @@ fn parsed_shader_module(
 }
 
 fn wgpu_shader_module(
-    client: &ClientState,
+    client: &ContentTimeline,
     module_id: ObjectId,
     device_id: ObjectId,
 ) -> Result<wgpu::ShaderModule, String> {
@@ -3223,7 +3295,7 @@ struct PreparedComputePipeline {
 }
 
 fn prepare_compute_pipeline(
-    client: &ClientState,
+    client: &ContentTimeline,
     state: &Rc<RefCell<DeviceState>>,
     device_id: ObjectId,
     descriptor: &ComputePipelineDescriptor,
@@ -3273,7 +3345,7 @@ fn prepare_compute_pipeline(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipeline>
 fn handle_create_compute_pipeline(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     pipeline_id: ObjectId,
     descriptor: ComputePipelineDescriptor,
@@ -3329,7 +3401,7 @@ fn handle_create_compute_pipeline(
 /// GPUDevice.createComputePipelineAsync, capturing validation errors instead of
 /// dispatching them to the device.
 fn create_compute_pipeline_capturing_error(
-    client: &ClientState,
+    client: &ContentTimeline,
     state: &Rc<RefCell<DeviceState>>,
     device_id: ObjectId,
     descriptor: &ComputePipelineDescriptor,
@@ -3371,14 +3443,14 @@ fn create_compute_pipeline_capturing_error(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
 fn handle_create_compute_pipeline_async(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     pipeline_id: ObjectId,
     request: RequestId,
     descriptor: ComputePipelineDescriptor,
 ) {
     let Some(state) = device_state(client, device_id) else {
-        client.reply(WebGpuReplyBody::ComputePipeline {
+        client.queue_content_timeline_steps(ContentTimelineSteps::ComputePipeline {
             request,
             result: ComputePipelineResult::Lost,
         });
@@ -3450,12 +3522,12 @@ fn handle_create_compute_pipeline_async(
         ],
     );
     client.error_generated.set(errored);
-    client.reply(WebGpuReplyBody::ComputePipeline { request, result });
+    client.queue_content_timeline_steps(ContentTimelineSteps::ComputePipeline { request, result });
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinebase-getbindgrouplayout>
 fn handle_get_bind_group_layout(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     pipeline_id: ObjectId,
     layout_id: ObjectId,
@@ -3552,7 +3624,7 @@ fn create_external_texture(device: &wgpu::Device, view: &TextureViewResource) ->
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbindgroup>
 fn handle_create_bind_group(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     group_id: ObjectId,
     descriptor: BindGroupDescriptor,
@@ -3798,7 +3870,7 @@ fn handle_create_bind_group(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createtexture>
 fn handle_create_texture(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     texture_id: ObjectId,
     descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
@@ -3877,15 +3949,15 @@ fn handle_create_texture(
             }
         }
     };
-    if validation_message.is_none() && descriptor.sample_count > 1 {
-        if descriptor.mip_level_count != 1
+    if validation_message.is_none()
+        && descriptor.sample_count > 1
+        && (descriptor.mip_level_count != 1
             || size.depth_or_array_layers != 1
             || usage.contains(wgpu::TextureUsages::STORAGE_BINDING)
             || !usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-            || !format_features.flags.sample_count_supported(4)
-        {
-            validation_message = Some(String::from("multisampled texture descriptor is invalid"));
-        }
+            || !format_features.flags.sample_count_supported(4))
+    {
+        validation_message = Some(String::from("multisampled texture descriptor is invalid"));
     }
     if validation_message.is_none() {
         let max_mip_dimension = match dimension {
@@ -3907,18 +3979,18 @@ fn handle_create_texture(
             validation_message = Some(String::from("texture format is not renderable"));
         }
     }
-    if validation_message.is_none() && usage.contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT) {
-        if usage
+    if validation_message.is_none()
+        && usage.contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
+        && (usage
             != wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
             || !descriptor.view_formats.is_empty()
             || dimension != wgpu::TextureDimension::D2
             || descriptor.mip_level_count != 1
-            || size.depth_or_array_layers != 1
-        {
-            validation_message = Some(String::from(
-                "TRANSIENT_ATTACHMENT texture descriptor is invalid",
-            ));
-        }
+            || size.depth_or_array_layers != 1)
+    {
+        validation_message = Some(String::from(
+            "TRANSIENT_ATTACHMENT texture descriptor is invalid",
+        ));
     }
     if validation_message.is_none() && format.is_compressed() {
         let (block_width, block_height) = format.block_dimensions();
@@ -3979,7 +4051,7 @@ fn handle_create_texture(
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gputexture-destroy>
-fn handle_destroy_texture(client: &mut ClientState, texture_id: ObjectId) {
+fn handle_destroy_texture(client: &mut ContentTimeline, texture_id: ObjectId) {
     let destroyed = match client.objects.get_mut(&texture_id) {
         Some(Resource::Texture(texture)) if !texture.destroyed => {
             // Step 1 (Device timeline): Set this.[[destroyed]] to true.
@@ -3995,18 +4067,15 @@ fn handle_destroy_texture(client: &mut ClientState, texture_id: ObjectId) {
     if destroyed {
         trace_event(
             client,
-            "State",
-            vec![
-                trace::trace_id(client.client, texture_id),
-                String::from("destroyed"),
-            ],
+            "DestroyObject",
+            vec![trace::trace_id(client.client, texture_id)],
         );
     }
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gputexture-createview>
 fn handle_create_texture_view(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     texture_id: ObjectId,
     view_id: ObjectId,
@@ -4145,7 +4214,7 @@ fn handle_create_texture_view(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-configure>
 fn handle_configure_canvas(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     format: TextureFormat,
     view_formats: Vec<TextureFormat>,
@@ -4186,7 +4255,7 @@ fn handle_configure_canvas(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createsampler>
 fn handle_create_sampler(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     sampler_id: ObjectId,
     descriptor: SamplerDescriptor<String>,
@@ -4228,7 +4297,7 @@ fn handle_create_sampler(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbindgrouplayout>
 fn handle_create_bind_group_layout(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     layout_id: ObjectId,
     descriptor: BindGroupLayoutDescriptor,
@@ -4334,7 +4403,7 @@ fn handle_create_bind_group_layout(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createpipelinelayout>
 fn handle_create_pipeline_layout(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     layout_id: ObjectId,
     descriptor: PipelineLayoutDescriptor,
@@ -4513,7 +4582,7 @@ fn derived_bind_group_count(reflections: &[&shader_validation::PipelineReflectio
 }
 
 fn build_render_pipeline(
-    client: &ClientState,
+    client: &ContentTimeline,
     state: &Rc<RefCell<DeviceState>>,
     device_id: ObjectId,
     descriptor: &RenderPipelineDescriptor,
@@ -4819,7 +4888,7 @@ fn build_render_pipeline(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipeline>
 fn handle_create_render_pipeline(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     pipeline_id: ObjectId,
     descriptor: Box<RenderPipelineDescriptor>,
@@ -4863,14 +4932,14 @@ fn handle_create_render_pipeline(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
 fn handle_create_render_pipeline_async(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     pipeline_id: ObjectId,
     request: RequestId,
     descriptor: Box<RenderPipelineDescriptor>,
 ) {
     let Some(state) = device_state(client, device_id) else {
-        client.reply(WebGpuReplyBody::RenderPipeline {
+        client.queue_content_timeline_steps(ContentTimelineSteps::RenderPipeline {
             request,
             result: RenderPipelineResult::Lost,
         });
@@ -4963,12 +5032,12 @@ fn handle_create_render_pipeline_async(
         ],
     );
     client.error_generated.set(errored);
-    client.reply(WebGpuReplyBody::RenderPipeline { request, result });
+    client.queue_content_timeline_steps(ContentTimelineSteps::RenderPipeline { request, result });
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createqueryset>
 fn handle_create_query_set(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     query_set_id: ObjectId,
     descriptor: QuerySetDescriptor<String>,
@@ -5026,7 +5095,7 @@ fn handle_create_query_set(
 #[allow(clippy::too_many_arguments)]
 /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
 fn handle_write_texture(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     queue_id: ObjectId,
     destination: TexelCopyTextureInfo<ObjectId>,
     data_shmem_key: usize,
@@ -5314,7 +5383,7 @@ fn send_presentation_failure(
 fn handle_present(
     event_tx: &Sender<BackendEvent>,
     presentation_tx: &Sender<WebGpuPresentationEvent>,
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     presentations: Vec<CanvasPresentationData>,
 ) {
     let mut groups: HashMap<ObjectId, Vec<CanvasPresentItem>> = HashMap::new();
@@ -5622,7 +5691,7 @@ fn handle_present(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcommandencoder>
 fn handle_create_command_encoder(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     encoder_id: ObjectId,
 ) {
@@ -5679,7 +5748,7 @@ fn check_encoder_state(encoder: &mut CommandEncoderResource) -> EncoderStateChec
 }
 
 fn timestamp_writes_valid(
-    client: &ClientState,
+    client: &ContentTimeline,
     device_id: ObjectId,
     timestamp_writes: &RenderPassTimestampWritesData,
 ) -> bool {
@@ -5708,7 +5777,7 @@ fn timestamp_writes_valid(
 }
 
 fn handle_command_encoder_action(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     encoder_id: ObjectId,
     action: CommandEncoderAction,
 ) {
@@ -6043,7 +6112,7 @@ fn handle_command_encoder_action(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderbundleencoder>
 fn handle_create_render_bundle_encoder(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     encoder_id: ObjectId,
     descriptor: RenderBundleEncoderDescriptorData,
@@ -6129,7 +6198,7 @@ fn handle_create_render_bundle_encoder(
 }
 
 fn handle_render_bundle_encoder_action(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     encoder_id: ObjectId,
     action: RenderBundleEncoderAction,
 ) {
@@ -6223,7 +6292,7 @@ fn handle_render_bundle_encoder_action(
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpurenderbundleencoder-finish>
 fn handle_finish_render_bundle(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     encoder_id: ObjectId,
     bundle_id: ObjectId,
@@ -6375,7 +6444,7 @@ impl ImmediateReplayState {
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-finish>
 fn handle_finish(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     command_buffer_id: ObjectId,
     encoder_id: ObjectId,
@@ -6964,7 +7033,7 @@ fn handle_finish(
 /// for step 4 of <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-finish>.
 #[allow(clippy::too_many_arguments)]
 fn handle_render_pass(
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     device_id: ObjectId,
     state: &Rc<RefCell<DeviceState>>,
     encoder: &mut wgpu::CommandEncoder,
@@ -7719,7 +7788,7 @@ fn depth_load_store<T: Copy>(
 
 #[allow(clippy::too_many_arguments)]
 fn with_buffer_slice(
-    client: &ClientState,
+    client: &ContentTimeline,
     state: &Rc<RefCell<DeviceState>>,
     device_id: ObjectId,
     buffer_id: ObjectId,
@@ -7769,7 +7838,7 @@ fn with_buffer_slice(
 }
 
 fn buffer_for_indirect(
-    client: &ClientState,
+    client: &ContentTimeline,
     state: &Rc<RefCell<DeviceState>>,
     device_id: ObjectId,
     buffer_id: ObjectId,
@@ -7810,7 +7879,7 @@ fn buffer_for_indirect(
 }
 
 fn resource_use_is_available(
-    client: &ClientState,
+    client: &ContentTimeline,
     resource: ResourceUse,
     device_id: ObjectId,
 ) -> bool {
@@ -7837,7 +7906,7 @@ fn resource_use_is_available(
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
-fn handle_submit(client: &mut ClientState, queue_id: ObjectId, command_buffers: Vec<ObjectId>) {
+fn handle_submit(client: &mut ContentTimeline, queue_id: ObjectId, command_buffers: Vec<ObjectId>) {
     let Some(device_id) = (match client.objects.get(&queue_id) {
         Some(Resource::Queue { device }) => Some(*device),
         _ => None,
@@ -7934,7 +8003,7 @@ fn flush_device(state: &Rc<RefCell<DeviceState>>) {
     state.queue.submit(held);
 }
 
-fn flush_all_devices(client: &ClientState) {
+fn flush_all_devices(client: &ContentTimeline) {
     let mut states = Vec::new();
     for resource in client.objects.values() {
         if let Resource::Device(state) = resource {
@@ -7949,7 +8018,7 @@ fn flush_all_devices(client: &ClientState) {
 /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
 fn handle_on_submitted_work_done(
     event_tx: &Sender<BackendEvent>,
-    client: &mut ClientState,
+    client: &mut ContentTimeline,
     queue_id: ObjectId,
     request: RequestId,
 ) {
@@ -7972,7 +8041,7 @@ fn handle_on_submitted_work_done(
         ],
     );
     let client_id = client.client;
-    let reply = client.reply_sender();
+    let steps_sender = client.steps_sender();
     // Step 1 (Device timeline): Let event occur upon the completion of all currently-enqueued operations.
     // Note: on a lost device the listener's lost condition completes the
     // event without waiting on the queue.
@@ -8002,7 +8071,7 @@ fn handle_on_submitted_work_done(
                 | TimelineEventOutcome::DeviceLost => {}
                 _ => unreachable!("work done listener received another timeline event"),
             }
-            reply.send(WebGpuReplyBody::WorkDone { request });
+            steps_sender.queue_content_timeline_steps(ContentTimelineSteps::WorkDone { request });
         }),
     );
     if !state.borrow().lost {
@@ -8011,7 +8080,7 @@ fn handle_on_submitted_work_done(
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
-fn handle_push_error_scope(client: &mut ClientState, device_id: ObjectId, filter: ErrorFilter) {
+fn handle_push_error_scope(client: &mut ContentTimeline, device_id: ObjectId, filter: ErrorFilter) {
     let Some(state) = device_state(client, device_id) else {
         return;
     };
@@ -8034,7 +8103,7 @@ fn handle_push_error_scope(client: &mut ClientState, device_id: ObjectId, filter
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
-fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request: RequestId) {
+fn handle_pop_error_scope(client: &mut ContentTimeline, device_id: ObjectId, request: RequestId) {
     let Some(state) = device_state(client, device_id) else {
         trace_event(
             client,
@@ -8045,7 +8114,7 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
                 trace::request_id(client.client, request),
             ],
         );
-        client.reply(WebGpuReplyBody::ErrorScope {
+        client.queue_content_timeline_steps(ContentTimelineSteps::ErrorScope {
             request,
             result: ErrorScopeResult::OperationError,
         });
@@ -8065,7 +8134,7 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
                 trace::request_id(client.client, request),
             ],
         );
-        client.reply(WebGpuReplyBody::ErrorScope {
+        client.queue_content_timeline_steps(ContentTimelineSteps::ErrorScope {
             request,
             result: ErrorScopeResult::Error(None),
         });
@@ -8085,7 +8154,7 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
                 trace::request_id(client.client, request),
             ],
         );
-        client.reply(WebGpuReplyBody::ErrorScope {
+        client.queue_content_timeline_steps(ContentTimelineSteps::ErrorScope {
             request,
             result: ErrorScopeResult::OperationError,
         });
@@ -8110,14 +8179,14 @@ fn handle_pop_error_scope(client: &mut ClientState, device_id: ObjectId, request
             trace::request_id(client.client, request),
         ],
     );
-    client.reply(WebGpuReplyBody::ErrorScope {
+    client.queue_content_timeline_steps(ContentTimelineSteps::ErrorScope {
         request,
         result: ErrorScopeResult::Error(error),
     });
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-destroy>
-fn handle_destroy_device(client: &mut ClientState, device_id: ObjectId) {
+fn handle_destroy_device(client: &mut ContentTimeline, device_id: ObjectId) {
     let Some(state) = device_state(client, device_id) else {
         return;
     };
@@ -8126,60 +8195,68 @@ fn handle_destroy_device(client: &mut ClientState, device_id: ObjectId) {
     // Step 1 (Device timeline): Lose the device(this.[[device]], "destroyed").
     // Note: content unmaps the device's buffers (content-timeline step 1)
     // before sending this call.
-    lose_device(
-        client,
-        device_id,
-        DeviceLostReason::Destroyed,
-        String::new(),
-    );
+    client.lose_device(device_id, DeviceLostReason::Destroyed, String::new());
     device.destroy();
 }
 
-/// <https://www.w3.org/TR/webgpu/#lose-the-device>
-fn lose_device(
-    client: &ClientState,
-    device_id: ObjectId,
-    reason: DeviceLostReason,
-    message: String,
-) {
-    let Some(state) = device_state(client, device_id) else {
-        return;
-    };
-    // Step 1 (Device timeline): Invalidate device.
-    let listeners = {
-        let mut state = state.borrow_mut();
-        if state.lost {
+impl ContentTimeline {
+    /// <https://www.w3.org/TR/webgpu/#lose-the-device>
+    fn lose_device(&mut self, device_id: ObjectId, reason: DeviceLostReason, message: String) {
+        // Note: This runs the Device timeline steps of lose the device and issues the content timeline steps of step 2.
+        let Some(state) = device_state(self, device_id) else {
             return;
+        };
+        // Step 1 (Device timeline): Invalidate device.
+        let listeners = {
+            let mut state = state.borrow_mut();
+            if state.lost {
+                return;
+            }
+            state.lost = true;
+            state.held.clear();
+            std::mem::take(&mut state.timeline_listeners)
+        };
+        let reason_name = match reason {
+            DeviceLostReason::Destroyed => "destroyed",
+            DeviceLostReason::Unknown => "unknown",
+        };
+        trace_event(
+            self,
+            "LoseDevice",
+            vec![
+                trace::trace_id(self.client, device_id),
+                String::from(reason_name),
+            ],
+        );
+        // Step 2 (Device timeline): Issue the following steps on the content timeline of device.[[content device]]:
+        // Step 2.1 (Content timeline): Resolve device.lost with a new GPUDeviceLostInfo with reason set to reason and message set to an implementation-defined value.
+        // Note: content resolves device.lost from this DeviceLost reply.
+        self.queue_content_timeline_steps(ContentTimelineSteps::DeviceLost {
+            device: device_id,
+            reason,
+            message,
+        });
+        // Step 3 (Device timeline): Complete any outstanding steps that are waiting until device becomes lost.
+        // Note: each pending timeline-event listener issues its steps with the
+        // device-lost outcome, in registration order.
+        for (_, listener) in listeners {
+            listener(TimelineEventOutcome::DeviceLost);
         }
-        state.lost = true;
-        state.held.clear();
-        std::mem::take(&mut state.timeline_listeners)
-    };
-    let reason_name = match reason {
-        DeviceLostReason::Destroyed => "destroyed",
-        DeviceLostReason::Unknown => "unknown",
-    };
-    trace_event(
-        client,
-        "LoseDevice",
-        vec![
-            trace::trace_id(client.client, device_id),
-            String::from(reason_name),
-        ],
-    );
-    // Step 2 (Device timeline): Issue the following steps on the content timeline of device.[[content device]]:
-    // Step 2.1 (Content timeline): Resolve device.lost with a new GPUDeviceLostInfo with reason set to reason and message set to an implementation-defined value.
-    // Note: content resolves device.lost from this DeviceLost reply.
-    client.reply(WebGpuReplyBody::DeviceLost {
-        device: device_id,
-        reason,
-        message,
-    });
-    // Step 3 (Device timeline): Complete any outstanding steps that are waiting until device becomes lost.
-    // Note: each pending timeline-event listener issues its steps with the
-    // device-lost outcome, in registration order.
-    for (_, listener) in listeners {
-        listener(TimelineEventOutcome::DeviceLost);
+    }
+
+    fn dispatch_all_errors(&self) {
+        let mut states = Vec::new();
+        for (device_id, resource) in &self.objects {
+            if let Resource::Device(state) = resource {
+                states.push((*device_id, Rc::clone(state)));
+            }
+        }
+        for (device_id, state) in states {
+            let errors = drain_wgpu_errors(&state);
+            for error in errors {
+                dispatch_one_error(self, device_id, &state, describe_wgpu_error(error));
+            }
+        }
     }
 }
 
@@ -8188,7 +8265,7 @@ fn lose_device(
 /// object table. An object already in `pending_releases` does not block its
 /// own release: its content-side wrapper is gone, so no further command can
 /// use it.
-fn has_blocking_command_work(client: &ClientState, pending: &[ObjectId]) -> bool {
+fn has_blocking_command_work(client: &ContentTimeline, pending: &[ObjectId]) -> bool {
     client.objects.iter().any(|(id, resource)| {
         !pending.contains(id)
             && match resource {
@@ -8201,7 +8278,7 @@ fn has_blocking_command_work(client: &ClientState, pending: &[ObjectId]) -> bool
     })
 }
 
-fn flush_pending_releases(client: &mut ClientState) {
+fn flush_pending_releases(client: &mut ContentTimeline) {
     if client.pending_releases.is_empty() {
         return;
     }
@@ -8222,21 +8299,6 @@ fn flush_pending_releases(client: &mut ClientState) {
         {
             drop(group);
             drop(external_textures);
-        }
-    }
-}
-
-fn dispatch_all_errors(client: &ClientState) {
-    let mut states = Vec::new();
-    for (device_id, resource) in &client.objects {
-        if let Resource::Device(state) = resource {
-            states.push((*device_id, Rc::clone(state)));
-        }
-    }
-    for (device_id, state) in states {
-        let errors = drain_wgpu_errors(&state);
-        for error in errors {
-            dispatch_one_error(client, device_id, &state, describe_wgpu_error(error));
         }
     }
 }
@@ -8272,7 +8334,7 @@ fn error_kind_matches_filter(kind: GpuErrorKind, filter: ErrorFilter) -> bool {
 }
 
 fn dispatch_one_error(
-    client: &ClientState,
+    client: &ContentTimeline,
     device_id: ObjectId,
     state: &Rc<RefCell<DeviceState>>,
     error: GpuErrorData,
@@ -8297,7 +8359,7 @@ fn dispatch_one_error(
     };
     trace_event(
         client,
-        "Error",
+        "DispatchError",
         vec![
             trace::trace_id(client.client, device_id),
             String::from(kind_name),
@@ -8305,7 +8367,7 @@ fn dispatch_one_error(
         ],
     );
     if !captured {
-        client.reply(WebGpuReplyBody::UncapturedError {
+        client.queue_content_timeline_steps(ContentTimelineSteps::UncapturedError {
             device: device_id,
             error,
         });

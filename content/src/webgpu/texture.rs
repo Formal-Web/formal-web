@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ipc_messages::webgpu::{Call, ClientId, ObjectId};
+use ipc_messages::webgpu::{ClientId, DeviceTimeline, ObjectId};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
 use wgpu_types::{
@@ -10,13 +10,11 @@ use wgpu_types::{
 };
 
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::colors_and_vectors::{GpuExtent3d, GpuOrigin3d};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
-use crate::webgpu::{
-    send_call, trace_create_object, trace_method_call, validate_texture_format_required_features,
-};
+use crate::webgpu::{send_call, trace_client, trace_id, validate_texture_format_required_features};
 
 /// <https://www.w3.org/TR/webgpu/#dictdef-gputexturedescriptor>
 pub(crate) struct GpuTextureDescriptor {
@@ -266,11 +264,21 @@ impl GpuTexture {
         // Step 4: Issue the initialization steps on the Device timeline of this.
         // Note: device-timeline steps 1-6 run in graphics
         // handle_create_texture_view.
-        trace_create_object(ec, self.client, view_id, self.device, "textureView");
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "CreateObject",
+            vec![
+                trace_id(self.client, view_id.0),
+                trace_id(self.client, self.device.0),
+                String::from("textureView"),
+                trace_client(self.client),
+            ],
+        );
         send_call(
             ec,
             self.client,
-            Call::CreateTextureView {
+            DeviceTimeline::CreateTextureViewInitialisationSteps {
                 device: self.device,
                 texture: self.handle.id(),
                 view: view_id,
@@ -303,11 +311,21 @@ impl GpuTexture {
             base_array_layer: 0,
             array_layer_count: None,
         };
-        trace_create_object(ec, self.client, view_id, self.device, "textureView");
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "CreateObject",
+            vec![
+                trace_id(self.client, view_id.0),
+                trace_id(self.client, self.device.0),
+                String::from("textureView"),
+                trace_client(self.client),
+            ],
+        );
         send_call(
             ec,
             self.client,
-            Call::CreateTextureView {
+            DeviceTimeline::CreateTextureViewInitialisationSteps {
                 device: self.device,
                 texture: self.handle.id(),
                 view: view_id,
@@ -327,7 +345,16 @@ impl GpuTexture {
             return Ok(());
         }
         let texture = self.handle.id();
-        trace_method_call(ec, self.client, "TextureDestroyCall", vec![texture]);
-        send_call(ec, self.client, Call::DestroyTexture { texture })
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "TextureDestroyCall",
+            vec![trace_id(self.client, texture.0), trace_client(self.client)],
+        );
+        send_call(
+            ec,
+            self.client,
+            DeviceTimeline::TextureDestroySubsequentSteps { texture },
+        )
     }
 }

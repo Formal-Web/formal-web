@@ -1,6 +1,8 @@
 //! Trace events for `verification/tla_specs/WebGPU.tla`.
 
-use ipc_messages::webgpu::{BindGroupResourceDescriptor, Call, ClientId, ObjectId, RequestId};
+use ipc_messages::webgpu::{
+    BindGroupResourceDescriptor, ClientId, DeviceTimeline, ObjectId, RequestId,
+};
 use verification::{TraceSender, log_event as send_log_event};
 
 pub(super) struct TracedOperation {
@@ -35,36 +37,38 @@ fn create(
 /// The object a call creates or submits, with the objects it is created from.
 /// `queue_device` is the device of the queue a `Submit` call names.
 pub(super) fn traced_operation(
-    call: &Call,
+    call: &DeviceTimeline,
     queue_device: impl Fn(ObjectId) -> Option<ObjectId>,
 ) -> Option<TracedOperation> {
     Some(match call {
-        Call::CreateBuffer { device, buffer, .. } => create(*buffer, *device, "buffer", Vec::new()),
-        Call::CreateShaderModule { device, module, .. } => {
+        DeviceTimeline::CreateBufferInitialisationSteps { device, buffer, .. } => {
+            create(*buffer, *device, "buffer", Vec::new())
+        }
+        DeviceTimeline::CreateShaderModuleInitialisationSteps { device, module, .. } => {
             create(*module, *device, "shaderModule", Vec::new())
         }
-        Call::CreateSampler {
+        DeviceTimeline::CreateSamplerInitialisationSteps {
             device, sampler, ..
         } => create(*sampler, *device, "sampler", Vec::new()),
-        Call::CreateQuerySet {
+        DeviceTimeline::CreateQuerySetInitialisationSteps {
             device, query_set, ..
         } => create(*query_set, *device, "querySet", Vec::new()),
-        Call::CreateTexture {
+        DeviceTimeline::CreateTextureInitialisationSteps {
             device, texture, ..
         }
-        | Call::CreateCanvasTexture {
+        | DeviceTimeline::CreateCanvasTextureInitialisationSteps {
             device, texture, ..
         } => create(*texture, *device, "texture", Vec::new()),
-        Call::CreateTextureView {
+        DeviceTimeline::CreateTextureViewInitialisationSteps {
             device,
             texture,
             view,
             ..
         } => create(*view, *device, "textureView", vec![*texture]),
-        Call::CreateBindGroupLayout { device, layout, .. } => {
+        DeviceTimeline::CreateBindGroupLayoutInitialisationSteps { device, layout, .. } => {
             create(*layout, *device, "bindGroupLayout", Vec::new())
         }
-        Call::CreatePipelineLayout {
+        DeviceTimeline::CreatePipelineLayoutInitialisationSteps {
             device,
             layout,
             descriptor,
@@ -79,7 +83,7 @@ pub(super) fn traced_operation(
                 .copied()
                 .collect(),
         ),
-        Call::CreateBindGroup {
+        DeviceTimeline::CreateBindGroupInitialisationSteps {
             device,
             group,
             descriptor,
@@ -102,7 +106,7 @@ pub(super) fn traced_operation(
                     .collect(),
             )
         }
-        Call::CreateComputePipeline {
+        DeviceTimeline::CreateComputePipelineInitialisationSteps {
             device,
             pipeline,
             descriptor,
@@ -116,7 +120,7 @@ pub(super) fn traced_operation(
                 .chain([descriptor.module])
                 .collect(),
         ),
-        Call::CreateRenderPipeline {
+        DeviceTimeline::CreateRenderPipelineInitialisationSteps {
             device,
             pipeline,
             descriptor,
@@ -131,13 +135,13 @@ pub(super) fn traced_operation(
                 .chain(descriptor.fragment.as_ref().map(|fragment| fragment.module))
                 .collect(),
         ),
-        Call::GetBindGroupLayout {
+        DeviceTimeline::GetBindGroupLayoutInitialisationSteps {
             device,
             pipeline,
             layout,
             ..
         } => create(*layout, *device, "bindGroupLayout", vec![*pipeline]),
-        Call::Finish {
+        DeviceTimeline::CommandEncoderFinishSteps {
             device,
             command_buffer,
             ..
@@ -148,10 +152,10 @@ pub(super) fn traced_operation(
             kind: Some("commandBuffer"),
             dependencies: Vec::new(),
         },
-        Call::FinishRenderBundle { device, bundle, .. } => {
+        DeviceTimeline::FinishRenderBundleFinishSteps { device, bundle, .. } => {
             create(*bundle, *device, "renderBundle", Vec::new())
         }
-        Call::Submit {
+        DeviceTimeline::QueueSubmitSubsequentSteps {
             queue,
             command_buffers,
         } => TracedOperation {
@@ -161,14 +165,14 @@ pub(super) fn traced_operation(
             kind: None,
             dependencies: command_buffers.clone(),
         },
-        Call::WriteBuffer { queue, buffer, .. } => TracedOperation {
+        DeviceTimeline::QueueWriteBufferSubsequentSteps { queue, buffer, .. } => TracedOperation {
             event: "WriteBuffer",
             created: None,
             device: queue_device(*queue)?,
             kind: None,
             dependencies: vec![*buffer],
         },
-        Call::WriteTexture {
+        DeviceTimeline::QueueWriteTextureSubsequentSteps {
             queue, destination, ..
         } => TracedOperation {
             event: "WriteTexture",
@@ -177,7 +181,7 @@ pub(super) fn traced_operation(
             kind: None,
             dependencies: vec![destination.texture],
         },
-        Call::MapAsync { device, buffer, .. } => TracedOperation {
+        DeviceTimeline::MapAsyncValidationSteps { device, buffer, .. } => TracedOperation {
             event: "MapAsyncDevice",
             created: None,
             device: *device,

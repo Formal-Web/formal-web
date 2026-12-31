@@ -389,9 +389,11 @@ counter that falls back to the same floor after each navigation is not.
 WebGPU device-timeline futures (`requestAdapter`, `requestDevice`,
 `getCompilationInfo`) must not block the WebGPU thread: submit the future to
 `FuturePool` in `src/webgpu/mod.rs` and deliver its completion as a
-`BackendEvent`; the WebGPU thread then updates the client's object table and
-replies to content. Each `handle_*` device-timeline handler carries its WebGPU
-spec anchor and the steps of the algorithm it implements.
+`BackendEvent`; the WebGPU thread then updates the content timeline's object
+table and queues the content timeline steps. The continuation remains on the
+Device timeline; it is not a Queue timeline step. Each device-timeline handler
+and asynchronous continuation method carries its WebGPU spec anchor and the
+steps of the algorithm it implements.
 
 All wgpu device polling — the shared graphics device and every WebGPU
 device — runs on the one `formal-web:gpu-poll` thread. The WebGPU thread

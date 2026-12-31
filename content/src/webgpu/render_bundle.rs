@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ipc_messages::webgpu::{
-    Call, ClientId, DebugGroupAction, ObjectId, RenderBundleEncoderAction,
+    ClientId, DebugGroupAction, DeviceTimeline, ObjectId, RenderBundleEncoderAction,
     RenderBundleEncoderDescriptorData, RenderOp,
 };
 use js_engine::gc_struct;
@@ -10,13 +10,13 @@ use js_engine::{Completion, ExecutionContext};
 use wgpu_types::IndexFormat;
 
 use crate::js::Types;
-use crate::js::platform_objects::with_global_scope;
+use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::bind_group::GpuBindGroup;
 use crate::webgpu::buffer::GpuBuffer;
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pipeline::GpuRenderPipeline;
-use crate::webgpu::{send_call, trace_create_object};
+use crate::webgpu::{send_call, trace_client, trace_id};
 use crate::webidl::AllowSharedBufferSource;
 use crate::webidl::buffer_source::typed_array_element_byte_size;
 use crate::webidl::dom_exception::dom_exception_named_value;
@@ -96,7 +96,7 @@ impl GpuRenderBundleEncoder {
         send_call(
             ec,
             self.client,
-            Call::RenderBundleEncoderAction {
+            DeviceTimeline::RenderBundleEncoderSubsequentSteps {
                 encoder: self.encoder,
                 action: RenderBundleEncoderAction::Record(op),
             },
@@ -111,7 +111,7 @@ impl GpuRenderBundleEncoder {
         send_call(
             ec,
             self.client,
-            Call::RenderBundleEncoderAction {
+            DeviceTimeline::RenderBundleEncoderSubsequentSteps {
                 encoder: self.encoder,
                 action: RenderBundleEncoderAction::DebugGroup(action),
             },
@@ -396,11 +396,21 @@ impl GpuRenderBundleEncoder {
         } else {
             descriptor_label
         };
-        trace_create_object(ec, self.client, bundle_id, self.device, "renderBundle");
+        log_tla_event(
+            ec,
+            "WebGPU",
+            "CreateObject",
+            vec![
+                trace_id(self.client, bundle_id.0),
+                trace_id(self.client, self.device.0),
+                String::from("renderBundle"),
+                trace_client(self.client),
+            ],
+        );
         send_call(
             ec,
             self.client,
-            Call::FinishRenderBundle {
+            DeviceTimeline::FinishRenderBundleFinishSteps {
                 device: self.device,
                 encoder: self.encoder,
                 bundle: bundle_id,

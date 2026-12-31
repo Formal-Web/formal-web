@@ -35,7 +35,7 @@ impl GpuExtent3d {
         }
     }
 
-    pub(crate) fn to_extent3d(&self) -> Extent3d {
+    pub(crate) fn to_extent3d(self) -> Extent3d {
         Extent3d {
             width: self.width,
             height: self.height,
@@ -80,7 +80,7 @@ impl GpuOrigin3d {
         Self::dictionary(0, 0, 0)
     }
 
-    pub(crate) fn to_origin3d(&self) -> Origin3d {
+    pub(crate) fn to_origin3d(self) -> Origin3d {
         Origin3d {
             x: self.x,
             y: self.y,
@@ -125,7 +125,7 @@ impl GpuColor {
         }
     }
 
-    pub(crate) fn to_color(&self) -> Color {
+    pub(crate) fn to_color(self) -> Color {
         Color {
             r: self.r,
             g: self.g,

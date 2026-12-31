@@ -140,6 +140,7 @@ impl GpuCanvasContext {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-configure>
+    /// Content timeline steps:
     pub(crate) fn configure(
         &self,
         configuration: CanvasConfiguration,
@@ -203,6 +204,7 @@ impl GpuCanvasContext {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-unconfigure>
+    /// Content timeline steps:
     pub(crate) fn unconfigure(&self) {
         // Step 1: Set this.[[configuration]] to null.
         // Step 2: Set this.[[textureDescriptor]] to null.
@@ -219,6 +221,7 @@ impl GpuCanvasContext {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-getconfiguration>
+    /// Content timeline steps:
     pub(crate) fn configuration(&self) -> Option<CanvasConfiguration> {
         // Step 1: Let configuration be a copy of this.[[configuration]].
         // Step 2: Return configuration.
@@ -226,6 +229,7 @@ impl GpuCanvasContext {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-getcurrenttexture>
+    /// Content timeline steps:
     pub(crate) fn get_current_texture(
         &self,
         ec: &mut dyn ExecutionContext<Types>,

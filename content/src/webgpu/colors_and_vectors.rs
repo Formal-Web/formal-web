@@ -136,6 +136,7 @@ impl GpuColor {
 }
 
 /// <https://www.w3.org/TR/webgpu/#abstract-opdef-validate-gpuextent3d-shape>
+/// Content timeline steps:
 pub(crate) fn validate_gpuextent3d_shape(
     extent: &GpuExtent3d,
     ec: &mut dyn ExecutionContext<Types>,
@@ -152,6 +153,7 @@ pub(crate) fn validate_gpuextent3d_shape(
 }
 
 /// <https://www.w3.org/TR/webgpu/#abstract-opdef-validate-gpuorigin3d-shape>
+/// Content timeline steps:
 pub(crate) fn validate_gpuorigin3d_shape(
     origin: &GpuOrigin3d,
     ec: &mut dyn ExecutionContext<Types>,
@@ -166,6 +168,7 @@ pub(crate) fn validate_gpuorigin3d_shape(
 }
 
 /// <https://www.w3.org/TR/webgpu/#abstract-opdef-validate-gpucolor-shape>
+/// Content timeline steps:
 pub(crate) fn validate_gpucolor_shape(
     color: &GpuColor,
     ec: &mut dyn ExecutionContext<Types>,

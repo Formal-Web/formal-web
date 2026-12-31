@@ -122,14 +122,15 @@ impl GpuCommandEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-begincomputepass>
+    /// Content timeline steps:
     pub(crate) fn begin_compute_pass(
         &self,
         descriptor: ComputePassDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuComputePassEncoder, Types> {
-        // Step 1 (Content timeline): Let pass be a new GPUComputePassEncoder object.
-        // Step 2 (Content timeline): Issue the initialization steps on the Device timeline of this.
-        // Step 3 (Content timeline): Return pass.
+        // Step 1: Let pass be a new GPUComputePassEncoder object.
+        // Step 2: Issue the initialization steps on the Device timeline of this.
+        // Step 3: Return pass.
         // Note: device-timeline steps 1-4 run in graphics handle_command_encoder_action.
         let pass = self.next_pass_id();
         let client = self.client;
@@ -158,19 +159,20 @@ impl GpuCommandEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-beginrenderpass>
+    /// Content timeline steps:
     pub(crate) fn begin_render_pass(
         &self,
         descriptor: GpuRenderPassDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuRenderPassEncoder, Types> {
-        // Step 1 (Content timeline): For each non-null colorAttachment in descriptor.colorAttachments:
-        // Step 1.1 (Content timeline): If colorAttachment.clearValue is provided:
+        // Step 1: For each non-null colorAttachment in descriptor.colorAttachments:
+        // Step 1.1: If colorAttachment.clearValue is provided:
         for clear_value in descriptor.color_clear_values.iter().flatten() {
-            // Step 1.1.1 (Content timeline): ? validate GPUColor shape(colorAttachment.clearValue).
+            // Step 1.1.1: ? validate GPUColor shape(colorAttachment.clearValue).
             validate_gpucolor_shape(clear_value, ec)?;
         }
-        // Step 2 (Content timeline): Let pass be a new GPURenderPassEncoder object.
-        // Step 3 (Content timeline): Issue the initialization steps on the Device timeline of this.
+        // Step 2: Let pass be a new GPURenderPassEncoder object.
+        // Step 3: Issue the initialization steps on the Device timeline of this.
         // Note: the attachment, depth/stencil, layout, timestamp and draw-count
         // device-timeline steps run in graphics handle_command_encoder_action.
         let pass = self.next_pass_id();
@@ -183,7 +185,7 @@ impl GpuCommandEncoder {
             },
             ec,
         )?;
-        // Step 4 (Content timeline): Return pass.
+        // Step 4: Return pass.
         Ok(GpuRenderPassEncoder {
             encoder: self.encoder,
             pass,
@@ -193,6 +195,7 @@ impl GpuCommandEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copybuffertobuffer-source-sourceoffset-destination-destinationoffset-size>
+    /// Content timeline steps:
     pub(crate) fn copy_buffer_to_buffer(
         &self,
         source: GpuBuffer,
@@ -202,7 +205,7 @@ impl GpuCommandEncoder {
         size: Option<u64>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action validates the encoder state and
         // enqueues the operation; the device-timeline size default, validation
         // and queue-timeline copy run in the graphics process at handle_finish
@@ -222,6 +225,7 @@ impl GpuCommandEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copybuffertotexture>
+    /// Content timeline steps:
     pub(crate) fn copy_buffer_to_texture(
         &self,
         source: TexelCopyBufferInfo<ObjectId>,
@@ -229,11 +233,11 @@ impl GpuCommandEncoder {
         copy_size: GpuExtent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): ? validate GPUOrigin3D shape(destination.origin).
+        // Step 1: ? validate GPUOrigin3D shape(destination.origin).
         validate_gpuorigin3d_shape(&destination.origin, ec)?;
-        // Step 2 (Content timeline): ? validate GPUExtent3D shape(copySize).
+        // Step 2: ? validate GPUExtent3D shape(copySize).
         validate_gpuextent3d_shape(&copy_size, ec)?;
-        // Step 3 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]]:
+        // Step 3: Issue the subsequent steps on the Device timeline of this.[[device]]:
         // Note: handle_command_encoder_action validates the encoder state and
         // enqueues the operation, whose validation and queue-timeline texel copy
         // run in the graphics process.
@@ -248,6 +252,7 @@ impl GpuCommandEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copytexturetobuffer>
+    /// Content timeline steps:
     pub(crate) fn copy_texture_to_buffer(
         &self,
         source: GpuTexelCopyTextureInfo,
@@ -255,11 +260,11 @@ impl GpuCommandEncoder {
         copy_size: GpuExtent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): ? validate GPUOrigin3D shape(source.origin).
+        // Step 1: ? validate GPUOrigin3D shape(source.origin).
         validate_gpuorigin3d_shape(&source.origin, ec)?;
-        // Step 2 (Content timeline): ? validate GPUExtent3D shape(copySize).
+        // Step 2: ? validate GPUExtent3D shape(copySize).
         validate_gpuextent3d_shape(&copy_size, ec)?;
-        // Step 3 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]]:
+        // Step 3: Issue the subsequent steps on the Device timeline of this.[[device]]:
         // Note: handle_command_encoder_action validates the encoder state and
         // enqueues the operation, whose validation and queue-timeline texel copy
         // run in the graphics process.
@@ -274,6 +279,7 @@ impl GpuCommandEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-copytexturetotexture>
+    /// Content timeline steps:
     pub(crate) fn copy_texture_to_texture(
         &self,
         source: GpuTexelCopyTextureInfo,
@@ -281,13 +287,13 @@ impl GpuCommandEncoder {
         copy_size: GpuExtent3d,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): ? validate GPUOrigin3D shape(source.origin).
+        // Step 1: ? validate GPUOrigin3D shape(source.origin).
         validate_gpuorigin3d_shape(&source.origin, ec)?;
-        // Step 2 (Content timeline): ? validate GPUOrigin3D shape(destination.origin).
+        // Step 2: ? validate GPUOrigin3D shape(destination.origin).
         validate_gpuorigin3d_shape(&destination.origin, ec)?;
-        // Step 3 (Content timeline): ? validate GPUExtent3D shape(copySize).
+        // Step 3: ? validate GPUExtent3D shape(copySize).
         validate_gpuextent3d_shape(&copy_size, ec)?;
-        // Step 4 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]]:
+        // Step 4: Issue the subsequent steps on the Device timeline of this.[[device]]:
         // Note: handle_command_encoder_action validates the encoder state and
         // enqueues the operation, whose validation and queue-timeline texel copy
         // run in the graphics process.
@@ -302,6 +308,7 @@ impl GpuCommandEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-clearbuffer>
+    /// Content timeline steps:
     pub(crate) fn clear_buffer(
         &self,
         buffer: GpuBuffer,
@@ -309,7 +316,7 @@ impl GpuCommandEncoder {
         size: Option<u64>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action validates the encoder state and
         // enqueues the operation; the size default, validation and
         // queue-timeline zero fill run in the graphics process.
@@ -324,6 +331,7 @@ impl GpuCommandEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-resolvequeryset>
+    /// Content timeline steps:
     pub(crate) fn resolve_query_set(
         &self,
         query_set: GpuQuerySet,
@@ -333,7 +341,7 @@ impl GpuCommandEncoder {
         destination_offset: u64,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action validates the encoder state and
         // enqueues the operation; the query-set validation and queue-timeline
         // resolution run in the graphics process.
@@ -352,41 +360,45 @@ impl GpuCommandEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-pushdebuggroup>
+    /// Content timeline steps:
     pub(crate) fn push_debug_group(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the stack stores only the nesting depth; labels are not retained.
         self.send_action(CommandEncoderAction::PushDebugGroup, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-popdebuggroup>
+    /// Content timeline steps:
     pub(crate) fn pop_debug_group(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         self.send_action(CommandEncoderAction::PopDebugGroup, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-insertdebugmarker>
+    /// Content timeline steps:
     pub(crate) fn insert_debug_marker(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         self.send_action(CommandEncoderAction::InsertDebugMarker, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-finish>
+    /// Content timeline steps:
     pub(crate) fn finish(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuCommandBuffer, Types> {
-        // Step 1 (Content timeline): Let commandBuffer be a new GPUCommandBuffer.
-        // Step 2 (Content timeline): Issue the finish steps on the Device timeline of this.[[device]].
-        // Step 3 (Content timeline): Return commandBuffer.
+        // Step 1: Let commandBuffer be a new GPUCommandBuffer.
+        // Step 2: Issue the finish steps on the Device timeline of this.[[device]].
+        // Step 3: Return commandBuffer.
         // Note: the device-timeline finish steps run in graphics
         // handle_finish; the script object is traced whether or not validation
         // succeeds.
@@ -494,18 +506,20 @@ impl GpuComputePassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepassencoder-setpipeline>
+    /// Content timeline steps:
     pub(crate) fn set_pipeline(
         &self,
         pipeline: GpuComputePipeline,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the encoder-state check and pipeline validation run in the
         // graphics process.
         self.send_op(ComputeOp::SetPipeline(pipeline.handle.id()), ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpubindingcommandsmixin-setbindgroup>
+    /// Content timeline steps:
     pub(crate) fn set_bind_group(
         &self,
         index: u32,
@@ -514,7 +528,7 @@ impl GpuComputePassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let group = group.map(|group| group.handle.id());
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the encoder-state check, dynamic-offset and binding validation
         // and the queue-timeline command run in the graphics process.
         self.send_op(
@@ -528,6 +542,7 @@ impl GpuComputePassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpubindingcommandsmixin-setimmediates>
+    /// Content timeline steps:
     pub(crate) fn set_immediates(
         &self,
         range_offset: u32,
@@ -536,7 +551,7 @@ impl GpuComputePassEncoder {
         data_size: Option<u64>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): If data is an ArrayBuffer or DataView, let the element type be "byte".
+        // Step 1: If data is an ArrayBuffer or DataView, let the element type be "byte".
         // Otherwise, data is a TypedArray; let the element type be the type of the TypedArray.
         let element_size = match &data {
             AllowSharedBufferSource::TypedArray(typed_array) => typed_array_element_byte_size(
@@ -545,9 +560,9 @@ impl GpuComputePassEncoder {
             ),
             _ => 1,
         };
-        // Step 2 (Content timeline): Let dataElementCount be the size of data, in elements.
+        // Step 2: Let dataElementCount be the size of data, in elements.
         let data_element_count = (data.byte_length(ec)? as u64) / element_size;
-        // Step 3 (Content timeline): If dataSize is missing,
+        // Step 3: If dataSize is missing,
         // let contentsSize be dataElementCount − dataOffset.
         // Otherwise, let contentsSize be dataSize.
         let data_offset = data_offset.unwrap_or(0);
@@ -557,7 +572,7 @@ impl GpuComputePassEncoder {
                 .checked_sub(data_offset)
                 .ok_or_else(|| dom_exception_named_value("OperationError", "", ec))?,
         };
-        // Step 4 (Content timeline): If any of the following conditions are unsatisfied,
+        // Step 4: If any of the following conditions are unsatisfied,
         // throw an OperationError and return.
         let contents_bytes = contents_size
             .checked_mul(element_size)
@@ -568,9 +583,9 @@ impl GpuComputePassEncoder {
         if end_element > data_element_count || contents_bytes % 4 != 0 {
             return Err(dom_exception_named_value("OperationError", "", ec));
         }
-        // Step 5 (Content timeline): Let dataContents be a copy of the bytes held by the buffer source data.
+        // Step 5: Let dataContents be a copy of the bytes held by the buffer source data.
         let data_contents = data.get_a_copy_of_the_buffer_source(ec)?;
-        // Step 6 (Content timeline): Let contents be the contentsSize elements of dataContents starting at an offset of dataOffset elements.
+        // Step 6: Let contents be the contentsSize elements of dataContents starting at an offset of dataOffset elements.
         let start = usize::try_from(data_offset.saturating_mul(element_size))
             .map_err(|_| dom_exception_named_value("OperationError", "", ec))?;
         let length = usize::try_from(contents_bytes)
@@ -582,9 +597,9 @@ impl GpuComputePassEncoder {
             return Err(dom_exception_named_value("OperationError", "", ec));
         }
         let contents = data_contents[start..end].to_vec();
-        // Step 7 (Content timeline): Let contentsBytes be contentsSize converted to bytes.
+        // Step 7: Let contentsBytes be contentsSize converted to bytes.
         let contents_bytes = contents.len();
-        // Step 8 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 8: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: device-timeline steps 1-3 run in the graphics process when the
         // encoder finishes.
         self.send_op(
@@ -597,6 +612,7 @@ impl GpuComputePassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepassencoder-dispatchworkgroups>
+    /// Content timeline steps:
     pub(crate) fn dispatch_workgroups(
         &self,
         x: u32,
@@ -604,13 +620,14 @@ impl GpuComputePassEncoder {
         z: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the encoder-state check, step 4 validation and the
         // queue-timeline workgroup grid execute in the graphics process.
         self.send_op(ComputeOp::Dispatch { x, y, z }, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepassencoder-dispatchworkgroupsindirect>
+    /// Content timeline steps:
     pub(crate) fn dispatch_workgroups_indirect(
         &self,
         buffer: GpuBuffer,
@@ -618,18 +635,19 @@ impl GpuComputePassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the encoder-state check, step 5 validation and the
         // queue-timeline indirect dispatch execute in the graphics process.
         self.send_op(ComputeOp::DispatchIndirect { buffer, offset }, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-pushdebuggroup>
+    /// Content timeline steps:
     pub(crate) fn push_debug_group(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the pass stack stores only the nesting depth; labels are not retained.
         self.send_action(
             CommandEncoderAction::PassDebugGroup {
@@ -641,11 +659,12 @@ impl GpuComputePassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-popdebuggroup>
+    /// Content timeline steps:
     pub(crate) fn pop_debug_group(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         self.send_action(
             CommandEncoderAction::PassDebugGroup {
                 pass: self.pass,
@@ -656,11 +675,12 @@ impl GpuComputePassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-insertdebugmarker>
+    /// Content timeline steps:
     pub(crate) fn insert_debug_marker(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         self.send_action(
             CommandEncoderAction::PassDebugGroup {
                 pass: self.pass,
@@ -671,8 +691,9 @@ impl GpuComputePassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpucomputepassencoder-end>
+    /// Content timeline steps:
     pub(crate) fn end(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: device-timeline steps 1-8 run in graphics
         // handle_command_encoder_action.
         self.send_action(CommandEncoderAction::EndComputePass { pass: self.pass }, ec)
@@ -729,18 +750,20 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-setpipeline>
+    /// Content timeline steps:
     pub(crate) fn set_pipeline(
         &self,
         pipeline: GpuRenderPipeline,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; pipeline compatibility
         // validation and the queue-timeline command run in the graphics process.
         self.send_op(RenderOp::SetPipeline(pipeline.handle.id()), ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpubindingcommandsmixin-setbindgroup>
+    /// Content timeline steps:
     pub(crate) fn set_bind_group(
         &self,
         index: u32,
@@ -749,7 +772,7 @@ impl GpuRenderPassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let group = group.map(|group| group.handle.id());
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; dynamic-offset and binding
         // validation and the queue-timeline command run in the graphics process.
         self.send_op(
@@ -763,6 +786,7 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpubindingcommandsmixin-setimmediates>
+    /// Content timeline steps:
     pub(crate) fn set_immediates(
         &self,
         range_offset: u32,
@@ -771,7 +795,7 @@ impl GpuRenderPassEncoder {
         data_size: Option<u64>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): If data is an ArrayBuffer or DataView, let the element type be "byte".
+        // Step 1: If data is an ArrayBuffer or DataView, let the element type be "byte".
         // Otherwise, data is a TypedArray; let the element type be the type of the TypedArray.
         let element_size = match &data {
             AllowSharedBufferSource::TypedArray(typed_array) => typed_array_element_byte_size(
@@ -780,9 +804,9 @@ impl GpuRenderPassEncoder {
             ),
             _ => 1,
         };
-        // Step 2 (Content timeline): Let dataElementCount be the size of data, in elements.
+        // Step 2: Let dataElementCount be the size of data, in elements.
         let data_element_count = (data.byte_length(ec)? as u64) / element_size;
-        // Step 3 (Content timeline): If dataSize is missing,
+        // Step 3: If dataSize is missing,
         // let contentsSize be dataElementCount − dataOffset.
         // Otherwise, let contentsSize be dataSize.
         let data_offset = data_offset.unwrap_or(0);
@@ -792,7 +816,7 @@ impl GpuRenderPassEncoder {
                 .checked_sub(data_offset)
                 .ok_or_else(|| dom_exception_named_value("OperationError", "", ec))?,
         };
-        // Step 4 (Content timeline): If any of the following conditions are unsatisfied,
+        // Step 4: If any of the following conditions are unsatisfied,
         // throw an OperationError and return.
         let contents_bytes = contents_size
             .checked_mul(element_size)
@@ -803,9 +827,9 @@ impl GpuRenderPassEncoder {
         if end_element > data_element_count || contents_bytes % 4 != 0 {
             return Err(dom_exception_named_value("OperationError", "", ec));
         }
-        // Step 5 (Content timeline): Let dataContents be a copy of the bytes held by the buffer source data.
+        // Step 5: Let dataContents be a copy of the bytes held by the buffer source data.
         let data_contents = data.get_a_copy_of_the_buffer_source(ec)?;
-        // Step 6 (Content timeline): Let contents be the contentsSize elements of dataContents starting at an offset of dataOffset elements.
+        // Step 6: Let contents be the contentsSize elements of dataContents starting at an offset of dataOffset elements.
         let start = usize::try_from(data_offset.saturating_mul(element_size))
             .map_err(|_| dom_exception_named_value("OperationError", "", ec))?;
         let length = usize::try_from(contents_bytes)
@@ -817,9 +841,9 @@ impl GpuRenderPassEncoder {
             return Err(dom_exception_named_value("OperationError", "", ec));
         }
         let contents = data_contents[start..end].to_vec();
-        // Step 7 (Content timeline): Let contentsBytes be contentsSize converted to bytes.
+        // Step 7: Let contentsBytes be contentsSize converted to bytes.
         let contents_bytes = contents.len();
-        // Step 8 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 8: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: device-timeline steps 1-3 run in the graphics process when the
         // encoder finishes.
         self.send_op(
@@ -832,6 +856,7 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-setvertexbuffer>
+    /// Content timeline steps:
     pub(crate) fn set_vertex_buffer(
         &self,
         slot: u32,
@@ -841,7 +866,7 @@ impl GpuRenderPassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.map(|buffer| buffer.handle.id());
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; the slot/range/buffer
         // validation and the queue-timeline command run in the graphics process.
         self.send_op(
@@ -856,6 +881,7 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-setindexbuffer>
+    /// Content timeline steps:
     pub(crate) fn set_index_buffer(
         &self,
         buffer: GpuBuffer,
@@ -865,7 +891,7 @@ impl GpuRenderPassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; the index-buffer
         // validation and the queue-timeline command run in the graphics process.
         self.send_op(
@@ -880,6 +906,7 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-draw>
+    /// Content timeline steps:
     pub(crate) fn draw(
         &self,
         vertex_count: u32,
@@ -888,7 +915,7 @@ impl GpuRenderPassEncoder {
         first_instance: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; vertex-buffer range and
         // draw validity checks and the queue-timeline draw run in the graphics
         // process; drawCount is not tracked.
@@ -904,6 +931,7 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-drawindexed>
+    /// Content timeline steps:
     pub(crate) fn draw_indexed(
         &self,
         index_count: u32,
@@ -913,7 +941,7 @@ impl GpuRenderPassEncoder {
         first_instance: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; index/vertex range
         // validation and the queue-timeline draw run in the graphics process;
         // drawCount is not tracked.
@@ -930,6 +958,7 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-drawindirect>
+    /// Content timeline steps:
     pub(crate) fn draw_indirect(
         &self,
         buffer: GpuBuffer,
@@ -937,13 +966,14 @@ impl GpuRenderPassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; indirect-buffer validation
         // and the queue-timeline draw run in the graphics process.
         self.send_op(RenderOp::DrawIndirect { buffer, offset }, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-drawindexedindirect>
+    /// Content timeline steps:
     pub(crate) fn draw_indexed_indirect(
         &self,
         buffer: GpuBuffer,
@@ -951,13 +981,14 @@ impl GpuRenderPassEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; indirect-buffer validation
         // and the queue-timeline draw run in the graphics process.
         self.send_op(RenderOp::DrawIndexedIndirect { buffer, offset }, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-setviewport>
+    /// Content timeline steps:
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_viewport(
         &self,
@@ -969,7 +1000,7 @@ impl GpuRenderPassEncoder {
         max_depth: f32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; viewport-range validation
         // and the queue-timeline viewport update run in the graphics process.
         self.send_op(
@@ -986,6 +1017,7 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-setscissorrect>
+    /// Content timeline steps:
     pub(crate) fn set_scissor_rect(
         &self,
         x: u32,
@@ -994,7 +1026,7 @@ impl GpuRenderPassEncoder {
         height: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; scissor-rect validation
         // and the queue-timeline update run in the graphics process.
         self.send_op(
@@ -1009,14 +1041,15 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-setblendconstant>
+    /// Content timeline steps:
     pub(crate) fn set_blend_constant(
         &self,
         color: GpuColor,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): ? validate GPUColor shape(color).
+        // Step 1: ? validate GPUColor shape(color).
         validate_gpucolor_shape(&color, ec)?;
-        // Step 2 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 2: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; the queue-timeline update
         // runs in the graphics process.
         self.send_op(
@@ -1026,47 +1059,51 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-setstencilreference>
+    /// Content timeline steps:
     pub(crate) fn set_stencil_reference(
         &self,
         reference: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; the queue-timeline update
         // runs in the graphics process.
         self.send_op(RenderOp::SetStencilReference(reference), ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-beginocclusionquery>
+    /// Content timeline steps:
     pub(crate) fn begin_occlusion_query(
         &self,
         query_index: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; query-set validation
         // and the queue-timeline command run in the graphics process.
         self.send_op(RenderOp::BeginOcclusionQuery(query_index), ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-endocclusionquery>
+    /// Content timeline steps:
     pub(crate) fn end_occlusion_query(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; occlusion-query state
         // validation and the queue-timeline command run in the graphics process.
         self.send_op(RenderOp::EndOcclusionQuery, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-executebundles>
+    /// Content timeline steps:
     pub(crate) fn execute_bundles(
         &self,
         bundles: Vec<ObjectId>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: handle_command_encoder_action checks the pass is open; bundle compatibility
         // validation and the queue-timeline commands run in the graphics process.
         for bundle in bundles {
@@ -1076,11 +1113,12 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-pushdebuggroup>
+    /// Content timeline steps:
     pub(crate) fn push_debug_group(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the pass stack stores only the nesting depth; labels are not retained.
         self.send_action(
             CommandEncoderAction::PassDebugGroup {
@@ -1092,11 +1130,12 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-popdebuggroup>
+    /// Content timeline steps:
     pub(crate) fn pop_debug_group(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         self.send_action(
             CommandEncoderAction::PassDebugGroup {
                 pass: self.pass,
@@ -1107,11 +1146,12 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-insertdebugmarker>
+    /// Content timeline steps:
     pub(crate) fn insert_debug_marker(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         self.send_action(
             CommandEncoderAction::PassDebugGroup {
                 pass: self.pass,
@@ -1122,8 +1162,9 @@ impl GpuRenderPassEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderpassencoder-end>
+    /// Content timeline steps:
     pub(crate) fn end(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: device-timeline steps 1-9 run in graphics
         // handle_command_encoder_action.
         self.send_action(CommandEncoderAction::EndRenderPass { pass: self.pass }, ec)

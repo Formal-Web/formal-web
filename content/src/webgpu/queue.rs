@@ -69,6 +69,7 @@ impl GpuQueue {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
+    /// Content timeline steps:
     pub(crate) fn submit(
         &self,
         command_buffers: Vec<GpuCommandBuffer>,
@@ -102,6 +103,7 @@ impl GpuQueue {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
+    /// Content timeline steps:
     pub(crate) fn on_submitted_work_done(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
@@ -144,6 +146,7 @@ impl GpuQueue {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
+    /// Content timeline steps:
     pub(crate) fn resolve_on_submitted_work_done(
         global_scope: &GlobalScope,
         client: ClientId,
@@ -159,7 +162,7 @@ impl GpuQueue {
             );
         };
         // Note: This is the "Content timeline steps" block issued by step 2 (Device timeline) of GPUQueue.onSubmittedWorkDone; the call-time content timeline steps ran in on_submitted_work_done.
-        // Step 1 (Content timeline): Resolve promise.
+        // Step 1: Resolve promise.
         log_tla_event(
             ec,
             "WebGPU",
@@ -170,6 +173,7 @@ impl GpuQueue {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
+    /// Content timeline steps:
     pub(crate) fn write_buffer(
         &self,
         buffer: GpuBuffer,
@@ -255,6 +259,7 @@ impl GpuQueue {
         )
     }
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
+    /// Content timeline steps:
     pub(crate) fn write_texture(
         &self,
         destination: GpuTexelCopyTextureInfo,

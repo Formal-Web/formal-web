@@ -325,6 +325,7 @@ pub(crate) struct GpuAdapterInfo {
 
 impl GpuAdapterInfo {
     /// <https://www.w3.org/TR/webgpu/#abstract-opdef-new-adapter-info>
+    /// Content timeline steps:
     pub(crate) fn new_adapter_info(info: AdapterInfo, is_fallback_adapter: bool) -> Self {
         // Step 1: Let adapterInfo be a new GPUAdapterInfo.
         // Note: adapterInfo is this platform object; its internal fields hold
@@ -440,12 +441,14 @@ impl GpuAdapter {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-info>
+    /// Content timeline steps:
     pub(crate) fn adapter_info(&self) -> GpuAdapterInfo {
         // Step 1: Return a new adapter info for this.[[adapter]].
         GpuAdapterInfo::new_adapter_info(self.reply.info.clone(), self.reply.is_fallback_adapter)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
+    /// Content timeline steps:
     pub(crate) fn request_device(
         &self,
         descriptor: DeviceDescriptor,
@@ -512,6 +515,7 @@ impl GpuAdapter {
 
 impl GpuAdapter {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
+    /// Content timeline steps:
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_request_device(
         global_scope: &GlobalScope,
@@ -547,10 +551,10 @@ impl GpuAdapter {
                 let handle = with_global_scope(ec, |global_scope, _ec| {
                     Ok(global_scope.webgpu_object_handle(device))
                 })?;
-                // Step 1 (Content timeline): Let gpuDevice be a new GPUDevice instance.
-                // Step 2 (Content timeline): Set gpuDevice.[[device]] to device.
-                // Step 3 (Content timeline): Set device.[[content device]] to gpuDevice.
-                // Step 4 (Content timeline): Set gpuDevice.label to descriptor.label.
+                // Step 1: Let gpuDevice be a new GPUDevice instance.
+                // Step 2: Set gpuDevice.[[device]] to device.
+                // Step 3: Set device.[[content device]] to gpuDevice.
+                // Step 4: Set gpuDevice.label to descriptor.label.
                 let domain = GpuDevice::create(
                     client,
                     device,
@@ -572,7 +576,7 @@ impl GpuAdapter {
                     .and_then(|data| data.downcast_ref::<GpuDevice>().cloned())
                     .ok_or_else(|| ec.new_type_error("GPUDevice wrapper has no platform data"))?;
                 register_device(registered, device, ec)?;
-                // Step 5 (Content timeline): Resolve promise with gpuDevice.
+                // Step 5: Resolve promise with gpuDevice.
                 log_tla_event(
                     ec,
                     "WebGPU",

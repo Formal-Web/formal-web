@@ -290,13 +290,14 @@ Init ==
 \* Content timeline: script calls and object creation.
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
-\* Step 2 (Content timeline): "Let promise be a new promise."
+\* Content timeline steps:
 RequestAdapterCall(p, adapter, timeline) ==
     /\ p \notin Called
     /\ ScriptKind(adapter) = "none"
     /\ adapter \notin backendAdapters
     /\ \A i \in 1..Len(calls) : calls[i].object # adapter
     /\ Len(DeviceQueue(adapter)) < QueueBound
+    \* Step 2: "Let promise be a new promise."
     /\ calls' = Append(calls, CallRecord("requestAdapter", p, "none", adapter, adapter, timeline))
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, adapter,
           DeviceMsg("requestAdapter", "none", adapter, "adapter", p, adapter, "none", <<>>))
@@ -304,7 +305,7 @@ RequestAdapterCall(p, adapter, timeline) ==
                    backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
-\* Step 2 (Content timeline): "Let promise be a new promise."
+\* Content timeline steps:
 RequestDeviceCall(p, device, adapter, timeline) ==
     /\ p \notin Called
     /\ ScriptKind(adapter) = "adapter"
@@ -313,6 +314,7 @@ RequestDeviceCall(p, device, adapter, timeline) ==
     /\ device \notin backendDevices
     /\ \A i \in 1..Len(calls) : calls[i].device # device /\ calls[i].object # device
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 2: "Let promise be a new promise."
     /\ calls' = Append(calls, CallRecord("requestDevice", p, device, adapter, "none", timeline))
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("requestDevice", device, "none", "device", p, adapter, "none", <<>>))
@@ -320,8 +322,7 @@ RequestDeviceCall(p, device, adapter, timeline) ==
                    backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
-\* Step 3: "Let p be a new Promise."
-\* Step 4: "Set this.[[pending_map]] to p."
+\* Content timeline steps:
 MapAsyncCall(p, device, buffer, mode, timeline) ==
     /\ p \notin Called
     /\ ScriptKind(device) = "device"
@@ -331,7 +332,9 @@ MapAsyncCall(p, device, buffer, mode, timeline) ==
     /\ mode \in {"read", "write"}
     /\ PendingMapFor(buffer) = "none"
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 3: "Let p be a new Promise."
     /\ calls' = Append(calls, CallRecord("map", p, device, "none", buffer, timeline))
+    \* Step 4: "Set this.[[pending_map]] to p."
     /\ scriptPendingMaps' =
           ({pair \in scriptPendingMaps : pair[1] # buffer} \cup {<<buffer, p, mode>>})
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
@@ -342,7 +345,7 @@ MapAsyncCall(p, device, buffer, mode, timeline) ==
                    backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
-\* Step 2.2: "Return a promise rejected with OperationError."
+\* Content timeline steps:
 MapAsyncRejectedCall(p, device, buffer, timeline) ==
     /\ p \notin Called
     /\ ScriptKind(device) = "device"
@@ -350,18 +353,20 @@ MapAsyncRejectedCall(p, device, buffer, timeline) ==
     /\ ScriptDeviceOf(buffer) = device
     /\ ScriptTimelineOf(device) = timeline
     /\ calls' = Append(calls, CallRecord("map", p, device, "none", buffer, timeline))
+    \* Step 2.2: "Return a promise rejected with OperationError."
     /\ completedRequests' = completedRequests \cup {p}
     /\ settles' = Append(settles, p)
     /\ UNCHANGED <<scriptVars, timelineVars, backendVars, scopeVars,
                    pendingDeviceTimelineEvents, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-getmappedrange>
-\* Step 6 (Content timeline): "Append view to this.[[mapping]].views."
+\* Content timeline step 6.
 GetMappedRangeCall(buffer, timeline) ==
     /\ ScriptKind(buffer) = "buffer"
     /\ ScriptTimelineOf(buffer) = timeline
     /\ MappingMode(buffer) # "none"
     /\ PendingMapFor(buffer) = "none"
+    \* Step 6: "Append view to this.[[mapping]].views."
     /\ scriptMappedViews' = ReplaceValue(scriptMappedViews, buffer, MappedViews(buffer) + 1)
     /\ UNCHANGED <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
                    scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
@@ -369,12 +374,13 @@ GetMappedRangeCall(buffer, timeline) ==
                    requestVars, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
-\* Step 2 (Content timeline): "Let promise be a new promise."
+\* Content timeline steps:
 OnSubmittedWorkDoneCall(p, device, timeline) ==
     /\ p \notin Called
     /\ ScriptKind(device) = "device"
     /\ ScriptTimelineOf(device) = timeline
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 2: "Let promise be a new promise."
     /\ calls' = Append(calls, CallRecord("workDone", p, device, "none", "none", timeline))
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("workDone", device, "none", "none", p, "none", "none", <<>>))
@@ -383,7 +389,7 @@ OnSubmittedWorkDoneCall(p, device, timeline) ==
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
-\* Step 2 (Content timeline): "Let promise be a new promise."
+\* Content timeline steps:
 PipelineAsyncCall(kind, p, device, pipeline, timeline) ==
     /\ p \notin Called
     /\ ScriptKind(device) = "device"
@@ -391,6 +397,7 @@ PipelineAsyncCall(kind, p, device, pipeline, timeline) ==
     /\ ScriptKind(pipeline) = "none"
     /\ pipeline \notin backendDevices
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 2: "Let promise be a new promise."
     /\ calls' = Append(calls, CallRecord(kind, p, device, "none", pipeline, timeline))
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg(IF kind = "computePipeline"
@@ -401,15 +408,17 @@ PipelineAsyncCall(kind, p, device, pipeline, timeline) ==
                    backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
+\* Content timeline steps:
 CreateComputePipelineAsyncCall(p, device, pipeline, timeline) ==
     PipelineAsyncCall("computePipeline", p, device, pipeline, timeline)
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
+\* Content timeline steps:
 CreateRenderPipelineAsyncCall(p, device, pipeline, timeline) ==
     PipelineAsyncCall("renderPipeline", p, device, pipeline, timeline)
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpushadermodule-getcompilationinfo>
-\* Step 2 (Content timeline): "Let promise be a new promise."
+\* Content timeline steps:
 GetCompilationInfoCall(p, device, module, timeline) ==
     /\ p \notin Called
     /\ ScriptKind(device) = "device"
@@ -417,6 +426,7 @@ GetCompilationInfoCall(p, device, module, timeline) ==
     /\ ScriptDeviceOf(module) = device
     /\ ScriptTimelineOf(device) = timeline
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 2: "Let promise be a new promise."
     /\ calls' = Append(calls, CallRecord("compilationInfo", p, device, "none", module, timeline))
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("compilationInfo", device, module, "shaderModule", p, "none", "none", <<>>))
@@ -424,12 +434,13 @@ GetCompilationInfoCall(p, device, module, timeline) ==
                    backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
-\* Step 2 (Content timeline): "Let promise be a new promise."
+\* Content timeline steps:
 PopErrorScopeCall(p, device, timeline) ==
     /\ p \notin Called
     /\ ScriptKind(device) = "device"
     /\ ScriptTimelineOf(device) = timeline
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 2: "Let promise be a new promise."
     /\ calls' = Append(calls, CallRecord("errorScope", p, device, "none", "none", timeline))
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("popErrorScope", device, "none", "none", p, "none", "none", <<>>))
@@ -437,7 +448,7 @@ PopErrorScopeCall(p, device, timeline) ==
                    backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#abstract-opdef-create-a-new-webgpu-object>
-\* Step 2: "Let object be a new instance of T."
+\* Content timeline steps:
 CreateObject(object, device, kind, timeline) ==
     /\ ScriptKind(device) = "device"
     /\ ScriptTimelineOf(device) = timeline
@@ -449,6 +460,7 @@ CreateObject(object, device, kind, timeline) ==
                  "computePipeline", "renderPipeline", "commandBuffer",
                  "renderBundle"}
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 2: "Let object be a new instance of T."
     /\ scriptObjects' = scriptObjects \cup {object}
     /\ scriptKinds' = ReplaceValue(scriptKinds, object, kind)
     /\ scriptDevices' = ReplaceValue(scriptDevices, object, device)
@@ -461,7 +473,7 @@ CreateObject(object, device, kind, timeline) ==
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
-\* Step 1.1.1 (Content timeline): "Resolve promise with pipeline."
+\* Content timeline steps:
 ResolveObject(object, device, kind, timeline) ==
     LET message == HeadContent(timeline)
     IN
@@ -482,6 +494,7 @@ ResolveObject(object, device, kind, timeline) ==
     /\ OwnerMatches(device, object)
     /\ ScriptKind(object) = "none"
     /\ contentTimelineQueues' = Dequeue(contentTimelineQueues, timeline)
+    \* Step 1.1.1: "Resolve promise with pipeline."
     /\ scriptObjects' = scriptObjects \cup {object}
     /\ scriptKinds' = ReplaceValue(scriptKinds, object, kind)
     /\ scriptDevices' = ReplaceValue(scriptDevices, object, device)
@@ -494,7 +507,7 @@ ResolveObject(object, device, kind, timeline) ==
                    pendingDeviceTimelineEvents, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
-\* Step 1.1 (Content timeline): "Resolve promise with a new GPUAdapter encapsulating adapter."
+\* Content timeline steps:
 AdapterCreated(request, adapter, timeline) ==
     LET message == HeadContent(timeline)
     IN
@@ -510,6 +523,7 @@ AdapterCreated(request, adapter, timeline) ==
     /\ adapter \in backendAdapters
     /\ ScriptKind(adapter) = "none"
     /\ contentTimelineQueues' = Dequeue(contentTimelineQueues, timeline)
+    \* Step 1.1: "Resolve promise with a new GPUAdapter encapsulating adapter."
     /\ scriptObjects' = scriptObjects \cup {adapter}
     /\ scriptKinds' = ReplaceValue(scriptKinds, adapter, "adapter")
     /\ scriptTimelines' = ReplaceValue(scriptTimelines, adapter, timeline)
@@ -522,9 +536,7 @@ AdapterCreated(request, adapter, timeline) ==
                    violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
-\* Step 1 (Content timeline): "Let gpuDevice be a new GPUDevice instance."
-\* Step 2 (Content timeline): "Set gpuDevice.[[device]] to device."
-\* Step 3 (Content timeline): "Set device.[[content device]] to gpuDevice."
+\* Content timeline steps:
 DeviceCreated(request, device, queue, timeline) ==
     LET message == HeadContent(timeline)
         adapter == CallAdapter(request)
@@ -545,11 +557,14 @@ DeviceCreated(request, device, queue, timeline) ==
     /\ ScriptKind(device) = "none"
     /\ ScriptKind(queue) = "none"
     /\ contentTimelineQueues' = Dequeue(contentTimelineQueues, timeline)
+    \* Step 1: "Let gpuDevice be a new GPUDevice instance."
     /\ scriptObjects' = scriptObjects \cup {device, queue}
     /\ scriptKinds' = ReplaceValue(ReplaceValue(scriptKinds, device, "device"),
                                    queue, "queue")
+    \* Step 2: "Set gpuDevice.[[device]] to device."
     /\ scriptDevices' = ReplaceValue(ReplaceValue(scriptDevices, queue, device),
                                      device, device)
+    \* Step 3: "Set device.[[content device]] to gpuDevice."
     /\ scriptDeviceAdapter' = ReplaceValue(scriptDeviceAdapter, device, adapter)
     /\ scriptTimelines' = ReplaceValue(ReplaceValue(scriptTimelines, device, timeline),
                                        queue, timeline)
@@ -561,36 +576,37 @@ DeviceCreated(request, device, queue, timeline) ==
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-unmap>
-\* Step 1 (Content timeline): "If this.[[pending_map]] is not null:"
-\* Step 2 (Content timeline): "If this.[[mapping]] is null:"
-\* Step 3 (Content timeline): "For each ArrayBuffer ab in this.[[mapping]].views:"
-\* Step 4 (Content timeline): "Let bufferUpdate be null."
-\* Step 5 (Content timeline): "If this.[[mapping]].mode contains WRITE:"
-\* Step 6 (Content timeline): "Set this.[[mapping]] to null."
-\* Step 7 (Content timeline): "Issue the subsequent steps on the Device timeline of this.[[device]]."
-\* Note: When mapping is null but pending_map was rejected, the code still issues step 7 to cancel the wgpu map; the model follows the code.
+\* Content timeline steps:
 BufferUnmapCall(buffer, timeline) ==
     LET device == ScriptDeviceOf(buffer)
         pending == PendingMapFor(buffer)
+        \* Step 2: "If this.[[mapping]] is null:"
         mode == MappingMode(buffer)
+        \* Step 4: "Let bufferUpdate be null."
+        \* Step 5: "If this.[[mapping]].mode contains WRITE:"
         effectiveMode == IF pending = "none" /\ mode = "none" THEN "write" ELSE mode
         bufferUpdate == effectiveMode = "write"
     IN
     /\ ScriptKind(buffer) = "buffer"
     /\ ScriptTimelineOf(buffer) = timeline
     /\ device # "none"
+    \* Step 1: "If this.[[pending_map]] is not null:"
     /\ (pending = "none" \/ MaySettle(pending))
     /\ Len(DeviceQueue(device)) < QueueBound
     /\ settles' = IF pending = "none" THEN settles ELSE Append(settles, pending)
     /\ scriptPendingMaps' = {pair \in scriptPendingMaps : pair[1] # buffer}
-    /\ scriptMappedViews' = ReplaceValue(scriptMappedViews, buffer, 0)
-    /\ scriptMappings' = {pair \in scriptMappings : pair[1] # buffer}
     /\ contentTimelineQueues' =
           IF pending = "none" THEN contentTimelineQueues
           ELSE ReplaceValue(contentTimelineQueues, CallTimeline(pending),
                  SelectSeq(ContentQueue(CallTimeline(pending)),
                    LAMBDA message : ~(message.type = "resolveRequest"
                                       /\ message.request = pending)))
+    \* Step 3: "For each ArrayBuffer ab in this.[[mapping]].views:"
+    /\ scriptMappedViews' = ReplaceValue(scriptMappedViews, buffer, 0)
+    \* Step 6: "Set this.[[mapping]] to null."
+    /\ scriptMappings' = {pair \in scriptMappings : pair[1] # buffer}
+    \* Step 7: "Issue the subsequent steps on the Device timeline of this.[[device]]."
+    \* Note: When mapping is null but pending_map was rejected, the code still issues step 7 to cancel the wgpu map; the model follows the code.
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("unmap", "none", buffer, "buffer", "none", "none", "none",
                     << IF bufferUpdate THEN "write" ELSE "none" >>))
@@ -600,7 +616,7 @@ BufferUnmapCall(buffer, timeline) ==
                    violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-destroy>
-\* Step 2: "Issue the subsequent steps on the Device timeline of this.[[device]]."
+\* Content timeline steps:
 BufferDestroyCall(buffer, timeline) ==
     LET device == ScriptDeviceOf(buffer)
     IN
@@ -608,6 +624,7 @@ BufferDestroyCall(buffer, timeline) ==
     /\ ScriptTimelineOf(buffer) = timeline
     /\ device # "none"
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 2: "Issue the subsequent steps on the Device timeline of this.[[device]]."
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("destroyBuffer", "none", buffer, "buffer", "none", "none", "none", <<>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
@@ -615,7 +632,7 @@ BufferDestroyCall(buffer, timeline) ==
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gputexture-destroy>
-\* Step 1 (Content timeline): "Issue the subsequent steps on the device timeline."
+\* Content timeline steps:
 TextureDestroyCall(texture, timeline) ==
     LET device == ScriptDeviceOf(texture)
     IN
@@ -623,6 +640,7 @@ TextureDestroyCall(texture, timeline) ==
     /\ ScriptTimelineOf(texture) = timeline
     /\ device # "none"
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 1: "Issue the subsequent steps on the device timeline."
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("destroyTexture", "none", texture, "texture", "none", "none", "none", <<>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
@@ -630,7 +648,7 @@ TextureDestroyCall(texture, timeline) ==
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-destroy>
-\* Step 1 (Content timeline): "Issue the subsequent steps on the device timeline."
+\* Content timeline steps:
 QuerySetDestroyCall(querySet, timeline) ==
     LET device == ScriptDeviceOf(querySet)
     IN
@@ -638,6 +656,7 @@ QuerySetDestroyCall(querySet, timeline) ==
     /\ ScriptTimelineOf(querySet) = timeline
     /\ device # "none"
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 1: "Issue the subsequent steps on the device timeline."
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("destroyQuerySet", "none", querySet, "querySet", "none", "none", "none", <<>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
@@ -645,11 +664,12 @@ QuerySetDestroyCall(querySet, timeline) ==
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-destroy>
-\* Step 2: "Issue the subsequent steps on the Device timeline of this."
+\* Content timeline steps:
 DeviceDestroyCall(device, timeline) ==
     /\ ScriptKind(device) = "device"
     /\ ScriptTimelineOf(device) = timeline
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 2: "Issue the subsequent steps on the Device timeline of this."
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("destroyDevice", device, device, "device", "none", "none", "none", <<>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
@@ -657,7 +677,7 @@ DeviceDestroyCall(device, timeline) ==
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
-\* Step 1: "Issue the subsequent steps on the Device timeline of this."
+\* Content timeline steps:
 PushErrorScopeCall(device, filter, timeline) ==
     /\ ScriptKind(device) = "device"
     /\ ScriptTimelineOf(device) = timeline
@@ -666,6 +686,7 @@ PushErrorScopeCall(device, filter, timeline) ==
     /\ Len(StackOf(device))
          + Len(SelectSeq(DeviceQueue(device), LAMBDA msg : msg.type = "pushErrorScope"))
          < QueueBound
+    \* Step 1: "Issue the subsequent steps on the Device timeline of this."
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("pushErrorScope", device, "none", "none", "none", "none", "none", <<filter>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
@@ -673,7 +694,7 @@ PushErrorScopeCall(device, filter, timeline) ==
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
-\* Step 1: "Issue the subsequent steps on the Device timeline of this:"
+\* Content timeline steps:
 QueueSubmitCall(queue, cbs, timeline) ==
     LET device == ScriptDeviceOf(queue)
     IN
@@ -682,6 +703,7 @@ QueueSubmitCall(queue, cbs, timeline) ==
     /\ device # "none"
     /\ \A cb \in Range(cbs) : ScriptKind(cb) = "commandBuffer"
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 1: "Issue the subsequent steps on the Device timeline of this:"
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("submit", device, queue, "queue", "none",
                     "none", queue, cbs))
@@ -690,7 +712,7 @@ QueueSubmitCall(queue, cbs, timeline) ==
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
-\* Step 7: "Issue the subsequent steps on the Device timeline of this."
+\* Content timeline steps:
 QueueWriteBufferCall(queue, buffer, timeline) ==
     LET device == ScriptDeviceOf(queue)
     IN
@@ -699,6 +721,7 @@ QueueWriteBufferCall(queue, buffer, timeline) ==
     /\ device # "none"
     /\ ScriptKind(buffer) = "buffer"
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 7: "Issue the subsequent steps on the Device timeline of this."
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("writeBuffer", device, buffer, "buffer", "none",
                     "none", queue, <<>>))
@@ -707,7 +730,7 @@ QueueWriteBufferCall(queue, buffer, timeline) ==
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
-\* Step 4: "Issue the subsequent steps on the Device timeline of this."
+\* Content timeline steps:
 QueueWriteTextureCall(queue, texture, timeline) ==
     LET device == ScriptDeviceOf(queue)
     IN
@@ -716,6 +739,7 @@ QueueWriteTextureCall(queue, texture, timeline) ==
     /\ device # "none"
     /\ ScriptKind(texture) = "texture"
     /\ Len(DeviceQueue(device)) < QueueBound
+    \* Step 4: "Issue the subsequent steps on the Device timeline of this."
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("writeTexture", device, texture, "texture",
                     "none", "none", queue, <<>>))
@@ -724,6 +748,7 @@ QueueWriteTextureCall(queue, texture, timeline) ==
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#promise-ordering>
+\* Content timeline steps:
 Settle(p, timeline) ==
     LET head == HeadContent(timeline)
         hasMessage ==
@@ -759,7 +784,7 @@ Settle(p, timeline) ==
                    violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#lose-the-device>
-\* Step 2.1 (Content timeline): "Resolve device.lost with a new GPUDeviceLostInfo"
+\* Content timeline steps:
 DeviceLostResolved(device, reason, timeline) ==
     LET message == HeadContent(timeline)
     IN
@@ -772,13 +797,14 @@ DeviceLostResolved(device, reason, timeline) ==
     /\ ScriptKind(device) = "device"
     /\ ScriptTimelineOf(device) = timeline
     /\ contentTimelineQueues' = Dequeue(contentTimelineQueues, timeline)
+    \* Step 2.1: "Resolve device.lost with a new GPUDeviceLostInfo"
     /\ lostResolved' = lostResolved \cup {device}
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    queueTimelineQueues, backendVars, scopeVars, requestVars,
                    usageScopes, usageScopeResults, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
-\* Step 1.1 (Content timeline): "Fire a GPUUncapturedErrorEvent named"
+\* Content timeline steps:
 UncapturedError(device, kind, timeline) ==
     LET message == HeadContent(timeline)
         pending == PendingOf(device)
@@ -791,6 +817,7 @@ UncapturedError(device, kind, timeline) ==
     /\ pending # <<>>
     /\ pending[1] = kind
     /\ contentTimelineQueues' = Dequeue(contentTimelineQueues, timeline)
+    \* Step 1.1: "Fire a GPUUncapturedErrorEvent named"
     /\ uncapturedPending' = ReplaceValue(uncapturedPending, device, Tail(pending))
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    queueTimelineQueues, backendVars, errorScopes, violationVars,
@@ -800,7 +827,7 @@ UncapturedError(device, kind, timeline) ==
 \* Device timeline: messages from content.
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
-\* Step 3: "Set adapter to either:"
+\* Device timeline steps:
 RequestAdapterDevice(request, adapter) ==
     LET message == HeadDevice(adapter)
     IN
@@ -812,13 +839,14 @@ RequestAdapterDevice(request, adapter) ==
     /\ message.object = adapter
     /\ request \notin pendingDeviceTimelineEvents
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, adapter)
+    \* Step 3: "Set adapter to either:"
     /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \cup {request}
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
                    queueTimelineQueues, backendVars, scopeVars, completedRequests,
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
-\* Step 3.4: "Let device be the result of creating a new device from adapter with descriptor."
+\* Device timeline steps:
 RequestDeviceDevice(request, adapter, device, queue) ==
     LET message == HeadDevice(device)
     IN
@@ -836,13 +864,14 @@ RequestDeviceDevice(request, adapter, device, queue) ==
     /\ ScriptKind(queue) = "none"
     /\ request \notin pendingDeviceTimelineEvents
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
+    \* Step 3.4: "Let device be the result of creating a new device from adapter with descriptor."
     /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \cup {request}
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
                    queueTimelineQueues, backendVars, scopeVars, completedRequests,
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
-\* Step 3: "Issue the synchronization steps on the Device timeline of this."
+\* Device timeline steps:
 OnSubmittedWorkDoneDevice(request, device) ==
     LET message == HeadDevice(device)
         queueId == QueueOfDevice(device)
@@ -856,6 +885,7 @@ OnSubmittedWorkDoneDevice(request, device) ==
     /\ message.device = device
     /\ IsBackendDevice(device)
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
+    \* Step 3: "Issue the synchronization steps on the Device timeline of this."
     /\ IF device \notin lost
        THEN /\ queueId # "none"
             /\ Len(QueueTimeline(queueId)) < QueueBound
@@ -871,7 +901,7 @@ OnSubmittedWorkDoneDevice(request, device) ==
                    requestVars, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpushadermodule-getcompilationinfo>
-\* Step 3: "Issue the synchronization steps on the Device timeline of this."
+\* Device timeline steps:
 GetCompilationInfoDevice(request, device, module) ==
     LET message == HeadDevice(device)
         timeline == CallTimeline(request)
@@ -885,6 +915,7 @@ GetCompilationInfoDevice(request, device, module) ==
     /\ message.object = module
     /\ IsBackendDevice(device)
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
+    \* Step 3: "Issue the synchronization steps on the Device timeline of this."
     /\ IF device \notin lost
        THEN /\ request \notin pendingDeviceTimelineEvents
             /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \cup {request}
@@ -898,11 +929,7 @@ GetCompilationInfoDevice(request, device, module) ==
                    completedRequests, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-unmap>
-\* Step 1 (Device timeline): "If any of the following conditions are unsatisfied, return."
-\* Step 2 (Device timeline): "Assert this.[[internal state]] is \"unavailable\"."
-\* Step 3 (Device timeline): "If bufferUpdate is not null:"
-\* Step 3.1 (Device timeline): "Issue the following steps on the Queue timeline of this.[[device]].queue:"
-\* Step 4 (Device timeline): "Set this.[[internal state]] to \"available\"."
+\* Device timeline steps:
 UnmapDevice(buffer) ==
     LET device == ScriptDeviceOf(buffer)
         message == HeadDevice(device)
@@ -914,16 +941,21 @@ UnmapDevice(buffer) ==
     /\ DeviceQueue(device) # <<>>
     /\ message.type = "unmap"
     /\ message.object = buffer
+    \* Step 1: "If any of the following conditions are unsatisfied, return."
     /\ Owned(buffer) /\ KindOf(buffer) = "buffer"
+    \* Step 2: "Assert this.[[internal state]] is \"unavailable\"."
     /\ buffer \in unavailable
+    \* Step 3: "If bufferUpdate is not null:"
     /\ IF bufferUpdate
-       THEN /\ queueId # "none"
+       THEN \* Step 3.1: "Issue the following steps on the Queue timeline of this.[[device]].queue:"
+            /\ queueId # "none"
             /\ Len(QueueTimeline(queueId)) < QueueBound
             /\ queueTimelineQueues' = Enqueue(queueTimelineQueues, queueId,
                   QueueJob("unmapWrite", "none", device, buffer, "buffer",
                            "none", queueId))
        ELSE UNCHANGED queueTimelineQueues
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
+    \* Step 4: "Set this.[[internal state]] to \"available\"."
     /\ unavailable' = unavailable \ {buffer}
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
                    adapterVars, deviceVars, owners, kinds, invalid, lost,
@@ -931,7 +963,7 @@ UnmapDevice(buffer) ==
                    requestVars, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
-\* Step 1 (Device timeline): "If any of the following requirements are unmet, generate a validation error, invalidate each GPUCommandBuffer in commandBuffers and return."
+\* Device timeline steps:
 Submit(device, cbs, errored) ==
     LET message == HeadDevice(device)
         queueId == message.queue
@@ -946,6 +978,7 @@ Submit(device, cbs, errored) ==
     /\ message.device = device
     /\ IsBackendQueue(queueId)
     /\ BackendQueueDevice(queueId) = device
+    \* Step 1: "If any of the following requirements are unmet, generate a validation error, invalidate each GPUCommandBuffer in commandBuffers and return."
     /\ acceptedInvalid' =
           IF invalidTarget /\ ~errored /\ ~isLost
           THEN acceptedInvalid \cup cbSet ELSE acceptedInvalid
@@ -970,7 +1003,7 @@ Submit(device, cbs, errored) ==
                    stateViolations, scopeViolations>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
-\* Step 1 (Device timeline): "If any of the following conditions are unsatisfied, generate a validation error and return."
+\* Device timeline steps:
 WriteBuffer(device, buffer, errored) ==
     LET message == HeadDevice(device)
         queueId == message.queue
@@ -981,6 +1014,7 @@ WriteBuffer(device, buffer, errored) ==
     /\ message.object = buffer
     /\ IsBackendQueue(queueId)
     /\ BackendQueueDevice(queueId) = device
+    \* Step 1: "If any of the following conditions are unsatisfied, generate a validation error and return."
     /\ acceptedInvalid' =
           IF Tainted(device, {buffer}) /\ ~errored /\ device \notin lost
           THEN acceptedInvalid \cup {buffer} ELSE acceptedInvalid
@@ -1002,7 +1036,7 @@ WriteBuffer(device, buffer, errored) ==
                    acceptedUnusable, stateViolations, scopeViolations>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
-\* Step 3 (Device timeline): "destination.texture.[[destroyed]] is false."
+\* Device timeline steps:
 WriteTexture(device, texture, errored) ==
     LET message == HeadDevice(device)
         queueId == message.queue
@@ -1016,6 +1050,7 @@ WriteTexture(device, texture, errored) ==
     /\ acceptedInvalid' =
           IF Tainted(device, {texture}) /\ ~errored /\ device \notin lost
           THEN acceptedInvalid \cup {texture} ELSE acceptedInvalid
+    \* Step 3: "destination.texture.[[destroyed]] is false."
     /\ acceptedQueueState' =
           IF ~TextureStateOk(device, texture) /\ ~errored /\ device \notin lost
           THEN acceptedQueueState \cup {texture} ELSE acceptedQueueState
@@ -1034,7 +1069,7 @@ WriteTexture(device, texture, errored) ==
                    acceptedUnusable, stateViolations, scopeViolations>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
-\* Step 3 (Device timeline): "this must be valid to use with ... this.[[internal state]] is "available"."
+\* Device timeline steps:
 MapAsyncDevice(device, buffer, errored) ==
     LET message == HeadDevice(device)
         request == message.request
@@ -1052,6 +1087,7 @@ MapAsyncDevice(device, buffer, errored) ==
     /\ acceptedInvalid' =
           IF Tainted(device, {buffer}) /\ ~errored /\ ~isLost
           THEN acceptedInvalid \cup {buffer} ELSE acceptedInvalid
+    \* Step 3: "If any of the following conditions are unsatisfied:"
     /\ acceptedQueueState' =
           IF ~BufferStateOk(device, buffer) /\ ~errored /\ ~isLost
           THEN acceptedQueueState \cup {buffer} ELSE acceptedQueueState
@@ -1078,10 +1114,7 @@ MapAsyncDevice(device, buffer, errored) ==
                    scopeViolations>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
-\* Step 1 (Device timeline): "Let scope be a new GPU error scope."
-\* Step 2 (Device timeline): "Set scope.[[filter]] to filter."
-\* Step 3 (Device timeline): "Push scope onto this.[[errorScopeStack]]."
-\* Note: the model bounds the error scope stack by QueueBound.
+\* Device timeline steps:
 PushErrorScope(device, filter) ==
     LET message == HeadDevice(device)
     IN
@@ -1090,8 +1123,12 @@ PushErrorScope(device, filter) ==
     /\ message.device = device
     /\ filter \in {"validation", "out-of-memory", "internal"}
     /\ message.args[1] = filter
+    \* Note: the model bounds the error scope stack by QueueBound.
     /\ Len(StackOf(device)) < QueueBound
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
+    \* Step 1: "Let scope be a new GPU error scope."
+    \* Step 2: "Set scope.[[filter]] to filter."
+    \* Step 3: "Push scope onto this.[[errorScopeStack]]."
     /\ errorScopes' =
           ReplaceValue(errorScopes, device,
             Append(StackOf(device), [filter |-> filter, errors |-> {}]))
@@ -1100,7 +1137,7 @@ PushErrorScope(device, filter) ==
                    violationVars, requestVars, lifecycleVars>>
 
 \* <https://www.w3.org/TR/webgpu/#invalidity>
-\* Step 9 (Device timeline): "Let device be a device object."
+\* Device timeline steps:
 Create(object, device, deps, errored, kind) ==
     LET message == HeadDevice(device)
         async == message.type \in {"createComputePipelineAsync",
@@ -1141,9 +1178,7 @@ Create(object, device, deps, errored, kind) ==
                    scopeViolations, completedRequests, lifecycleVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-finish>
-\* Step 2 (Device timeline): "Set this.[[state]] to "ended"."
-\* Step 4 (Device timeline): "Set commandBuffer.[[command_list]] to this.[[commands]]."
-\* Step 5 (Device timeline): "Set commandBuffer.[[used_bind_groups]] to this.[[used_bind_groups]]."
+\* Device timeline steps:
 Finish(object, device, deps, errored, kind) ==
     LET message == HeadDevice(device)
     IN
@@ -1154,8 +1189,11 @@ Finish(object, device, deps, errored, kind) ==
     /\ message.objectKind = "commandBuffer"
     /\ IsBackendDevice(device)
     /\ ~Owned(object) /\ object \notin commandBuffers
+    \* Step 2: "Set this.[[state]] to "ended"."
     /\ owners' = owners \cup {<<object, device>>}
     /\ kinds' = ReplaceValue(kinds, object, kind)
+    \* Step 4: "Set commandBuffer.[[command_list]] to this.[[commands]]."
+    \* Step 5: "Set commandBuffer.[[used_bind_groups]] to this.[[used_bind_groups]]."
     /\ commandBuffers' = commandBuffers \cup {object}
     /\ dependencies' = dependencies \cup {<<object, r>> : r \in deps}
     /\ invalid' =
@@ -1174,14 +1212,15 @@ Finish(object, device, deps, errored, kind) ==
                    scopeViolations, requestVars, lifecycleVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
-\* Step 1 (Device timeline): "If this is lost:"
-\* Step 2 (Device timeline): "If any of the following requirements are unmet..."
-\* Step 3 (Device timeline): "Let scope be the result of popping an item off of this.[[errorScopeStack]]."
-\* Step 4 (Device timeline): "Let error be any one of the items in scope.[[errors]], or null if there are none."
+\* Device timeline steps:
 PopErrorScope(device, result, request) ==
     LET message == HeadDevice(device)
         stack == StackOf(device)
         isLost == device \in lost
+        \* Step 1: "If this is lost:"
+        \* Step 2: "If any of the following requirements are unmet..."
+        \* Step 3: "Let scope be the result of popping an item off of this.[[errorScopeStack]]."
+        \* Step 4: "Let error be any one of the items in scope.[[errors]], or null if there are none."
         top == IF Len(stack) > 0
                THEN stack[Len(stack)]
                ELSE [filter |-> "none", errors |-> {}]
@@ -1219,11 +1258,11 @@ PopErrorScope(device, result, request) ==
                    requestVars, lifecycleVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-destroy>
-\* Step 1 (Device timeline): "Set this.[[internal state]] to "destroyed"."
+\* Device timeline steps:
 \* <https://www.w3.org/TR/webgpu/#dom-gputexture-destroy>
-\* Step 1 (Device timeline): "Set this.[[destroyed]] to true."
+\* Device timeline steps:
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-destroy>
-\* Step 1 (Device timeline): "Set this.[[destroyed]] to true."
+\* Device timeline steps:
 DestroyObject(object) ==
     LET device == ScriptDeviceOf(object)
         message == HeadDevice(device)
@@ -1237,6 +1276,9 @@ DestroyObject(object) ==
     /\ KindOf(object) \in {"buffer", "texture", "querySet"}
     /\ object \notin destroyed
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
+    \* Step 1: "Set this.[[internal state]] to "destroyed"."
+    \* Step 1: "Set this.[[destroyed]] to true."
+    \* Step 1: "Set this.[[destroyed]] to true."
     /\ destroyed' = destroyed \cup {object}
     /\ unavailable' = unavailable \ {object}
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
@@ -1248,16 +1290,18 @@ DestroyObject(object) ==
                    lifecycleVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
-\* Step 4: "Set this.[[internal state]] to "unavailable"."
+\* Device timeline steps:
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbuffer>
-\* Step 4.2: "Set b.[[mapping]] to ? initialize an active buffer mapping..."
+\* Content timeline steps:
 SetUnavailable(object) ==
     /\ KindOf(object) = "buffer"
     /\ Owned(object)
     /\ object \notin invalid
     /\ object \notin destroyed
     /\ object \notin unavailable
+    \* Step 4: "Set this.[[internal state]] to "unavailable"."
     /\ unavailable' = unavailable \cup {object}
+    \* Step 4.2: "Set b.[[mapping]] to ? initialize an active buffer mapping..."
     /\ scriptMappings' =
           IF PendingMapFor(object) = "none" /\ ~UnmapIssued(object)
           THEN ReplaceValue(scriptMappings, object, "write")
@@ -1272,11 +1316,12 @@ SetUnavailable(object) ==
                    lostViolations, requestVars, lifecycleVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-unmap>
-\* Step 4 (Device timeline): "Set this.[[internal state]] to "available"."
+\* Device timeline steps:
 SetAvailable(object) ==
     /\ KindOf(object) = "buffer"
     /\ object \in unavailable
     /\ object \notin destroyed
+    \* Step 4: "Set this.[[internal state]] to "available"."
     /\ unavailable' = unavailable \ {object}
     /\ UNCHANGED <<calls, settles, scriptVars, timelineVars, adapterVars,
                    deviceVars, owners, kinds, invalid, lost, dependencies,
@@ -1286,9 +1331,7 @@ SetAvailable(object) ==
                    lostViolations, requestVars, lifecycleVars>>
 
 \* <https://www.w3.org/TR/webgpu/#lose-the-device>
-\* Step 1: "Invalidate device."
-\* Step 2: "Issue the following steps on the content timeline of device.[[content device]]:"
-\* Step 3: "Complete any outstanding steps that are waiting until device becomes lost."
+\* Device timeline steps:
 LoseDevice(device, reason) ==
     LET timeline == ScriptTimelineOf(device)
         queueId == QueueOfDevice(device)
@@ -1310,9 +1353,12 @@ LoseDevice(device, reason) ==
           /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
        \/ /\ reason = "unknown"
           /\ deviceTimelineQueues' = deviceTimelineQueues
+    \* Step 1: "Invalidate device."
     /\ lost' = lost \cup {device}
     /\ invalid' = invalid \cup {device}
+    \* Step 3: "Complete any outstanding steps that are waiting until device becomes lost."
     /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \ lostPending
+    \* Step 2: "Issue the following steps on the content timeline of device.[[content device]]:"
     /\ IF timeline # "none"
        THEN /\ Len(ContentQueue(timeline)) + Len(lostMessages) <= QueueBound
             /\ contentTimelineQueues' =
@@ -1336,9 +1382,7 @@ LoseDevice(device, reason) ==
 \* Device timeline: asynchronous wgpu continuations.
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
-\* Step 3 (Device timeline): "Set adapter to either:"
-\* Step 4 (Device timeline): "Issue the resolution steps on contentTimeline."
-\* Note: AdapterReady is the asynchronous continuation of the wgpu adapter selection started in Device timeline step 3; it remains on the Device timeline and is not a Queue timeline step.
+\* Device timeline steps:
 AdapterReady(request, adapter, outcome) ==
     LET timeline == CallTimeline(request)
         message ==
@@ -1351,10 +1395,13 @@ AdapterReady(request, adapter, outcome) ==
     /\ request \in Called /\ CallKind(request) = "requestAdapter"
     /\ CallAdapter(request) = adapter
     /\ request \in pendingDeviceTimelineEvents
+    \* Step 3: "Set adapter to either:"
     /\ outcome \in {"adapter", "null"}
     /\ request \notin completedRequests
     /\ request \notin Settled
     /\ Len(ContentQueue(timeline)) < QueueBound
+    \* Step 4: "Issue the resolution steps on contentTimeline."
+    \* Note: AdapterReady is the asynchronous continuation of the wgpu adapter selection started in Device timeline step 3; it remains on the Device timeline and is not a Queue timeline step.
     /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline, message)
     /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \ {request}
     /\ IF outcome = "adapter"
@@ -1367,9 +1414,7 @@ AdapterReady(request, adapter, outcome) ==
                    completedRequests, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
-\* Step 3.4 (Device timeline): "Let device be the result of creating a new device from adapter with descriptor."
-\* Step 3.5 (Device timeline): "Set adapter.[[adapter]].[[state]] to"
-\* Note: DeviceReady is the asynchronous continuation of the wgpu device creation started in Device timeline step 3.4; it remains on the Device timeline and is not a Queue timeline step.
+\* Device timeline steps:
 DeviceReady(request, device, queue, outcome) ==
     LET adapter == CallAdapter(request)
         timeline == CallTimeline(request)
@@ -1391,6 +1436,8 @@ DeviceReady(request, device, queue, outcome) ==
     /\ Len(ContentQueue(timeline)) < QueueBound
     /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline, message)
     /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \ {request}
+    \* Step 3.4: "Let device be the result of creating a new device from adapter with descriptor."
+    \* Note: DeviceReady is the asynchronous continuation of the wgpu device creation started in Device timeline step 3.4; it remains on the Device timeline and is not a Queue timeline step.
     /\ IF outcome = "created"
        THEN /\ adapter \in backendAdapters
             /\ AdapterStateOf(adapter) = "valid"
@@ -1399,6 +1446,7 @@ DeviceReady(request, device, queue, outcome) ==
             /\ backendDevices' = backendDevices \cup {device}
             /\ backendQueues' = backendQueues \cup {<<queue, device>>}
             /\ backendDeviceAdapter' = ReplaceValue(backendDeviceAdapter, device, adapter)
+            \* Step 3.5: "Set adapter.[[adapter]].[[state]] to"
             /\ adapterState' = ReplaceValue(adapterState, adapter, "consumed")
        ELSE /\ UNCHANGED <<backendDevices, backendQueues, backendDeviceAdapter,
                           adapterState>>
@@ -1408,16 +1456,16 @@ DeviceReady(request, device, queue, outcome) ==
                    scopeVars, completedRequests, lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
+\* Device timeline steps:
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
-\* Step 3 (Device timeline): "Listen for timeline event event on this.[[device]], handled by"
-\* Step 1 (Device timeline): "If pipeline is valid or this is lost:"
-\* Step 2 (Device timeline): "If pipeline is invalid and error is an internal error,"
-\* Step 3 (Device timeline): "If pipeline is invalid and error is a validation error,"
-\* Note: PipelineComplete is the asynchronous continuation of pipeline creation, which stays on the Device timeline and is not a Queue timeline step; its subsequent Device timeline steps issue the content timeline steps.
+\* Device timeline steps:
 PipelineComplete(request, device, outcome) ==
     LET timeline == CallTimeline(request)
         object == CallObject(request)
         kind == CallKind(request)
+        \* Step 1: "If pipeline is valid or this is lost:"
+        \* Step 2: "If pipeline is invalid and error is an internal error,"
+        \* Step 3: "If pipeline is invalid and error is a validation error,"
         message ==
           IF outcome \in {"created", "lost"}
           THEN ContentMsg("resolveObject", request, object, device, "none",
@@ -1435,6 +1483,8 @@ PipelineComplete(request, device, outcome) ==
     /\ request \notin completedRequests
     /\ request \notin Settled
     /\ Len(ContentQueue(timeline)) < QueueBound
+    \* Step 3: "Listen for timeline event event on this.[[device]], handled by"
+    \* Note: PipelineComplete is the asynchronous continuation of pipeline creation, which stays on the Device timeline and is not a Queue timeline step; its subsequent Device timeline steps issue the content timeline steps.
     /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline, message)
     /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \ {request}
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
@@ -1442,7 +1492,7 @@ PipelineComplete(request, device, outcome) ==
                    lifecycleVars, violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
-\* Step 5 (Device timeline): "When either of the following events occur..."
+\* Device timeline steps:
 MapComplete(request, device, buffer, outcome) ==
     LET queueId == QueueOfDevice(device)
         job == FindJob(QueueTimeline(queueId), "map", request)
@@ -1460,6 +1510,7 @@ MapComplete(request, device, buffer, outcome) ==
     /\ Owned(buffer)
     /\ device \notin lost
     /\ outcome \in {"mapped", "failed", "aborted"}
+    \* Step 5: "When either of the following events occur..."
     /\ IF outcome = "mapped" THEN
            buffer \in unavailable /\ buffer \notin destroyed
        ELSE IF outcome = "failed" THEN
@@ -1481,8 +1532,7 @@ MapComplete(request, device, buffer, outcome) ==
                    requestVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
-\* Step 1 (Device timeline): "Let event occur upon the completion of"
-\* Step 2 (Device timeline): "Listen for timeline event event"
+\* Device timeline steps:
 WorkDoneComplete(request, device) ==
     LET queueId == QueueOfDevice(device)
         job == FindJob(QueueTimeline(queueId), "workDone", request)
@@ -1491,6 +1541,7 @@ WorkDoneComplete(request, device) ==
     /\ request \in Called
     /\ CallKind(request) = "workDone"
     /\ CallDevice(request) = device
+    \* Step 1: "Let event occur upon the completion of"
     /\ job.type = "workDone"
     /\ job.request = request
     /\ job.device = device
@@ -1498,6 +1549,7 @@ WorkDoneComplete(request, device) ==
     /\ request \notin completedRequests
     /\ request \notin Settled
     /\ Len(ContentQueue(timeline)) < QueueBound
+    \* Step 2: "Listen for timeline event event"
     /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline,
           ContentMsg("resolveRequest", request, "none", device, "none",
                      "none", "resolved"))
@@ -1509,20 +1561,21 @@ WorkDoneComplete(request, device) ==
                    requestVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpushadermodule-getcompilationinfo>
-\* Step 1 (Device timeline): "Let event occur upon the (successful or unsuccessful) completion of"
-\* Step 2 (Device timeline): "Listen for timeline event event"
-\* Note: CompilationInfoComplete is the asynchronous continuation of shader module creation on the Device timeline; it is not a Queue timeline step.
+\* Device timeline steps:
 CompilationInfoComplete(request, device) ==
     LET timeline == CallTimeline(request)
     IN
     /\ request \in Called
     /\ CallKind(request) = "compilationInfo"
     /\ CallDevice(request) = device
+    \* Step 1: "Let event occur upon the (successful or unsuccessful) completion of"
+    \* Note: CompilationInfoComplete is the asynchronous continuation of shader module creation on the Device timeline; it is not a Queue timeline step.
     /\ request \in pendingDeviceTimelineEvents
     /\ device \notin lost
     /\ request \notin completedRequests
     /\ request \notin Settled
     /\ Len(ContentQueue(timeline)) < QueueBound
+    \* Step 2: "Listen for timeline event event"
     /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline,
           ContentMsg("resolveRequest", request, "none", device, "none",
                      "none", "resolved"))
@@ -1545,17 +1598,16 @@ AddErrorToScope(stack, kind) ==
             IN [stack EXCEPT ![index].errors = @ \cup {kind}]
 
 \* <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
-\* Step 1 (Device timeline): "Let scope be the current error scope for error and device."
-\* Step 2 (Device timeline): "If scope is not undefined:"
-\* Step 2.1 (Device timeline): "Append error to scope.[[errors]]."
-\* Note: the model bounds the uncaptured error queue by QueueBound.
+\* Device timeline steps:
 DispatchError(device, kind, captured) ==
     LET stack == StackOf(device)
+        \* Step 1: "Let scope be the current error scope for error and device."
         current == HasCurrentScope(stack, kind)
         isLost == device \in lost
         timeline == ScriptTimelineOf(device)
     IN
     /\ IsBackendDevice(device)
+    \* Note: the model bounds the uncaptured error queue by QueueBound.
     /\ (isLost \/ current \/ Len(PendingOf(device)) < QueueBound)
     /\ scopeViolations' =
           IF isLost THEN scopeViolations \cup {<<device, "error-on-lost">>}
@@ -1564,6 +1616,8 @@ DispatchError(device, kind, captured) ==
           ELSE scopeViolations
     /\ lostViolations' =
           IF isLost THEN lostViolations \cup {device} ELSE lostViolations
+    \* Step 2: "If scope is not undefined:"
+    \* Step 2.1: "Append error to scope.[[errors]]."
     /\ errorScopes' =
           IF isLost THEN errorScopes
           ELSE ReplaceValue(errorScopes, device, AddErrorToScope(stack, kind))
@@ -1586,8 +1640,6 @@ DispatchError(device, kind, captured) ==
 \* Usage scopes: recorded per validation call from the graphics timeline.
 
 \* <https://www.w3.org/TR/webgpu/#abstract-opdef-usage-scope-add>
-\* Step 1: "If usageScope[subresource] does not exist, set it to []."
-\* Step 2: "Append usage to usageScope[subresource]."
 UsageScopeEntry(scopeId, subresource, usage) ==
     LET key == <<scopeId, subresource>>
         usages == ValueOf(usageScopes, key, <<>>)
@@ -1595,15 +1647,18 @@ UsageScopeEntry(scopeId, subresource, usage) ==
     /\ usage \in InternalUsages
     /\ ~(\E result \in usageScopeResults : result[1] = scopeId)
     /\ Len(usages) < QueueBound
+    \* Step 1: "If usageScope[subresource] does not exist, set it to []."
+    \* Step 2: "Append usage to usageScope[subresource]."
     /\ usageScopes' = ReplaceValue(usageScopes, key, Append(usages, usage))
     /\ UNCHANGED <<calls, settles, scriptVars, timelineVars, backendVars,
                    scopeVars, requestVars, lostResolved, usageScopeResults,
                    violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#usage-scope-validation>
-\* "A usage scope scope passes usage scope validation if, for each
-\* [subresource, usageList] in scope, usageList is a compatible usage list."
+\* Records one usage scope validation result.
 UsageScopeResult(scopeId, outcome) ==
+    \* "A usage scope scope passes usage scope validation if, for each
+    \* [subresource, usageList] in scope, usageList is a compatible usage list."
     /\ outcome \in {"valid", "invalid"}
     /\ ~(\E result \in usageScopeResults : result[1] = scopeId)
     /\ usageScopeResults' = usageScopeResults \cup {<<scopeId, outcome>>}
@@ -1899,44 +1954,53 @@ EarlierMapsSettleBeforeWorkDone == Ordered("map")
 \* "It can also happen if an object is created with or from another invalid
 \* object ... this case is referred to as contagious invalidity."
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
-\* Step 1 (Device timeline): "For each commandBuffer in commandBuffers:"
-\* Step 1 (Device timeline): "commandBuffer must be valid to use with this"
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
-\* Step 1 (Device timeline): "buffer is valid to use with this."
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
-\* Step 3 (Device timeline): "this must be valid to use with"
-InvalidityContagious == acceptedInvalid = {}
+\* Device timeline steps:
+InvalidityContagious ==
+    \* Step 1 of <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>: "If any of the following requirements are unmet"
+    \* Step 1 of <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>: "If any of the following conditions are unsatisfied"
+    \* Step 3 of <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>: "If any of the following conditions are unsatisfied:"
+    acceptedInvalid = {}
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
-\* Step 1 (Device timeline): "For each GPUBindingResource in bindGroup"
-\* Step 1 (Device timeline): "b.[[internal state]] must be "available"."
-\* Step 1 (Device timeline): "t.[[destroyed]] must be false."
-\* Step 1 (Device timeline): "qs.[[destroyed]] must be false."
-ResourceStateCheckedAtSubmit == acceptedUnusable = {}
+\* Device timeline steps:
+ResourceStateCheckedAtSubmit ==
+    \* Step 1: "For each GPUBindingResource in bindGroup"
+    \* Step 1: "If any of the following requirements are unmet" — b.[[internal state]] must be "available".
+    \* Step 1: "If any of the following requirements are unmet" — t.[[destroyed]] must be false.
+    \* Step 1: "If any of the following requirements are unmet" — qs.[[destroyed]] must be false.
+    acceptedUnusable = {}
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
-\* Step 1 (Device timeline): "buffer.[[internal state]] is "available"."
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
-\* Step 3 (Device timeline): "destination.texture.[[destroyed]] is false."
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
-\* Step 3 (Device timeline): "this.[[internal state]] is "available"."
-ResourceStateCheckedAtUse == acceptedQueueState = {}
+\* Device timeline steps:
+ResourceStateCheckedAtUse ==
+    \* Step 1: "buffer.[[internal state]] is "available"."
+    \* Step 3: "destination.texture.[[destroyed]] is false."
+    \* Step 3: "this.[[internal state]] is "available"."
+    acceptedQueueState = {}
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
-\* Step 1 (Device timeline): "Every GPUCommandBuffer in commandBuffers must be unique."
-SubmitCommandBuffersUnique == acceptedDuplicate = {}
+\* Device timeline steps:
+SubmitCommandBuffersUnique ==
+    \* Step 1: "Every GPUCommandBuffer in commandBuffers must be unique."
+    acceptedDuplicate = {}
 
 \* <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
-\* Step 1 (Device timeline): "Let scope be the current error scope for error and device."
-\* Step 2 (Device timeline): "If scope is not undefined:"
-\* Step 2.1 (Device timeline): "Append error to scope.[[errors]]."
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
-\* Step 1 (Device timeline): "If this is lost:"
-\* Step 2 (Device timeline): "If any of the following requirements are unmet:"
-\* Step 2.1 (Content timeline): "Reject promise with an OperationError."
-\* Step 3 (Device timeline): "Let scope be the result of popping an item off of this.[[errorScopeStack]]."
-\* Step 4 (Device timeline): "Let error be any one of the items in scope.[[errors]], or null if there are none."
-ErrorScopesFollowSpec == scopeViolations = {}
+\* Device timeline steps:
+ErrorScopesFollowSpec ==
+    \* Step 1: "Let scope be the current error scope for error and device."
+    \* Step 2: "If scope is not undefined:"
+    \* Step 2.1: "Append error to scope.[[errors]]."
+    \* Step 1: "If this is lost:"
+    \* Step 2: "If any of the following requirements are unmet:"
+    \* Step 2.1: "Reject promise with an OperationError."
+    \* Step 3: "Let scope be the result of popping an item off of this.[[errorScopeStack]]."
+    \* Step 4: "Let error be any one of the items in scope.[[errors]], or null if there are none."
+    scopeViolations = {}
 
 \* <https://www.w3.org/TR/webgpu/#errors-and-debugging>
 \* "After a device is lost, errors are no longer surfaced, where possible."
@@ -1965,12 +2029,14 @@ TypeOK ==
 InvalidStaysInvalid == [][invalid \subseteq invalid']_vars
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-destroy>
-\* Step 1 (Device timeline): "Set this.[[internal state]] to "destroyed"."
 \* <https://www.w3.org/TR/webgpu/#dom-gputexture-destroy>
-\* Step 1 (Device timeline): "Set this.[[destroyed]] to true."
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-destroy>
-\* Step 1 (Device timeline): "Set this.[[destroyed]] to true."
-DestroyedStaysDestroyed == [][destroyed \subseteq destroyed']_vars
+\* Device timeline steps:
+DestroyedStaysDestroyed ==
+    \* Step 1: "Set this.[[internal state]] to "destroyed"."
+    \* Step 1: "Set this.[[destroyed]] to true."
+    \* Step 1: "Set this.[[destroyed]] to true."
+    [][destroyed \subseteq destroyed']_vars
 
 \* <https://www.w3.org/TR/webgpu/#asynchrony>
 \* "WebGPU does not make any guarantees about the order in which these

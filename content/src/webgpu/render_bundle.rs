@@ -119,19 +119,21 @@ impl GpuRenderBundleEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-setpipeline>
+    /// Content timeline steps:
     pub(crate) fn set_pipeline(
         &self,
         pipeline: GpuRenderPipeline,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let id = pipeline.handle.id();
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the graphics process checks the encoder has not finished; pipeline
         // compatibility validation runs in the graphics process.
         self.record(ec, RenderOp::SetPipeline(id))
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpubindingcommandsmixin-setbindgroup>
+    /// Content timeline steps:
     pub(crate) fn set_bind_group(
         &self,
         index: u32,
@@ -140,7 +142,7 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let group = group.map(|group| group.handle.id());
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the graphics process checks the encoder has not finished; the
         // index < maxBindGroups and remaining dynamic-offset and binding
         // validation run in the graphics process.
@@ -155,6 +157,7 @@ impl GpuRenderBundleEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-setvertexbuffer>
+    /// Content timeline steps:
     pub(crate) fn set_vertex_buffer(
         &self,
         slot: u32,
@@ -164,7 +167,7 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.map(|buffer| buffer.handle.id());
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the graphics process checks the encoder has not finished; the
         // slot < maxVertexBuffers and remaining range and buffer validation
         // run in the graphics process.
@@ -180,6 +183,7 @@ impl GpuRenderBundleEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-setindexbuffer>
+    /// Content timeline steps:
     pub(crate) fn set_index_buffer(
         &self,
         buffer: GpuBuffer,
@@ -189,7 +193,7 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the graphics process checks the encoder has not finished; index-buffer
         // validation runs in the graphics process.
         self.record(
@@ -204,6 +208,7 @@ impl GpuRenderBundleEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-draw>
+    /// Content timeline steps:
     pub(crate) fn draw(
         &self,
         vertex_count: u32,
@@ -212,7 +217,7 @@ impl GpuRenderBundleEncoder {
         first_instance: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the graphics process checks the encoder has not finished; draw validation and
         // drawCount tracking run in the graphics process.
         self.record(
@@ -227,6 +232,7 @@ impl GpuRenderBundleEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-drawindexed>
+    /// Content timeline steps:
     pub(crate) fn draw_indexed(
         &self,
         index_count: u32,
@@ -236,7 +242,7 @@ impl GpuRenderBundleEncoder {
         first_instance: u32,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the graphics process checks the encoder has not finished; draw validation and
         // drawCount tracking run in the graphics process.
         self.record(
@@ -252,6 +258,7 @@ impl GpuRenderBundleEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-drawindirect>
+    /// Content timeline steps:
     pub(crate) fn draw_indirect(
         &self,
         buffer: GpuBuffer,
@@ -259,13 +266,14 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the graphics process checks the encoder has not finished; indirect-buffer
         // validation and drawCount tracking run in the graphics process.
         self.record(ec, RenderOp::DrawIndirect { buffer, offset })
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-drawindexedindirect>
+    /// Content timeline steps:
     pub(crate) fn draw_indexed_indirect(
         &self,
         buffer: GpuBuffer,
@@ -273,41 +281,45 @@ impl GpuRenderBundleEncoder {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         let buffer = buffer.handle.id();
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the graphics process checks the encoder has not finished; indirect-buffer
         // validation and drawCount tracking run in the graphics process.
         self.record(ec, RenderOp::DrawIndexedIndirect { buffer, offset })
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-pushdebuggroup>
+    /// Content timeline steps:
     pub(crate) fn push_debug_group(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the stack stores only the nesting depth; labels are not retained.
         self.debug_group(DebugGroupAction::Push, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-popdebuggroup>
+    /// Content timeline steps:
     pub(crate) fn pop_debug_group(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         self.debug_group(DebugGroupAction::Pop, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudebugcommandsmixin-insertdebugmarker>
+    /// Content timeline steps:
     pub(crate) fn insert_debug_marker(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
         self.debug_group(DebugGroupAction::Insert, ec)
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpubindingcommandsmixin-setimmediates>
+    /// Content timeline steps:
     pub(crate) fn set_immediates(
         &self,
         range_offset: u32,
@@ -316,7 +328,7 @@ impl GpuRenderBundleEncoder {
         data_size: Option<u64>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Step 1 (Content timeline): If data is an ArrayBuffer or DataView, let the element type be "byte".
+        // Step 1: If data is an ArrayBuffer or DataView, let the element type be "byte".
         // Otherwise, data is a TypedArray; let the element type be the type of the TypedArray.
         let element_size = match &data {
             AllowSharedBufferSource::TypedArray(typed_array) => typed_array_element_byte_size(
@@ -325,9 +337,9 @@ impl GpuRenderBundleEncoder {
             ),
             _ => 1,
         };
-        // Step 2 (Content timeline): Let dataElementCount be the size of data, in elements.
+        // Step 2: Let dataElementCount be the size of data, in elements.
         let data_element_count = (data.byte_length(ec)? as u64) / element_size;
-        // Step 3 (Content timeline): If dataSize is missing,
+        // Step 3: If dataSize is missing,
         // let contentsSize be dataElementCount − dataOffset.
         // Otherwise, let contentsSize be dataSize.
         let data_offset = data_offset.unwrap_or(0);
@@ -337,7 +349,7 @@ impl GpuRenderBundleEncoder {
                 .checked_sub(data_offset)
                 .ok_or_else(|| dom_exception_named_value("OperationError", "", ec))?,
         };
-        // Step 4 (Content timeline): If any of the following conditions are unsatisfied,
+        // Step 4: If any of the following conditions are unsatisfied,
         // throw an OperationError and return.
         let contents_bytes = contents_size
             .checked_mul(element_size)
@@ -348,9 +360,9 @@ impl GpuRenderBundleEncoder {
         if end_element > data_element_count || contents_bytes % 4 != 0 {
             return Err(dom_exception_named_value("OperationError", "", ec));
         }
-        // Step 5 (Content timeline): Let dataContents be a copy of the bytes held by the buffer source data.
+        // Step 5: Let dataContents be a copy of the bytes held by the buffer source data.
         let data_contents = data.get_a_copy_of_the_buffer_source(ec)?;
-        // Step 6 (Content timeline): Let contents be the contentsSize elements of dataContents starting at an offset of dataOffset elements.
+        // Step 6: Let contents be the contentsSize elements of dataContents starting at an offset of dataOffset elements.
         let start = usize::try_from(data_offset.saturating_mul(element_size))
             .map_err(|_| dom_exception_named_value("OperationError", "", ec))?;
         let length = usize::try_from(contents_bytes)
@@ -362,9 +374,9 @@ impl GpuRenderBundleEncoder {
             return Err(dom_exception_named_value("OperationError", "", ec));
         }
         let contents = data_contents[start..end].to_vec();
-        // Step 7 (Content timeline): Let contentsBytes be contentsSize converted to bytes.
+        // Step 7: Let contentsBytes be contentsSize converted to bytes.
         let contents_bytes = contents.len();
-        // Step 8 (Content timeline): Issue the subsequent steps on the Device timeline of this.[[device]].
+        // Step 8: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: device-timeline steps 1-3 run in the graphics process.
         self.record(
             ec,
@@ -376,13 +388,14 @@ impl GpuRenderBundleEncoder {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpurenderbundleencoder-finish>
+    /// Content timeline steps:
     pub(crate) fn finish(
         &self,
         descriptor_label: String,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<GpuRenderBundle, Types> {
-        // Step 1 (Content timeline): Let renderBundle be a new GPURenderBundle.
-        // Step 2 (Content timeline): Issue the finish steps on the Device timeline of this.[[device]].
+        // Step 1: Let renderBundle be a new GPURenderBundle.
+        // Step 2: Issue the finish steps on the Device timeline of this.[[device]].
         // Note: the device-timeline finish steps run in graphics
         // handle_finish_render_bundle; the script object is traced whether or
         // not validation succeeds.
@@ -416,7 +429,7 @@ impl GpuRenderBundleEncoder {
                 bundle: bundle_id,
             },
         )?;
-        // Step 3 (Content timeline): Return renderBundle.
+        // Step 3: Return renderBundle.
         Ok(GpuRenderBundle::new(handle, label))
     }
 }

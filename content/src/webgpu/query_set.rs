@@ -70,8 +70,9 @@ impl GpuQuerySet {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-destroy>
+    /// Content timeline steps:
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the device timeline.
+        // Step 1: Issue the subsequent steps on the device timeline.
         // Note: the local mirror is set before the call; the device-timeline
         // step runs in graphics handle_call.
         if self.destroyed.replace(true) {

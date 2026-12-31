@@ -123,6 +123,7 @@ impl GpuRenderPipeline {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinebase-getbindgrouplayout>
+    /// Content timeline steps:
     pub(crate) fn get_bind_group_layout(
         &self,
         index: u32,
@@ -207,6 +208,7 @@ impl GpuComputePipeline {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpupipelinebase-getbindgrouplayout>
+    /// Content timeline steps:
     pub(crate) fn get_bind_group_layout(
         &self,
         index: u32,
@@ -264,6 +266,7 @@ fn pipeline_error_from_data(
 
 impl GpuComputePipeline {
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
+    /// Content timeline steps:
     pub(crate) fn resolve_create_compute_pipeline(
         global_scope: &GlobalScope,
         client: ClientId,
@@ -331,6 +334,7 @@ impl GpuComputePipeline {
 
 impl GpuRenderPipeline {
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
+    /// Content timeline steps:
     pub(crate) fn resolve_create_render_pipeline(
         global_scope: &GlobalScope,
         client: ClientId,

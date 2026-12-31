@@ -152,6 +152,7 @@ impl GpuShaderModule {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpushadermodule-getcompilationinfo>
+    /// Content timeline steps:
     pub(crate) fn get_compilation_info(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
@@ -189,6 +190,7 @@ impl GpuShaderModule {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpushadermodule-getcompilationinfo>
+    /// Content timeline steps:
     pub(crate) fn resolve_get_compilation_info(
         global_scope: &GlobalScope,
         request: RequestId,
@@ -216,13 +218,13 @@ impl GpuShaderModule {
             "Settle",
             vec![trace_id(client, request.0), trace_client(client)],
         );
-        // Step 1 (Content timeline): Let info be a new GPUCompilationInfo.
-        // Step 2 (Content timeline): Let messages be a list of any errors, warnings, or informational messages generated during shader module creation for this, or the empty list [] if the device was lost.
-        // Step 3 (Content timeline): For each message in messages: ...
+        // Step 1: Let info be a new GPUCompilationInfo.
+        // Step 2: Let messages be a list of any errors, warnings, or informational messages generated during shader module creation for this, or the empty list [] if the device was lost.
+        // Step 3: For each message in messages: ...
         // Note: GpuCompilationInfo::new builds each GPUCompilationMessage
         // (steps 3.1-3.5).
         let info = GpuCompilationInfo::new(messages);
-        // Step 4 (Content timeline): Resolve promise with info.
+        // Step 4: Resolve promise with info.
         let value = create_interface_value::<Types, GpuCompilationInfo>(info, ec)?;
         resolvers.resolve(value, ec).map(|_| ())
     }

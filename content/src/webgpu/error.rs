@@ -202,6 +202,7 @@ pub(crate) struct GpuPipelineError {
 
 impl GpuPipelineError {
     /// <https://www.w3.org/TR/webgpu/#dom-gpupipelineerror-constructor>
+    /// Content timeline steps:
     pub(crate) fn new(message: String, reason: String) -> Self {
         // Step 1: Set this.name to "GPUPipelineError".
         let name = String::from("GPUPipelineError");

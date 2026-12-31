@@ -54,6 +54,7 @@ pub(crate) fn trace_client(client: ClientId) -> String {
 }
 
 /// <https://www.w3.org/TR/webgpu/#abstract-opdef-validate-texture-format-required-features>
+/// Content timeline steps:
 pub(crate) fn validate_texture_format_required_features(
     format: TextureFormat,
     features: Features,
@@ -130,6 +131,7 @@ fn queue_webgpu_task(global_scope: &GlobalScope, task: Task) -> Result<(), Strin
 }
 
 /// <https://www.w3.org/TR/webgpu/#abstract-opdef-queue-a-global-task-for-gpudevice>
+/// Content timeline steps:
 pub(crate) fn queue_a_global_task_for_gpudevice(
     ec: &mut dyn ExecutionContext<Types>,
     device: ObjectId,

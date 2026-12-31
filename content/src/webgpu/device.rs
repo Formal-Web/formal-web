@@ -193,6 +193,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-adapterinfo>
+    /// Content timeline steps:
     pub(crate) fn adapter_info(&self) -> GpuAdapterInfo {
         // Step 1: Return a new adapter info for this.[[device]].[[adapter]].
         GpuAdapterInfo::new_adapter_info(
@@ -218,6 +219,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-destroy>
+    /// Content timeline steps:
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         // Note: These are the Content timeline steps of GPUDevice.destroy; the Device timeline step runs in graphics handle_destroy_device.
         // Step 1: unmap() all GPUBuffers from this device.
@@ -242,6 +244,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbuffer>
+    /// Content timeline steps:
     pub(crate) fn create_buffer(
         &self,
         descriptor: GpuBufferDescriptor,
@@ -314,6 +317,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createshadermodule>
+    /// Content timeline steps:
     pub(crate) fn create_shader_module(
         &self,
         descriptor: ShaderModuleDescriptor,
@@ -359,6 +363,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipeline>
+    /// Content timeline steps:
     pub(crate) fn create_compute_pipeline(
         &self,
         descriptor: ComputePipelineDescriptor,
@@ -404,6 +409,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
+    /// Content timeline steps:
     pub(crate) fn create_compute_pipeline_async(
         &self,
         descriptor: ComputePipelineDescriptor,
@@ -454,6 +460,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbindgroup>
+    /// Content timeline steps:
     pub(crate) fn create_bind_group(
         &self,
         descriptor: BindGroupDescriptor,
@@ -492,6 +499,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createtexture>
+    /// Content timeline steps:
     pub(crate) fn create_texture(
         &self,
         descriptor: GpuTextureDescriptor,
@@ -556,6 +564,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createsampler>
+    /// Content timeline steps:
     pub(crate) fn create_sampler(
         &self,
         descriptor: SamplerDescriptor<String>,
@@ -571,6 +580,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbindgrouplayout>
+    /// Content timeline steps:
     pub(crate) fn create_bind_group_layout(
         &self,
         descriptor: BindGroupLayoutDescriptor,
@@ -617,6 +627,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createpipelinelayout>
+    /// Content timeline steps:
     pub(crate) fn create_pipeline_layout(
         &self,
         descriptor: PipelineLayoutDescriptor,
@@ -657,6 +668,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipeline>
+    /// Content timeline steps:
     pub(crate) fn create_render_pipeline(
         &self,
         descriptor: RenderPipelineDescriptor,
@@ -706,6 +718,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderbundleencoder>
+    /// Content timeline steps:
     pub(crate) fn create_render_bundle_encoder(
         &self,
         descriptor: RenderBundleEncoderDescriptor,
@@ -745,6 +758,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createqueryset>
+    /// Content timeline steps:
     pub(crate) fn create_query_set(
         &self,
         descriptor: QuerySetDescriptor<String>,
@@ -767,6 +781,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
+    /// Content timeline steps:
     pub(crate) fn create_render_pipeline_async(
         &self,
         descriptor: RenderPipelineDescriptor,
@@ -820,6 +835,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcommandencoder>
+    /// Content timeline steps:
     pub(crate) fn create_command_encoder(
         &self,
         label: String,
@@ -850,6 +866,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
+    /// Content timeline steps:
     pub(crate) fn push_error_scope(
         &self,
         filter: ErrorFilter,
@@ -884,6 +901,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
+    /// Content timeline steps:
     pub(crate) fn pop_error_scope(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
@@ -925,6 +943,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
+    /// Content timeline steps:
     pub(crate) fn resolve_pop_error_scope(
         global_scope: &GlobalScope,
         request: RequestId,
@@ -951,7 +970,7 @@ impl GpuDevice {
         );
         match result {
             ErrorScopeResult::Error(Some(data)) => {
-                // Step 1 (Content timeline): Resolve promise with error.
+                // Step 1: Resolve promise with error.
                 let error_object = create_gpu_error(&data, ec)?;
                 resolvers.resolve(error_object, ec).map(|_| ())
             }
@@ -968,6 +987,7 @@ impl GpuDevice {
     }
 
     /// <https://www.w3.org/TR/webgpu/#lose-the-device>
+    /// Device timeline steps:
     pub(crate) fn resolve_lost_device(
         global_scope: &GlobalScope,
         device: ObjectId,

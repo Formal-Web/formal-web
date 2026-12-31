@@ -176,6 +176,7 @@ impl GpuBuffer {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapstate>
+    /// Content timeline steps:
     pub(crate) fn map_state(&self) -> &'static str {
         // Step 1: If this.[[mapping]] is not null, return "mapped".
         // Step 2: If this.[[pending_map]] is not null, return "pending".
@@ -186,6 +187,7 @@ impl GpuBuffer {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
+    /// Content timeline steps:
     pub(crate) fn map_async(
         &self,
         mode_flags: u32,
@@ -281,6 +283,7 @@ impl GpuBuffer {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-getmappedrange>
+    /// Content timeline steps:
     pub(crate) fn get_mapped_range(
         &self,
         offset: Option<u64>,
@@ -367,6 +370,7 @@ impl GpuBuffer {
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-unmap>
+/// Content timeline steps:
 pub(crate) fn unmap_shared(
     shared: &BufferShared,
     ec: &mut dyn ExecutionContext<Types>,
@@ -485,6 +489,7 @@ pub(crate) fn unmap_shared(
 
 impl GpuBuffer {
     /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-destroy>
+    /// Content timeline steps:
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         // Step 1: Call this.unmap().
         self.unmap(ec)?;
@@ -534,6 +539,7 @@ fn reject_pending_map(
 
 impl GpuBuffer {
     /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
+    /// Content timeline steps:
     pub(crate) fn resolve_map_reply(
         global_scope: &GlobalScope,
         request: RequestId,
@@ -541,7 +547,7 @@ impl GpuBuffer {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Note: These are the "Content timeline steps" issued by the map success and map failure steps of GPUBuffer.mapAsync's device timeline step 5; the call-time content timeline steps ran in map_async.
-        // Step 1 (Content timeline): If this.[[pending_map]] != p:
+        // Step 1: If this.[[pending_map]] != p:
         // Note: unmap() removes the pending entry and records a cancellation;
         // the promise was already rejected with AbortError, so the remaining
         // steps return.
@@ -583,9 +589,9 @@ impl GpuBuffer {
         );
         match result {
             MapResult::Mapped { bytes } => {
-                // Step 2 (Content timeline): Assert p is pending.
-                // Step 3 (Content timeline): Assert internalStateAtCompletion is "unavailable".
-                // Step 4 (Content timeline): Let mapping be initialize an active buffer mapping with mode mode and range [offset, offset + rangeSize].
+                // Step 2: Assert p is pending.
+                // Step 3: Assert internalStateAtCompletion is "unavailable".
+                // Step 4: Let mapping be initialize an active buffer mapping with mode mode and range [offset, offset + rangeSize].
                 // Note: allocation failure (steps 4.1-4.2) is not reported here;
                 // the backing vector is allocated up front.
                 let data = if mode_flags & 0x1 != 0 {
@@ -595,9 +601,9 @@ impl GpuBuffer {
                 } else {
                     vec![0; size as usize]
                 };
-                // Step 5 (Content timeline): Set the content of mapping.data to dataForMappedRegion.
-                // Step 6 (Content timeline): Set this.[[mapping]] to mapping.
-                // Step 7 (Content timeline): Set this.[[pending_map]] to null, and resolve p.
+                // Step 5: Set the content of mapping.data to dataForMappedRegion.
+                // Step 6: Set this.[[mapping]] to mapping.
+                // Step 7: Set this.[[pending_map]] to null, and resolve p.
                 {
                     let mut state = state.borrow_mut();
                     state.pending_map = None;
@@ -612,11 +618,11 @@ impl GpuBuffer {
                 resolvers.resolve(ec.value_undefined(), ec)?;
             }
             MapResult::Failed { aborted } => {
-                // Step 2 (Content timeline): Assert p is still pending.
-                // Step 3 (Content timeline): Set this.[[pending_map]] to null.
-                // Step 4 (Content timeline): If deviceLost:
-                // Step 4.1 (Content timeline): Reject p with an AbortError.
-                // Step 4.2 (Content timeline): Reject p with an OperationError.
+                // Step 2: Assert p is still pending.
+                // Step 3: Set this.[[pending_map]] to null.
+                // Step 4: If deviceLost:
+                // Step 4.1: Reject p with an AbortError.
+                // Step 4.2: Reject p with an OperationError.
                 {
                     let mut state = state.borrow_mut();
                     state.pending_map = None;

@@ -195,24 +195,32 @@ EarlierMapsSettleBeforeWorkDone == Base!EarlierMapsSettleBeforeWorkDone
 InvalidityContagious == Base!InvalidityContagious
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
-\* Step 1 (Device timeline): "b.[[internal state]] must be "available"."
-ResourceStateCheckedAtSubmit == Base!ResourceStateCheckedAtSubmit
+\* Device timeline steps:
+ResourceStateCheckedAtSubmit ==
+    \* Step 1: "If any of the following requirements are unmet" — b.[[internal state]] must be "available".
+    Base!ResourceStateCheckedAtSubmit
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
-\* Step 1 (Device timeline): "buffer.[[internal state]] is "available"."
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
-\* Step 3 (Device timeline): "destination.texture.[[destroyed]] is false."
-ResourceStateCheckedAtUse == Base!ResourceStateCheckedAtUse
+\* Device timeline steps:
+ResourceStateCheckedAtUse ==
+    \* Step 1: "buffer.[[internal state]] is "available"."
+    \* Step 3: "destination.texture.[[destroyed]] is false."
+    Base!ResourceStateCheckedAtUse
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
-\* Step 1 (Device timeline): "Every GPUCommandBuffer in commandBuffers must be unique."
-SubmitCommandBuffersUnique == Base!SubmitCommandBuffersUnique
+\* Device timeline steps:
+SubmitCommandBuffersUnique ==
+    \* Step 1: "Every GPUCommandBuffer in commandBuffers must be unique."
+    Base!SubmitCommandBuffersUnique
 
 \* <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
-\* Step 1 (Device timeline): "Let scope be the current error scope for error and device."
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
-\* Step 3 (Device timeline): "Let scope be the result of popping an item off of this.[[errorScopeStack]]."
-ErrorScopesFollowSpec == Base!ErrorScopesFollowSpec
+\* Device timeline steps:
+ErrorScopesFollowSpec ==
+    \* Step 1: "Let scope be the current error scope for error and device."
+    \* Step 3: "Let scope be the result of popping an item off of this.[[errorScopeStack]]."
+    Base!ErrorScopesFollowSpec
 
 \* <https://www.w3.org/TR/webgpu/#errors-and-debugging>
 \* "No errors are generated from a device which is lost."
@@ -229,8 +237,9 @@ TypeOK == Base!TypeOK
 AllPromisesSettled == trace_index > Len(Trace) => Base!Called \subseteq Base!Settled
 
 \* <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
-\* Step 1.1 (Content timeline): "Fire a GPUUncapturedErrorEvent named"
+\* Content timeline steps:
 AllUncapturedErrorsDelivered ==
+    \* Step 1.1: "Fire a GPUUncapturedErrorEvent named"
     trace_index > Len(Trace) =>
         \A pair \in uncapturedPending : pair[2] = <<>>
 =============================================================================

@@ -75,6 +75,7 @@ impl GpuTexelCopyTextureInfo {
 }
 
 /// <https://www.w3.org/TR/webgpu/#abstract-opdef-validate-swizzle-string>
+/// Content timeline steps:
 pub(crate) fn validate_swizzle_string(
     swizzle: &str,
     ec: &mut dyn ExecutionContext<Types>,
@@ -242,6 +243,7 @@ impl GpuTexture {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gputexture-createview>
+    /// Content timeline steps:
     pub(crate) fn create_view(
         &self,
         descriptor: TextureViewDescriptor<String>,
@@ -337,8 +339,9 @@ impl GpuTexture {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gputexture-destroy>
+    /// Content timeline steps:
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
-        // Step 1 (Content timeline): Issue the subsequent steps on the device timeline.
+        // Step 1: Issue the subsequent steps on the device timeline.
         // Note: only the first destroy has an effect; the device-timeline step
         // runs in graphics handle_destroy_texture.
         if self.destroyed.replace(true) {

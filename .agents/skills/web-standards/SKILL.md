@@ -67,12 +67,15 @@ algorithm nested inside another step carry the full dotted number
 against exactly that. A comment numbered `// Step 14:` for a step the spec
 numbers `3.14` fails verification.
 
-**Timeline-split algorithms name the timeline.** WebGPU puts each timeline's
-steps in its own `div[data-timeline]` block, and each block's `<ol>` numbers
-from 1. A step comment names the timeline as `// Step N (Device timeline): …`
-(the labels are Content timeline, Device timeline, Queue timeline); `verify`
-matches it against that block's list, while an unqualified `// Step N:` checks
-any block. A `div[data-timeline]` nested inside a step keeps the outer dotted
+**Timeline-split algorithms name the block once, at the top.** WebGPU puts
+each timeline's steps in its own `div[data-timeline]` block, and each block's
+`<ol>` numbers from 1. State the block label the spec uses once at the top next
+to the spec link (`/// Device timeline steps:` in Rust, `\* Content timeline
+steps:` in TLA+), and keep the step comments in the body unqualified
+(`// Step N: …`, `\* Step N: …`). `verify` matches an unqualified comment
+against any block (it also accepts a qualified `// Step N (Device timeline):`
+comment, matching it against that block's list, but the repository convention
+does not qualify each step). A `div[data-timeline]` nested inside a step keeps the outer dotted
 step number and switches to the nested timeline for its own steps. `lookup`
 renders every timeline block under its label, and reads algorithms from
 WebGPU's Bikeshed `dt`/`dd` definition layout (the method's `<dfn>` in the

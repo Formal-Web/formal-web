@@ -66,6 +66,7 @@ impl Gpu {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
+    /// Content timeline steps:
     pub(crate) fn request_adapter(
         &self,
         options: AdapterOptions,
@@ -113,6 +114,7 @@ impl Gpu {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
+    /// Content timeline steps:
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_request_adapter(
         global_scope: &GlobalScope,
@@ -137,9 +139,9 @@ impl Gpu {
         };
         let gpu = Gpu::from_shared(client, next_object, next_request);
         // Note: These are the "Content timeline steps" issued by step 4 (Device timeline) of GPU.requestAdapter; the initial content timeline steps ran in request_adapter.
-        // Step 1 (Content timeline): If adapter is not null:
+        // Step 1: If adapter is not null:
         let value = if let Some(reply) = adapter {
-            // Step 1.1 (Content timeline): Resolve promise with a new GPUAdapter encapsulating adapter.
+            // Step 1.1: Resolve promise with a new GPUAdapter encapsulating adapter.
             let adapter = GpuAdapter::new(
                 client,
                 adapter_id,
@@ -160,7 +162,7 @@ impl Gpu {
             );
             value
         } else {
-            // Step 1.2 (Content timeline): Resolve promise with null.
+            // Step 1.2: Resolve promise with null.
             log_tla_event(
                 ec,
                 "WebGPU",
@@ -173,6 +175,7 @@ impl Gpu {
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpu-getpreferredcanvasformat>
+    /// Content timeline steps:
     pub(crate) fn get_preferred_canvas_format(&self) -> String {
         // Step 1: Return either "rgba8unorm" or "bgra8unorm", depending on which format is optimal for displaying WebGPU canvases on this system.
         String::from("rgba8unorm")

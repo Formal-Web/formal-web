@@ -146,6 +146,7 @@ impl GpuRenderPipeline {
                 trace_id(self.client, layout.0),
                 trace_id(self.client, self.device.0),
                 String::from("bindGroupLayout"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );
@@ -231,6 +232,7 @@ impl GpuComputePipeline {
                 trace_id(self.client, layout.0),
                 trace_id(self.client, self.device.0),
                 String::from("bindGroupLayout"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );
@@ -323,7 +325,11 @@ impl GpuComputePipeline {
                     ec,
                     "WebGPU",
                     "Settle",
-                    vec![trace_id(client, request.0), trace_client(client)],
+                    vec![
+                        trace_id(client, request.0),
+                        String::from("rejected"),
+                        trace_client(client),
+                    ],
                 );
                 let object = pipeline_error_from_data(error, ec)?;
                 resolvers.reject(object, ec).map(|_| ())
@@ -391,7 +397,11 @@ impl GpuRenderPipeline {
                     ec,
                     "WebGPU",
                     "Settle",
-                    vec![trace_id(client, request.0), trace_client(client)],
+                    vec![
+                        trace_id(client, request.0),
+                        String::from("rejected"),
+                        trace_client(client),
+                    ],
                 );
                 let object = pipeline_error_from_data(error, ec)?;
                 resolvers.reject(object, ec).map(|_| ())

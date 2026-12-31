@@ -167,7 +167,11 @@ impl Gpu {
                 ec,
                 "WebGPU",
                 "Settle",
-                vec![trace_id(client, request.0), trace_client(client)],
+                vec![
+                    trace_id(client, request.0),
+                    String::from("resolved"),
+                    trace_client(client),
+                ],
             );
             ec.value_null()
         };

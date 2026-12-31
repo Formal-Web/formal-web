@@ -39,6 +39,12 @@ async function promiseOrdering() {
   pending.push(remapBuffer.mapAsync(GPUMapMode.WRITE).catch(() => null));
   remapBuffer.unmap();
   pending.push(remapBuffer.mapAsync(GPUMapMode.WRITE));
+  // Cancel a pending map whose device-timeline validation fails: unmap()
+  // rejects it and sends the device cancellation steps while the buffer is
+  // still available.
+  const invalidRangeBuffer = mapWriteBuffer(device);
+  pending.push(invalidRangeBuffer.mapAsync(GPUMapMode.WRITE, 1, 4).catch(() => null));
+  invalidRangeBuffer.unmap();
   await Promise.allSettled(pending);
   remapBuffer.unmap();
 }

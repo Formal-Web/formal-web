@@ -448,6 +448,8 @@ struct ContentTimeline {
     trace_sender: Option<TraceSender>,
     /// Whether the call being handled generated a `GPUError`.
     error_generated: Cell<bool>,
+    /// The device whose device-timeline call is currently being traced.
+    current_operation_device: Cell<Option<ObjectId>>,
     #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
     /// The per-canvas presentation surfaces.
     canvas_surfaces: HashMap<CanvasId, CanvasSurfaces>,
@@ -457,6 +459,12 @@ struct ContentTimeline {
 }
 
 impl ContentTimeline {
+    fn record_operation_error(&self, device_id: ObjectId) {
+        if self.current_operation_device.get() == Some(device_id) {
+            self.error_generated.set(true);
+        }
+    }
+
     fn queue_content_timeline_steps(&self, steps: ContentTimelineSteps) {
         self.steps_sender().queue_content_timeline_steps(steps);
     }
@@ -1135,6 +1143,7 @@ fn handle_incoming(
                     next_usage_scope: 0,
                     trace_sender: trace_sender.clone(),
                     error_generated: Cell::new(false),
+                    current_operation_device: Cell::new(None),
                     #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
                     canvas_surfaces: HashMap::new(),
                     #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
@@ -1231,7 +1240,11 @@ fn handle_incoming(
                         .collect(),
                 );
             }
+            content_timeline.dispatch_all_errors();
             content_timeline.error_generated.set(false);
+            content_timeline
+                .current_operation_device
+                .set(traced.as_ref().map(trace::TracedOperation::device));
             handle_call(
                 instance,
                 event_tx,
@@ -1242,6 +1255,7 @@ fn handle_incoming(
                 &incoming.shmem_regions,
             );
             content_timeline.dispatch_all_errors();
+            content_timeline.current_operation_device.set(None);
             flush_pending_releases(content_timeline);
             if let Some(sender) = &content_timeline.trace_sender
                 && let Some(operation) = traced
@@ -3351,7 +3365,7 @@ fn dispatch_one_error(
     if state.borrow().lost {
         return;
     }
-    client.error_generated.set(true);
+    client.record_operation_error(device_id);
     let kind_name = gpu_error_kind_name(error.kind);
     let captured = {
         let mut state = state.borrow_mut();

@@ -216,7 +216,11 @@ impl GpuShaderModule {
             ec,
             "WebGPU",
             "Settle",
-            vec![trace_id(client, request.0), trace_client(client)],
+            vec![
+                trace_id(client, request.0),
+                String::from("resolved"),
+                trace_client(client),
+            ],
         );
         // Step 1: Let info be a new GPUCompilationInfo.
         // Step 2: Let messages be a list of any errors, warnings, or informational messages generated during shader module creation for this, or the empty list [] if the device was lost.

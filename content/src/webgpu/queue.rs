@@ -167,7 +167,11 @@ impl GpuQueue {
             ec,
             "WebGPU",
             "Settle",
-            vec![trace_id(client, request.0), trace_client(client)],
+            vec![
+                trace_id(client, request.0),
+                String::from("resolved"),
+                trace_client(client),
+            ],
         );
         resolvers.resolve(ec.value_undefined(), ec).map(|_| ())
     }

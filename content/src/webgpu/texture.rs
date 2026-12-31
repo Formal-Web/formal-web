@@ -274,6 +274,7 @@ impl GpuTexture {
                 trace_id(self.client, view_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("textureView"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );
@@ -321,6 +322,7 @@ impl GpuTexture {
                 trace_id(self.client, view_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("textureView"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );

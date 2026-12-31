@@ -596,7 +596,11 @@ impl GpuAdapter {
                     ec,
                     "WebGPU",
                     "Settle",
-                    vec![trace_id(client, request.0), trace_client(client)],
+                    vec![
+                        trace_id(client, request.0),
+                        String::from("rejected"),
+                        trace_client(client),
+                    ],
                 );
                 let reason = ec.new_type_error(&message);
                 resolvers.reject(reason, ec).map(|_| ())
@@ -607,7 +611,11 @@ impl GpuAdapter {
                     ec,
                     "WebGPU",
                     "Settle",
-                    vec![trace_id(client, request.0), trace_client(client)],
+                    vec![
+                        trace_id(client, request.0),
+                        String::from("rejected"),
+                        trace_client(client),
+                    ],
                 );
                 let reason = dom_exception_named_value("OperationError", &message, ec);
                 resolvers.reject(reason, ec).map(|_| ())

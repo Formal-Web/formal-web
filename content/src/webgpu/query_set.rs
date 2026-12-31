@@ -115,6 +115,7 @@ impl GpuQuerySet {
                 trace_id(client, id.0),
                 trace_id(client, device.0),
                 String::from("querySet"),
+                String::from("false"),
                 trace_client(client),
             ],
         );

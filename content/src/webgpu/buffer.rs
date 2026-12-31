@@ -610,11 +610,19 @@ impl GpuBuffer {
             request.0
         );
         let client = state.borrow().client;
+        let outcome = match &result {
+            MapResult::Mapped { .. } => "resolved",
+            MapResult::Failed { .. } => "rejected",
+        };
         log_tla_event(
             ec,
             "WebGPU",
             "Settle",
-            vec![trace_id(client, request.0), trace_client(client)],
+            vec![
+                trace_id(client, request.0),
+                String::from(outcome),
+                trace_client(client),
+            ],
         );
         match result {
             MapResult::Mapped { bytes } => {

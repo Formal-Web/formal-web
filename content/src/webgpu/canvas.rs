@@ -285,6 +285,7 @@ impl GpuCanvasContext {
                 trace_id(configuration.client, texture_id.0),
                 trace_id(configuration.client, configuration.device.0),
                 String::from("texture"),
+                String::from("false"),
                 trace_client(configuration.client),
             ],
         );

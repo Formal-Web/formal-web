@@ -417,6 +417,7 @@ impl GpuRenderBundleEncoder {
                 trace_id(self.client, bundle_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("renderBundle"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );

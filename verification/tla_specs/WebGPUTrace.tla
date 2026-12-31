@@ -84,9 +84,10 @@ Next ==
           Base!GetCompilationInfoCall(Arg(1), Arg(2), Arg(3), TimelineArg)
     \/ Step("PopErrorScopeCall") /\
           Base!PopErrorScopeCall(Arg(1), Arg(2), TimelineArg)
-    \/ Step("Settle") /\ Base!Settle(Arg(1), TimelineArg)
+    \/ Step("Settle") /\
+          Base!Settle(Arg(1), Arg(2), TimelineArg)
     \/ Step("CreateObject") /\
-          Base!CreateObject(Arg(1), Arg(2), Arg(3), TimelineArg)
+          Base!CreateObject(Arg(1), Arg(2), Arg(3), Arg(4) = "true", TimelineArg)
     \/ Step("ResolveObject") /\
           Base!ResolveObject(Arg(1), Arg(2), Arg(3), TimelineArg)
     \/ Step("AdapterCreated") /\
@@ -226,6 +227,11 @@ ErrorScopesFollowSpec ==
 \* <https://www.w3.org/TR/webgpu/#errors-and-debugging>
 \* "No errors are generated from a device which is lost."
 LostDeviceGeneratesNoError == Base!LostDeviceGeneratesNoError
+
+\* <https://www.w3.org/TR/webgpu/#asynchrony>
+\* "An invalid object will never become valid at a later time, but some valid
+\* objects may be invalidated."
+InvalidStaysInvalid == Base!InvalidStaysInvalid
 
 \* <https://www.w3.org/TR/webgpu/#asynchrony>
 \* "Returned objects refer to internal objects which are manipulated on a

@@ -415,6 +415,7 @@ impl GpuCommandEncoder {
                 trace_id(self.client, command_buffer_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("commandBuffer"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );

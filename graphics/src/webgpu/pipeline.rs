@@ -548,7 +548,9 @@ pub(super) fn handle_create_compute_pipeline_async(
             String::from(outcome),
         ],
     );
-    client.error_generated.set(errored);
+    if errored {
+        client.record_operation_error(device_id);
+    }
     client.queue_global_task_for_gpudevice(
         device_id,
         ContentTimelineSteps::ComputePipeline { request, result },
@@ -1689,7 +1691,9 @@ pub(super) fn handle_create_render_pipeline_async(
             String::from(outcome),
         ],
     );
-    client.error_generated.set(errored);
+    if errored {
+        client.record_operation_error(device_id);
+    }
     client.queue_global_task_for_gpudevice(
         device_id,
         ContentTimelineSteps::RenderPipeline { request, result },

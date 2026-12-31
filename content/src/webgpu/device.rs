@@ -300,6 +300,11 @@ impl GpuDevice {
                 trace_id(self.client, buffer_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("buffer"),
+                String::from(if descriptor.descriptor.mapped_at_creation {
+                    "true"
+                } else {
+                    "false"
+                }),
                 trace_client(self.client),
             ],
         );
@@ -346,6 +351,7 @@ impl GpuDevice {
                 trace_id(self.client, module_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("shaderModule"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );
@@ -392,6 +398,7 @@ impl GpuDevice {
                 trace_id(self.client, pipeline_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("computePipeline"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );
@@ -482,6 +489,7 @@ impl GpuDevice {
                 trace_id(self.client, group_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("bindGroup"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );
@@ -547,6 +555,7 @@ impl GpuDevice {
                 trace_id(self.client, texture_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("texture"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );
@@ -610,6 +619,7 @@ impl GpuDevice {
                 trace_id(self.client, layout_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("bindGroupLayout"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );
@@ -651,6 +661,7 @@ impl GpuDevice {
                 trace_id(self.client, layout_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("pipelineLayout"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );
@@ -701,6 +712,7 @@ impl GpuDevice {
                 trace_id(self.client, pipeline_id.0),
                 trace_id(self.client, self.device.0),
                 String::from("renderPipeline"),
+                String::from("false"),
                 trace_client(self.client),
             ],
         );
@@ -962,11 +974,19 @@ impl GpuDevice {
             .webgpu_client_id()
             .expect("WebGPU popErrorScope reply requires a client id");
         // Note: These are the content timeline steps issued by Device timeline step 5 (and the lost / empty-stack short-circuit content timeline steps) of GPUDevice.popErrorScope.
+        let outcome = match &result {
+            ErrorScopeResult::OperationError => "rejected",
+            ErrorScopeResult::Error(_) => "resolved",
+        };
         log_tla_event(
             ec,
             "WebGPU",
             "Settle",
-            vec![trace_id(client, request.0), trace_client(client)],
+            vec![
+                trace_id(client, request.0),
+                String::from(outcome),
+                trace_client(client),
+            ],
         );
         match result {
             ErrorScopeResult::Error(Some(data)) => {
@@ -1060,7 +1080,11 @@ impl GpuDevice {
                 ec,
                 "WebGPU",
                 "Settle",
-                vec![trace_id(client, request.0), trace_client(client)],
+                vec![
+                    trace_id(client, request.0),
+                    String::from("rejected"),
+                    trace_client(client),
+                ],
             );
             let abort = abort_error(ec);
             resolvers.reject(abort, ec)?;

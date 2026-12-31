@@ -50,6 +50,7 @@ impl GpuSampler {
                 trace_id(client, sampler_id.0),
                 trace_id(client, device.0),
                 String::from("sampler"),
+                String::from("false"),
                 trace_client(client),
             ],
         );

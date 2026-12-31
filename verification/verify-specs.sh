@@ -290,4 +290,6 @@ if [[ $any_failed -eq 1 ]]; then
     fail_with_log "one or more specifications failed verification"
 fi
 
+"$ROOT/verification/verify-webgpu-base-specs.sh"
+
 echo "All specifications verified successfully"

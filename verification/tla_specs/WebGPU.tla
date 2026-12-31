@@ -105,11 +105,6 @@ MappingMode(buffer) == ValueOf(scriptMappings, buffer, "none")
 
 MappedViews(buffer) == ValueOf(scriptMappedViews, buffer, 0)
 
-UnmapIssued(buffer) ==
-    \E pair \in deviceTimelineQueues :
-        \E i \in 1..Len(pair[2]) :
-            pair[2][i].type = "unmap" /\ pair[2][i].object = buffer
-
 IsBackendDevice(d) == d \in backendDevices
 IsBackendQueue(q) == \E pair \in backendQueues : pair[1] = q
 
@@ -199,7 +194,8 @@ LostMessages(queue) ==
                /\ job.request \notin completedRequests
                /\ job.request \notin Settled
             THEN << ContentMsg("resolveRequest", job.request, "none", job.device,
-                               "none", "none", "resolved") >>
+                               "none", "none",
+                               IF job.type = "map" THEN "rejected" ELSE "resolved") >>
                  \o LostMessages(Tail(queue))
             ELSE LostMessages(Tail(queue))
 
@@ -404,6 +400,7 @@ GetMappedRangeCall(buffer, timeline) ==
     /\ ScriptTimelineOf(buffer) = timeline
     /\ MappingMode(buffer) # "none"
     /\ PendingMapFor(buffer) = "none"
+    /\ MappedViews(buffer) < QueueBound
     \* Step 6: "Append view to this.[[mapping]].views."
     /\ scriptMappedViews' = ReplaceValue(scriptMappedViews, buffer, MappedViews(buffer) + 1)
     /\ UNCHANGED <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
@@ -487,8 +484,9 @@ PopErrorScopeCall(p, device, timeline) ==
                    backendVars, scopeVars, requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#abstract-opdef-create-a-new-webgpu-object>
+\* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbuffer>
 \* Content timeline steps:
-CreateObject(object, device, kind, timeline) ==
+CreateObject(object, device, kind, mappedAtCreation, timeline) ==
     /\ ScriptKind(device) = "device"
     /\ ScriptTimelineOf(device) = timeline
     /\ ScriptKind(object) = "none"
@@ -499,16 +497,21 @@ CreateObject(object, device, kind, timeline) ==
                  "textureView", "bindGroup", "bindGroupLayout", "pipelineLayout",
                  "computePipeline", "renderPipeline", "commandBuffer",
                  "renderBundle"}
+    /\ mappedAtCreation => kind = "buffer"
     /\ Len(DeviceQueue(device)) < QueueBound
     \* Step 2: "Let object be a new instance of T."
     /\ scriptObjects' = scriptObjects \cup {object}
     /\ scriptKinds' = ReplaceValue(scriptKinds, object, kind)
     /\ scriptDevices' = ReplaceValue(scriptDevices, object, device)
     /\ scriptTimelines' = ReplaceValue(scriptTimelines, object, timeline)
+    /\ scriptMappings' =
+          IF mappedAtCreation
+          THEN ReplaceValue(scriptMappings, object, "write")
+          ELSE scriptMappings
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("createObject", device, object, kind, "none", "none", "none", <<>>))
     /\ UNCHANGED <<calls, settles, scriptDeviceAdapter, scriptPendingMaps,
-                   scriptMappings, scriptMappedViews, queueTimelineQueues,
+                   scriptMappedViews, queueTimelineQueues,
                    contentTimelineQueues, backendVars, scopeVars, requestVars,
                    lifecycleVars, violationVars, heldSubmits>>
 
@@ -788,18 +791,20 @@ QueueWriteTextureCall(queue, texture, timeline) ==
 
 \* <https://www.w3.org/TR/webgpu/#promise-ordering>
 \* Content timeline steps:
-Settle(p, timeline) ==
+Settle(p, outcome, timeline) ==
     LET head == HeadContent(timeline)
-        hasMessage ==
+        messageForP ==
           ContentQueue(timeline) # <<>>
           /\ head.type = "resolveRequest"
           /\ head.request = p
+        hasMessage == messageForP /\ head.outcome = outcome
         fromMessage == hasMessage /\ p \notin completedRequests
-        fromCompleted == p \in completedRequests /\ ~hasMessage
+        fromCompleted == p \in completedRequests /\ ~messageForP
     IN
     /\ p \in Called
     /\ CallTimeline(p) = timeline
     /\ p \notin Settled
+    /\ outcome \in {"resolved", "rejected"}
     \* Note: content settles a map only from a completion message; a
     \* cancelled map is settled by BufferUnmapCall, which rejects the
     \* pending map directly as unmap() step 1.1 does.
@@ -812,7 +817,7 @@ Settle(p, timeline) ==
     /\ settles' = Append(settles, p)
     /\ scriptPendingMaps' = {pair \in scriptPendingMaps : pair[2] # p}
     /\ scriptMappings' =
-          IF fromMessage /\ head.type = "resolveRequest" /\ head.outcome = "mapped"
+          IF fromMessage /\ head.outcome = "resolved"
              /\ CallKind(p) = "map"
           THEN ReplaceValue(scriptMappings, CallObject(p), PendingMapMode(p))
           ELSE scriptMappings
@@ -984,20 +989,26 @@ UnmapDevice(buffer) ==
     /\ message.object = buffer
     \* Step 1: "If any of the following conditions are unsatisfied, return."
     /\ Owned(buffer) /\ KindOf(buffer) = "buffer"
-    \* Step 2: "Assert this.[[internal state]] is \"unavailable\"."
-    /\ buffer \in unavailable
-    \* Step 3: "If bufferUpdate is not null:"
-    /\ IF bufferUpdate
-       THEN \* Step 3.1: "Issue the following steps on the Queue timeline of this.[[device]].queue:"
-            /\ queueId # "none"
-            /\ Len(QueueTimeline(queueId)) < QueueBound
-            /\ queueTimelineQueues' = Enqueue(queueTimelineQueues, queueId,
-                  QueueJob("unmapWrite", "none", device, buffer, "buffer",
-                           "none", queueId))
-       ELSE UNCHANGED <<queueTimelineQueues, heldSubmits>>
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
-    \* Step 4: "Set this.[[internal state]] to \"available\"."
-    /\ unavailable' = unavailable \ {buffer}
+    \* Note: content sends the device steps to cancel a pending map even when
+    \* map validation failed and the buffer never became unavailable. The
+    \* cancel path consumes that message without step 2's unavailable assertion.
+    /\ \/ /\ buffer \in unavailable
+          \* Step 2: "Assert this.[[internal state]] is \"unavailable\"."
+          /\ IF bufferUpdate
+             THEN \* Step 3: "If bufferUpdate is not null:"
+                  \* Step 3.1: "Issue the following steps on the Queue timeline of this.[[device]].queue:"
+                  /\ queueId # "none"
+                  /\ Len(QueueTimeline(queueId)) < QueueBound
+                  /\ queueTimelineQueues' = Enqueue(queueTimelineQueues, queueId,
+                        QueueJob("unmapWrite", "none", device, buffer, "buffer",
+                                 "none", queueId))
+             ELSE UNCHANGED <<queueTimelineQueues, heldSubmits>>
+          \* Step 4: "Set this.[[internal state]] to \"available\"."
+          /\ unavailable' = unavailable \ {buffer}
+       \/ /\ buffer \notin unavailable
+          /\ ~bufferUpdate
+          /\ UNCHANGED <<queueTimelineQueues, unavailable>>
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
                    adapterVars, deviceVars, owners, kinds, invalid, lost,
                    dependencies, destroyed, commandBuffers, scopeVars,
@@ -1017,6 +1028,7 @@ Submit(device, cbs, errored) ==
     /\ DeviceQueue(device) # <<>>
     /\ message.type = "submit"
     /\ message.device = device
+    /\ message.args = cbs
     /\ IsBackendQueue(queueId)
     /\ BackendQueueDevice(queueId) = device
     \* Step 1: "If any of the following requirements are unmet, generate a validation error, invalidate each GPUCommandBuffer in commandBuffers and return."
@@ -1124,6 +1136,7 @@ WriteBuffer(device, buffer, errored) ==
           THEN acceptedQueueState \cup {buffer} ELSE acceptedQueueState
     /\ lostViolations' =
           IF device \in lost /\ errored THEN lostViolations \cup {device} ELSE lostViolations
+    /\ invalid' = IF ~errored THEN invalid \ {buffer} ELSE invalid
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
     /\ IF ~errored /\ device \notin lost /\ Len(QueueTimeline(queueId)) < QueueBound
        THEN queueTimelineQueues' = Enqueue(queueTimelineQueues, queueId,
@@ -1131,7 +1144,7 @@ WriteBuffer(device, buffer, errored) ==
                        "none", queueId))
        ELSE UNCHANGED <<queueTimelineQueues, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
-                   adapterVars, deviceVars, owners, kinds, invalid, lost,
+                   adapterVars, deviceVars, owners, kinds, lost,
                    dependencies, unavailable, destroyed, commandBuffers,
                    scopeVars, requestVars, lifecycleVars, acceptedDuplicate,
                    acceptedUnusable, stateViolations, scopeViolations, heldSubmits>>
@@ -1158,6 +1171,7 @@ WriteTexture(device, texture, errored) ==
           THEN acceptedQueueState \cup {texture} ELSE acceptedQueueState
     /\ lostViolations' =
           IF device \in lost /\ errored THEN lostViolations \cup {device} ELSE lostViolations
+    /\ invalid' = IF ~errored THEN invalid \ {texture} ELSE invalid
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
     /\ IF ~errored /\ device \notin lost /\ Len(QueueTimeline(queueId)) < QueueBound
        THEN queueTimelineQueues' = Enqueue(queueTimelineQueues, queueId,
@@ -1165,7 +1179,7 @@ WriteTexture(device, texture, errored) ==
                        "none", queueId))
        ELSE UNCHANGED <<queueTimelineQueues, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
-                   adapterVars, deviceVars, owners, kinds, invalid, lost,
+                   adapterVars, deviceVars, owners, kinds, lost,
                    dependencies, unavailable, destroyed, commandBuffers,
                    scopeVars, requestVars, lifecycleVars, acceptedDuplicate,
                    acceptedUnusable, stateViolations, scopeViolations, heldSubmits>>
@@ -1196,6 +1210,7 @@ MapAsyncDevice(device, buffer, errored) ==
           THEN acceptedQueueState \cup {buffer} ELSE acceptedQueueState
     /\ lostViolations' =
           IF isLost /\ errored THEN lostViolations \cup {device} ELSE lostViolations
+    /\ invalid' = IF ~errored THEN invalid \ {buffer} ELSE invalid
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
     /\ IF ~errored /\ ~isLost
        THEN /\ queueId # "none"
@@ -1211,7 +1226,7 @@ MapAsyncDevice(device, buffer, errored) ==
                                      "none", "rejected"))
                ELSE UNCHANGED <<contentTimelineQueues, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, adapterVars, deviceVars, owners,
-                   kinds, invalid, lost, dependencies, unavailable, destroyed,
+                   kinds, lost, dependencies, unavailable, destroyed,
                    commandBuffers, scopeVars, requestVars, lifecycleVars,
                    acceptedDuplicate, acceptedUnusable, stateViolations,
                    scopeViolations, heldSubmits>>
@@ -1348,7 +1363,7 @@ PopErrorScope(device, result, request) ==
     /\ Len(ContentQueue(timeline)) < QueueBound
     /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline,
           ContentMsg("resolveRequest", request, "none", device, "none", "none",
-                     IF resultOk THEN "resolved" ELSE "rejected"))
+                     IF result = "operation-error" THEN "rejected" ELSE "resolved"))
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
     /\ scopeViolations' =
           IF resultOk THEN scopeViolations
@@ -1406,16 +1421,9 @@ SetUnavailable(object) ==
     /\ object \notin unavailable
     \* Step 4: "Set this.[[internal state]] to "unavailable"."
     /\ unavailable' = unavailable \cup {object}
-    \* Step 4.2: "Set b.[[mapping]] to ? initialize an active buffer mapping..."
-    /\ scriptMappings' =
-          IF PendingMapFor(object) = "none" /\ ~UnmapIssued(object)
-          THEN ReplaceValue(scriptMappings, object, "write")
-          ELSE scriptMappings
-    /\ UNCHANGED <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
-                   scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
-                   scriptMappedViews, timelineVars, adapterVars, deviceVars,
-                   owners, kinds, invalid, lost, dependencies, destroyed,
-                   commandBuffers, errorScopes, uncapturedPending,
+    /\ UNCHANGED <<calls, settles, scriptVars, timelineVars, adapterVars,
+                   deviceVars, owners, kinds, invalid, lost, dependencies,
+                   destroyed, commandBuffers, errorScopes, uncapturedPending,
                    acceptedInvalid, acceptedDuplicate, acceptedUnusable,
                    acceptedQueueState, stateViolations, scopeViolations,
                    lostViolations, requestVars, lifecycleVars, heldSubmits>>
@@ -1496,7 +1504,7 @@ AdapterReady(request, adapter, outcome) ==
           THEN ContentMsg("createAdapter", request, adapter, "none", "none",
                           "adapter", "resolved")
           ELSE ContentMsg("resolveRequest", request, "none", "none", "none",
-                          "adapter", "null")
+                          "adapter", "resolved")
     IN
     /\ request \in Called /\ CallKind(request) = "requestAdapter"
     /\ CallAdapter(request) = adapter
@@ -1529,7 +1537,7 @@ DeviceReady(request, device, queue, outcome) ==
           THEN ContentMsg("createDevice", request, device, device, queue,
                           "device", "resolved")
           ELSE ContentMsg("resolveRequest", request, "none", device, "none",
-                          "device", "operation-error")
+                          "device", "rejected")
     IN
     /\ request \in Called /\ CallKind(request) = "requestDevice"
     /\ CallDevice(request) = device
@@ -1577,7 +1585,7 @@ PipelineComplete(request, device, outcome) ==
           THEN ContentMsg("resolveObject", request, object, device, "none",
                           kind, "resolved")
           ELSE ContentMsg("resolveRequest", request, object, device, "none",
-                          kind, outcome)
+                          kind, "rejected")
     IN
     /\ request \in Called
     /\ CallKind(request) \in {"computePipeline", "renderPipeline"}
@@ -1635,7 +1643,8 @@ MapComplete(request, device, buffer, outcome) ==
             /\ contentTimelineQueues' =
                   Enqueue(contentTimelineQueues, CallTimeline(request),
                     ContentMsg("resolveRequest", request, "none", device, "none",
-                               "none", outcome))
+                               "none",
+                               IF outcome = "mapped" THEN "resolved" ELSE "rejected"))
        ELSE UNCHANGED <<contentTimelineQueues, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    backendVars, scopeVars, lifecycleVars, violationVars,
@@ -1814,8 +1823,8 @@ Next ==
          kind \in {"buffer", "texture", "querySet", "shaderModule", "sampler",
           "textureView", "bindGroup", "bindGroupLayout", "pipelineLayout",
           "computePipeline", "renderPipeline", "commandBuffer",
-          "renderBundle"} :
-          CreateObject(o, d, kind, t)
+          "renderBundle"}, mappedAtCreation \in BOOLEAN :
+          CreateObject(o, d, kind, mappedAtCreation, t)
     \/ \E o \in Objects, d \in Devices, t \in ContentTimelines,
          kind \in {"computePipeline", "renderPipeline"} :
           ResolveObject(o, d, kind, t)
@@ -1834,8 +1843,9 @@ Next ==
          \E cbs \in [1..n -> Objects] : QueueSubmitCall(q, cbs, t)
     \/ \E q \in Objects, o \in Objects, t \in ContentTimelines :
           QueueWriteBufferCall(q, o, t) \/ QueueWriteTextureCall(q, o, t)
-    \/ \E p \in Promises, t \in ContentTimelines :
-          Settle(p, t)
+    \/ \E p \in Promises, t \in ContentTimelines,
+         outcome \in {"resolved", "rejected"} :
+          Settle(p, outcome, t)
     \/ \E d \in Devices, reason \in {"destroyed", "unknown"},
          t \in ContentTimelines :
           DeviceLostResolved(d, reason, t)
@@ -1854,23 +1864,17 @@ Next ==
           \/ DestroyObject(o)
     \/ \E d \in Devices, n \in 0..2 :
          \E cbs \in [1..n -> Objects], errored \in BOOLEAN :
-          /\ ((Tainted(d, Range(cbs)) \/ ~IsUnique(cbs)
-               \/ SubmitUnavailable(d, cbs))
-              /\ d \notin lost) => errored
           /\ errored => d \notin lost
           /\ Submit(d, cbs, errored)
     \/ \E d \in Devices : FlushDevice(d)
     \/ \E d \in Devices : CompleteQueueJob(d)
     \/ \E d \in Devices, b \in Objects, errored \in BOOLEAN :
-          /\ (Tainted(d, {b}) \/ ~BufferStateOk(d, b)) /\ d \notin lost => errored
           /\ errored => d \notin lost
           /\ WriteBuffer(d, b, errored)
     \/ \E d \in Devices, t \in Objects, errored \in BOOLEAN :
-          /\ (Tainted(d, {t}) \/ ~TextureStateOk(d, t)) /\ d \notin lost => errored
           /\ errored => d \notin lost
           /\ WriteTexture(d, t, errored)
     \/ \E d \in Devices, b \in Objects, errored \in BOOLEAN :
-          /\ (Tainted(d, {b}) \/ ~BufferStateOk(d, b)) /\ d \notin lost => errored
           /\ errored => d \notin lost
           /\ MapAsyncDevice(d, b, errored)
     \/ \E d \in Devices, f \in {"validation", "out-of-memory", "internal"} :
@@ -1878,7 +1882,6 @@ Next ==
     \/ \E o \in Objects, d \in Devices, deps \in SUBSET Objects,
          errored \in BOOLEAN :
           /\ o \notin deps
-          /\ Tainted(d, deps) /\ d \notin lost => errored
           /\ errored => d \notin lost
           /\ \E kind \in {"buffer", "texture", "querySet", "bindGroup",
                            "textureView", "sampler", "shaderModule",
@@ -1889,7 +1892,6 @@ Next ==
     \/ \E o \in Objects, d \in Devices, deps \in SUBSET Objects,
          errored \in BOOLEAN :
           /\ o \notin deps
-          /\ Tainted(d, deps) /\ d \notin lost => errored
           /\ errored => d \notin lost
           /\ Finish(o, d, deps, errored, "commandBuffer")
     \/ \E d \in Devices, r \in Promises :
@@ -1934,7 +1936,9 @@ Next ==
 Spec ==
     /\ PrecreatedInit /\ [][Next]_vars
     /\ WF_vars(Next)
-    /\ \A p \in Promises : WF_vars(\E t \in ContentTimelines : Settle(p, t))
+    /\ \A p \in Promises :
+         WF_vars(\E t \in ContentTimelines, outcome \in {"resolved", "rejected"} :
+           Settle(p, outcome, t))
 
 \* Reduced action set for the promise-settlement liveness check.
 LivenessNext ==
@@ -1955,11 +1959,8 @@ LivenessNext ==
           \/ CreateRenderPipelineAsyncCall(p, d, o, t)
           \/ PopErrorScopeCall(p, d, t)
     \/ \E o \in Objects, d \in Devices, t \in ContentTimelines,
-         kind \in {"buffer", "texture", "querySet", "shaderModule", "sampler",
-          "textureView", "bindGroup", "bindGroupLayout", "pipelineLayout",
-          "computePipeline", "renderPipeline", "commandBuffer",
-          "renderBundle"} :
-          CreateObject(o, d, kind, t)
+         kind \in {"buffer", "shaderModule"} :
+          CreateObject(o, d, kind, FALSE, t)
     \/ \E o \in Objects, d \in Devices, t \in ContentTimelines,
          kind \in {"computePipeline", "renderPipeline"} :
           ResolveObject(o, d, kind, t)
@@ -1967,8 +1968,12 @@ LivenessNext ==
           AdapterCreated(r, o, t)
     \/ \E r \in Promises, d \in Devices, q \in Objects, t \in ContentTimelines :
           DeviceCreated(r, d, q, t)
-    \/ \E p \in Promises, t \in ContentTimelines :
-          Settle(p, t)
+    \/ \E p \in Promises, t \in ContentTimelines,
+         outcome \in {"resolved", "rejected"} :
+          Settle(p, outcome, t)
+    \/ \E d \in Devices, reason \in {"destroyed", "unknown"},
+         t \in ContentTimelines :
+          DeviceLostResolved(d, reason, t)
     \/ \E r \in Promises, a \in Objects : RequestAdapterDevice(r, a)
     \/ \E r \in Promises, a \in Objects, d \in Devices, q \in Objects :
           RequestDeviceDevice(r, a, d, q)
@@ -1979,23 +1984,10 @@ LivenessNext ==
           /\ (Tainted(d, {b}) \/ ~BufferStateOk(d, b)) /\ d \notin lost => errored
           /\ errored => d \notin lost
           /\ MapAsyncDevice(d, b, errored)
-    \/ \E o \in Objects, d \in Devices, deps \in SUBSET Objects,
-         errored \in BOOLEAN :
-          /\ o \notin deps
-          /\ Tainted(d, deps) /\ d \notin lost => errored
-          /\ errored => d \notin lost
-          /\ \E kind \in {"buffer", "texture", "querySet", "bindGroup",
-                           "textureView", "sampler", "shaderModule",
-                           "bindGroupLayout", "pipelineLayout",
-                           "computePipeline", "renderPipeline",
-                           "renderBundle"} :
-               Create(o, d, deps, errored, kind)
-    \/ \E o \in Objects, d \in Devices, deps \in SUBSET Objects,
-         errored \in BOOLEAN :
-          /\ o \notin deps
-          /\ Tainted(d, deps) /\ d \notin lost => errored
-          /\ errored => d \notin lost
-          /\ Finish(o, d, deps, errored, "commandBuffer")
+    \/ \E o \in Objects, d \in Devices :
+          /\ \E kind \in {"buffer", "shaderModule", "computePipeline",
+                           "renderPipeline"} :
+               Create(o, d, {}, FALSE, kind)
     \/ \E d \in Devices, r \in Promises :
           LET stack == StackOf(d)
               isLost == d \in lost
@@ -2021,12 +2013,15 @@ LivenessNext ==
           MapComplete(r, d, b, outcome)
     \/ \E r \in Promises, d \in Devices : WorkDoneComplete(r, d)
     \/ \E r \in Promises, d \in Devices : CompilationInfoComplete(r, d)
+    \/ \E d \in Devices, reason \in {"destroyed", "unknown"} : LoseDevice(d, reason)
     \/ Done
 
 LivenessSpec ==
     /\ PrecreatedInit /\ [][LivenessNext]_vars
     /\ WF_vars(LivenessNext)
-    /\ \A p \in Promises : WF_vars(\E t \in ContentTimelines : Settle(p, t))
+    /\ \A p \in Promises :
+         WF_vars(\E t \in ContentTimelines, outcome \in {"resolved", "rejected"} :
+           Settle(p, outcome, t))
 
 \* Reduced action set for the empty-init adapter/device creation concern.
 DeviceInitNext ==
@@ -2034,7 +2029,8 @@ DeviceInitNext ==
           RequestAdapterCall(p, a, t)
     \/ \E p \in Promises, d \in Devices, a \in Objects, t \in ContentTimelines :
           RequestDeviceCall(p, d, a, t)
-    \/ \E p \in Promises, t \in ContentTimelines : Settle(p, t)
+    \/ \E p \in Promises, t \in ContentTimelines,
+         outcome \in {"resolved", "rejected"} : Settle(p, outcome, t)
     \/ \E r \in Promises, o \in Objects, t \in ContentTimelines :
           AdapterCreated(r, o, t)
     \/ \E r \in Promises, d \in Devices, q \in Objects, t \in ContentTimelines :
@@ -2053,7 +2049,7 @@ DeviceInitNext ==
 \* Reduced action set for the mapAsync/onSubmittedWorkDone ordering concern.
 MapWorkDoneNext ==
     \/ \E o \in Objects, d \in Devices, t \in ContentTimelines :
-          CreateObject(o, d, "buffer", t)
+          CreateObject(o, d, "buffer", FALSE, t)
     \/ \E o \in Objects, d \in Devices :
           Create(o, d, {}, FALSE, "buffer")
     \/ \E p \in Promises, d \in Devices, b \in Objects, t \in ContentTimelines,
@@ -2065,7 +2061,8 @@ MapWorkDoneNext ==
           OnSubmittedWorkDoneCall(p, d, t)
     \/ \E b \in Objects, t \in ContentTimelines :
           BufferUnmapCall(b, t)
-    \/ \E p \in Promises, t \in ContentTimelines : Settle(p, t)
+    \/ \E p \in Promises, t \in ContentTimelines,
+         outcome \in {"resolved", "rejected"} : Settle(p, outcome, t)
     \/ \E d \in Devices, b \in Objects :
           /\ ~Tainted(d, {b}) /\ BufferStateOk(d, b)
           /\ MapAsyncDevice(d, b, FALSE)
@@ -2081,7 +2078,7 @@ MapWorkDoneNext ==
 \* Reduced liveness action set for mapAsync/onSubmittedWorkDone settlement.
 MapWorkDoneLivenessNext ==
     \/ \E o \in Objects, d \in Devices, t \in ContentTimelines :
-          CreateObject(o, d, "buffer", t)
+          CreateObject(o, d, "buffer", FALSE, t)
     \/ \E o \in Objects, d \in Devices :
           Create(o, d, {}, FALSE, "buffer")
     \/ \E p \in Promises, d \in Devices, b \in Objects, t \in ContentTimelines,
@@ -2089,20 +2086,28 @@ MapWorkDoneLivenessNext ==
           MapAsyncCall(p, d, b, mode, t)
     \/ \E p \in Promises, d \in Devices, t \in ContentTimelines :
           OnSubmittedWorkDoneCall(p, d, t)
-    \/ \E p \in Promises, t \in ContentTimelines : Settle(p, t)
-    \/ \E d \in Devices, b \in Objects :
-          /\ ~Tainted(d, {b}) /\ BufferStateOk(d, b)
-          /\ MapAsyncDevice(d, b, FALSE)
+    \/ \E p \in Promises, t \in ContentTimelines,
+         outcome \in {"resolved", "rejected"} : Settle(p, outcome, t)
+    \/ \E d \in Devices, reason \in {"destroyed", "unknown"},
+         t \in ContentTimelines :
+          DeviceLostResolved(d, reason, t)
+    \/ \E d \in Devices, b \in Objects, errored \in BOOLEAN :
+          /\ (Tainted(d, {b}) \/ ~BufferStateOk(d, b)) /\ d \notin lost => errored
+          /\ errored => d \notin lost
+          /\ MapAsyncDevice(d, b, errored)
     \/ \E r \in Promises, d \in Devices : OnSubmittedWorkDoneDevice(r, d)
     \/ \E r \in Promises, d \in Devices, b \in Objects :
           MapComplete(r, d, b, "failed")
     \/ \E r \in Promises, d \in Devices : WorkDoneComplete(r, d)
+    \/ \E d \in Devices, reason \in {"destroyed", "unknown"} : LoseDevice(d, reason)
     \/ Done
 
 MapWorkDoneLivenessSpec ==
     /\ PrecreatedInit /\ [][MapWorkDoneLivenessNext]_vars
     /\ WF_vars(MapWorkDoneLivenessNext)
-    /\ \A p \in Promises : WF_vars(\E t \in ContentTimelines : Settle(p, t))
+    /\ \A p \in Promises :
+         WF_vars(\E t \in ContentTimelines, outcome \in {"resolved", "rejected"} :
+           Settle(p, outcome, t))
 
 \* Queue-jobs config terminal state: all queues drained.
 QueueJobsDone ==
@@ -2116,7 +2121,7 @@ QueueJobsDone ==
 QueueJobsNext ==
     \/ \E o \in Objects, d \in Devices, t \in ContentTimelines,
          kind \in {"buffer", "texture", "commandBuffer"} :
-          CreateObject(o, d, kind, t)
+          CreateObject(o, d, kind, FALSE, t)
     \/ \E o \in Objects, d \in Devices, kind \in {"buffer", "texture"} :
           Create(o, d, {}, FALSE, kind)
     \/ \E o \in Objects, d \in Devices :
@@ -2126,10 +2131,11 @@ QueueJobsNext ==
     \/ \E q \in Objects, o \in Objects, t \in ContentTimelines :
           QueueWriteBufferCall(q, o, t) \/ QueueWriteTextureCall(q, o, t)
     \/ \E d \in Devices, n \in 0..1 :
-         \E cbs \in [1..n -> Objects] :
-          /\ ~(Tainted(d, Range(cbs)) \/ ~IsUnique(cbs)
-               \/ SubmitUnavailable(d, cbs))
-          /\ Submit(d, cbs, FALSE)
+         \E cbs \in [1..n -> Objects], errored \in BOOLEAN :
+          /\ ((Tainted(d, Range(cbs)) \/ ~IsUnique(cbs)
+               \/ SubmitUnavailable(d, cbs)) /\ d \notin lost) => errored
+          /\ errored => d \notin lost
+          /\ Submit(d, cbs, errored)
     \/ \E d \in Devices : FlushDevice(d)
     \/ \E d \in Devices, b \in Objects :
           /\ ~Tainted(d, {b}) /\ BufferStateOk(d, b)
@@ -2139,6 +2145,36 @@ QueueJobsNext ==
           /\ WriteTexture(d, o, FALSE)
     \/ \E d \in Devices : CompleteQueueJob(d)
     \/ QueueJobsDone
+
+\* Reduced action set for the safety model.
+SafetyDone ==
+    /\ \A pair \in deviceTimelineQueues : pair[2] = <<>>
+    /\ \A pair \in contentTimelineQueues : pair[2] = <<>>
+    /\ \A pair \in queueTimelineQueues : pair[2] = <<>>
+    /\ \A pair \in heldSubmits : pair[2] = <<>>
+    /\ UNCHANGED vars
+
+SafetyNext ==
+    \/ \E o \in Objects, d \in Devices, t \in ContentTimelines,
+         kind \in {"buffer", "commandBuffer"},
+         mappedAtCreation \in BOOLEAN :
+          CreateObject(o, d, kind, mappedAtCreation, t)
+    \/ \E o \in Objects, t \in ContentTimelines :
+          BufferDestroyCall(o, t) \/ DeviceDestroyCall(o, t)
+    \/ \E o \in Objects : SetUnavailable(o) \/ SetAvailable(o)
+          \/ DestroyObject(o)
+    \/ \E o \in Objects, d \in Devices, r \in Objects, errored \in BOOLEAN :
+          /\ o \notin {r}
+          /\ errored => d \notin lost
+          /\ Create(o, d, {r}, errored, "buffer")
+    \/ \E o \in Objects, d \in Devices, r \in Objects, errored \in BOOLEAN :
+          /\ o \notin {r}
+          /\ errored => d \notin lost
+          /\ Finish(o, d, {r}, errored, "commandBuffer")
+    \/ \E d \in Devices, reason \in {"destroyed", "unknown"} : LoseDevice(d, reason)
+    \/ SafetyDone
+
+SafetySpec == PrecreatedInit /\ [][SafetyNext]_vars
 
 ---------------------------------------------------------------------------
 \* Properties

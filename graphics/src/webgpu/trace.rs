@@ -21,6 +21,10 @@ impl TracedOperation {
     pub(super) fn set_dependencies(&mut self, dependencies: Vec<ObjectId>) {
         self.dependencies = dependencies;
     }
+
+    pub(super) fn device(&self) -> ObjectId {
+        self.device
+    }
 }
 
 fn create(

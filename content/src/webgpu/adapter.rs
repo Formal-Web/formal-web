@@ -454,16 +454,12 @@ impl GpuAdapter {
         descriptor: DeviceDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
-        // Note: These are the Content timeline steps of GPUAdapter.requestDevice; the Device timeline initialization steps run in graphics handle_request_device and the resolution Content timeline steps run in resolve_request_device.
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
         // Step 3: Let adapter be this.[[adapter]].
         // Note: the adapter id and capabilities live on the platform object.
         // Step 4: Issue the initialization steps to the Device timeline of this.
-        // Note: the device timeline runs in the graphics process; it validates
-        // descriptor.requiredFeatures and descriptor.requiredLimits and the
-        // reply carries the created device or the exception to reject with.
         let request = RequestId(self.next_request.get());
         self.next_request.set(request.0 + 1);
         let device = next_object_id(&self.next_object);
@@ -544,7 +540,6 @@ impl GpuAdapter {
                 request.0
             );
         };
-        // Note: These are the "Content timeline steps" issued by step 3.5 (Device timeline) of GPUAdapter.requestDevice, and by steps 1 and 2 (Device timeline) on rejection; the initial content timeline steps ran in request_device.
         match result {
             Ok(limits) => {
                 consumed.set(true);

@@ -291,26 +291,28 @@ pub(crate) fn drain_collected(ec: &mut dyn ExecutionContext<Types>) -> Completio
     })
 }
 
-pub(crate) fn flush_if_needed(ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
+pub(crate) fn submit_queues_if_needed(
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
     if has_current_canvas_texture(ec)? {
         return Ok(());
     }
     with_global_scope(ec, |global_scope, _ec| {
-        if !global_scope.take_webgpu_needs_flush() {
+        if !global_scope.take_webgpu_needs_submit_queues() {
             return Ok(());
         }
         let client = global_scope
             .webgpu_client_id()
-            .expect("WebGPU flush requires a client id");
+            .expect("WebGPU queue submission requires a client id");
         let graphics_sender = global_scope
             .graphics_sender()
-            .expect("WebGPU flush requires a graphics sender");
+            .expect("WebGPU queue submission requires a graphics sender");
         let command = GraphicsCommand::WebGpu(WebGpuCommand::DeviceTimeline {
             client,
-            steps: DeviceTimeline::Flush,
+            steps: DeviceTimeline::SubmitQueues,
         });
         if let Err(send_error) = graphics_sender.send(command) {
-            log::error!("failed to flush WebGPU work: {send_error}");
+            log::error!("failed to submit WebGPU queues: {send_error}");
         }
         Ok(())
     })

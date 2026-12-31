@@ -377,7 +377,6 @@ impl GpuRenderBundleEncoder {
         // Step 7: Let contentsBytes be contentsSize converted to bytes.
         let contents_bytes = contents.len();
         // Step 8: Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Note: device-timeline steps 1-3 run in the graphics process.
         self.record(
             ec,
             RenderOp::SetImmediates {
@@ -396,9 +395,8 @@ impl GpuRenderBundleEncoder {
     ) -> Completion<GpuRenderBundle, Types> {
         // Step 1: Let renderBundle be a new GPURenderBundle.
         // Step 2: Issue the finish steps on the Device timeline of this.[[device]].
-        // Note: the device-timeline finish steps run in graphics
-        // handle_finish_render_bundle; the script object is traced whether or
-        // not validation succeeds.
+        // Note: the script object is traced whether or not validation
+        // succeeds.
         let bundle_id = ObjectId(self.next_object.get());
         self.next_object.set(bundle_id.0 + 1);
         let handle = with_global_scope(ec, |global_scope, _ec| {

@@ -264,8 +264,6 @@ impl GpuTexture {
         })?;
         let label = descriptor.label.clone();
         // Step 4: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline steps 1-6 run in graphics
-        // handle_create_texture_view.
         log_tla_event(
             ec,
             "WebGPU",
@@ -344,8 +342,7 @@ impl GpuTexture {
     /// Content timeline steps:
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         // Step 1: Issue the subsequent steps on the device timeline.
-        // Note: only the first destroy has an effect; the device-timeline step
-        // runs in graphics handle_destroy_texture.
+        // Note: only the first destroy has an effect.
         if self.destroyed.replace(true) {
             return Ok(());
         }

@@ -73,8 +73,7 @@ impl GpuQuerySet {
     /// Content timeline steps:
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         // Step 1: Issue the subsequent steps on the device timeline.
-        // Note: the local mirror is set before the call; the device-timeline
-        // step runs in graphics handle_call.
+        // Note: the local mirror is set before the call.
         if self.destroyed.replace(true) {
             return Ok(());
         }

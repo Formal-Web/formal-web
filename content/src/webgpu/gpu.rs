@@ -72,7 +72,6 @@ impl Gpu {
         options: AdapterOptions,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
-        // Note: These are the initial Content timeline steps of GPU.requestAdapter; the Device timeline steps run in graphics handle_request_adapter and the resolution Content timeline steps run in resolve_request_adapter.
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
@@ -139,7 +138,6 @@ impl Gpu {
         };
         let adapter_id = *adapter_id;
         let gpu = Gpu::from_shared(client, Rc::clone(next_object), Rc::clone(next_request));
-        // Note: These are the "Content timeline steps" issued by step 4 (Device timeline) of GPU.requestAdapter; the initial content timeline steps ran in request_adapter.
         // Step 1: If adapter is not null:
         let value = if let Some(reply) = adapter {
             // Step 1.1: Resolve promise with a new GPUAdapter encapsulating adapter.

@@ -221,7 +221,6 @@ impl GpuDevice {
     /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-destroy>
     /// Content timeline steps:
     pub(crate) fn destroy(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
-        // Note: These are the Content timeline steps of GPUDevice.destroy; the Device timeline step runs in graphics handle_destroy_device.
         // Step 1: unmap() all GPUBuffers from this device.
         let buffers = self.buffers.take_all(ec);
         for buffer in buffers {
@@ -341,8 +340,6 @@ impl GpuDevice {
             descriptor.label.clone(),
         );
         // Step 2: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline steps 1-2 run in graphics
-        // handle_create_shader_module.
         log_tla_event(
             ec,
             "WebGPU",
@@ -388,8 +385,6 @@ impl GpuDevice {
             descriptor.label.clone(),
         );
         // Step 2: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline steps 1-4 run in graphics
-        // handle_create_compute_pipeline.
         log_tla_event(
             ec,
             "WebGPU",
@@ -422,7 +417,6 @@ impl GpuDevice {
         descriptor: ComputePipelineDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
-        // Note: These are the Content timeline steps of GPUDevice.createComputePipelineAsync; the Device timeline initialization steps run in graphics handle_create_compute_pipeline_async and the later Content timeline steps run in resolve_create_compute_pipeline.
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
@@ -480,7 +474,6 @@ impl GpuDevice {
         })?;
         let group = GpuBindGroup::with_label(handle, descriptor.label.clone());
         // Step 2: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline steps 1-6 run in graphics handle_create_bind_group.
         log_tla_event(
             ec,
             "WebGPU",
@@ -546,7 +539,6 @@ impl GpuDevice {
             self.features,
         );
         // Step 14: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline steps 1-3 run in graphics handle_create_texture.
         log_tla_event(
             ec,
             "WebGPU",
@@ -582,9 +574,6 @@ impl GpuDevice {
         // Step 1: Let s be ! create a new WebGPU object(this, GPUSampler, descriptor).
         // Step 2: Issue the initialization steps on the Device timeline of this.
         // Step 3: Return s.
-        // Note: the device-timeline validation and sampler slots (steps 1-4)
-        // run in graphics handle_create_sampler; GpuSampler::create allocates the
-        // object and sends the call.
         GpuSampler::create(self.client, self.device, &self.next_object, descriptor, ec)
     }
 
@@ -609,8 +598,6 @@ impl GpuDevice {
         let label = descriptor.label.clone();
         let layout = GpuBindGroupLayout::with_label(handle, label);
         // Step 3: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline steps 1-5 run in graphics
-        // handle_create_bind_group_layout.
         log_tla_event(
             ec,
             "WebGPU",
@@ -651,8 +638,6 @@ impl GpuDevice {
         let label = descriptor.label.clone();
         let layout = GpuPipelineLayout::new(handle, label);
         // Step 2: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline steps 1-7 run in graphics
-        // handle_create_pipeline_layout.
         log_tla_event(
             ec,
             "WebGPU",
@@ -702,8 +687,6 @@ impl GpuDevice {
             label,
         );
         // Step 4: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline steps 1-9 run in graphics
-        // handle_create_render_pipeline.
         log_tla_event(
             ec,
             "WebGPU",
@@ -748,8 +731,6 @@ impl GpuDevice {
         let encoder_id = next_object_id(&self.next_object);
         let label = descriptor.label.clone();
         // Step 4: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline step 1 runs in graphics
-        // handle_create_render_bundle_encoder.
         send_call(
             ec,
             self.client,
@@ -799,7 +780,6 @@ impl GpuDevice {
         descriptor: RenderPipelineDescriptor,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
-        // Note: These are the Content timeline steps of GPUDevice.createRenderPipelineAsync; the Device timeline initialization steps run in graphics handle_create_render_pipeline_async and the later Content timeline steps run in resolve_create_render_pipeline.
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
@@ -863,8 +843,6 @@ impl GpuDevice {
             label,
         );
         // Step 2: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline step 1 (device not lost) runs in graphics
-        // handle_create_command_encoder.
         send_call(
             ec,
             self.client,
@@ -885,8 +863,6 @@ impl GpuDevice {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1: Issue the subsequent steps on the Device timeline of this.
-        // Note: device-timeline steps 1-3 run in graphics
-        // handle_push_error_scope.
         let filter_name = match filter {
             ErrorFilter::Validation => "validation",
             ErrorFilter::OutOfMemory => "out-of-memory",
@@ -918,7 +894,6 @@ impl GpuDevice {
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
-        // Note: These are the Content timeline steps of GPUDevice.popErrorScope; the Device timeline check steps run in graphics handle_pop_error_scope and the later Content timeline steps run in resolve_pop_error_scope.
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
@@ -973,7 +948,6 @@ impl GpuDevice {
         let client = global_scope
             .webgpu_client_id()
             .expect("WebGPU popErrorScope reply requires a client id");
-        // Note: These are the content timeline steps issued by Device timeline step 5 (and the lost / empty-stack short-circuit content timeline steps) of GPUDevice.popErrorScope.
         let outcome = match &result {
             ErrorScopeResult::OperationError => "rejected",
             ErrorScopeResult::Error(_) => "resolved",
@@ -1098,7 +1072,6 @@ impl GpuDevice {
         error: GpuErrorData,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Note: These are the content timeline steps issued by step 1.1 (Device timeline) of dispatch error.
         // When a GPUError is generated that is not observed by any GPU error scope, the user agent may fire an event named uncapturederror at a GPUDevice using GPUUncapturedErrorEvent.
         let kind = match error.kind {
             GpuErrorKind::Validation => "validation",

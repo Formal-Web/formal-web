@@ -131,7 +131,6 @@ impl GpuCommandEncoder {
         // Step 1: Let pass be a new GPUComputePassEncoder object.
         // Step 2: Issue the initialization steps on the Device timeline of this.
         // Step 3: Return pass.
-        // Note: device-timeline steps 1-4 run in graphics handle_command_encoder_action.
         let pass = self.next_pass_id();
         let client = self.client;
         let label = descriptor.label;
@@ -173,8 +172,6 @@ impl GpuCommandEncoder {
         }
         // Step 2: Let pass be a new GPURenderPassEncoder object.
         // Step 3: Issue the initialization steps on the Device timeline of this.
-        // Note: the attachment, depth/stencil, layout, timestamp and draw-count
-        // device-timeline steps run in graphics handle_command_encoder_action.
         let pass = self.next_pass_id();
         let client = self.client;
         let label = descriptor.data.label.clone();
@@ -399,9 +396,6 @@ impl GpuCommandEncoder {
         // Step 1: Let commandBuffer be a new GPUCommandBuffer.
         // Step 2: Issue the finish steps on the Device timeline of this.[[device]].
         // Step 3: Return commandBuffer.
-        // Note: the device-timeline finish steps run in graphics
-        // handle_finish; the script object is traced whether or not validation
-        // succeeds.
         let command_buffer_id = ObjectId(self.next_object.get());
         self.next_object.set(command_buffer_id.0 + 1);
         let handle = with_global_scope(ec, |global_scope, _ec| {
@@ -601,8 +595,6 @@ impl GpuComputePassEncoder {
         // Step 7: Let contentsBytes be contentsSize converted to bytes.
         let contents_bytes = contents.len();
         // Step 8: Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Note: device-timeline steps 1-3 run in the graphics process when the
-        // encoder finishes.
         self.send_op(
             ComputeOp::SetImmediates {
                 offset: range_offset,
@@ -695,8 +687,6 @@ impl GpuComputePassEncoder {
     /// Content timeline steps:
     pub(crate) fn end(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Note: device-timeline steps 1-8 run in graphics
-        // handle_command_encoder_action.
         self.send_action(CommandEncoderAction::EndComputePass { pass: self.pass }, ec)
     }
 }
@@ -845,8 +835,6 @@ impl GpuRenderPassEncoder {
         // Step 7: Let contentsBytes be contentsSize converted to bytes.
         let contents_bytes = contents.len();
         // Step 8: Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Note: device-timeline steps 1-3 run in the graphics process when the
-        // encoder finishes.
         self.send_op(
             RenderOp::SetImmediates {
                 offset: range_offset,
@@ -1166,8 +1154,6 @@ impl GpuRenderPassEncoder {
     /// Content timeline steps:
     pub(crate) fn end(&self, ec: &mut dyn ExecutionContext<Types>) -> Completion<(), Types> {
         // Step 1: Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Note: device-timeline steps 1-9 run in graphics
-        // handle_command_encoder_action.
         self.send_action(CommandEncoderAction::EndRenderPass { pass: self.pass }, ec)
     }
 }

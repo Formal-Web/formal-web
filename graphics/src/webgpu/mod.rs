@@ -15,7 +15,6 @@ use buffer::{
     handle_write_buffer,
 };
 use encoder::{
-    collect_command_buffer_resources, collect_render_bundle_resources,
     handle_command_encoder_action, handle_create_command_encoder,
     handle_create_render_bundle_encoder, handle_finish, handle_finish_render_bundle,
     handle_render_bundle_encoder_action, resource_use_is_available,
@@ -52,8 +51,8 @@ use usage::{Subresource, Usage, UsageScope};
 use verification::TraceSender;
 use wgpu::naga;
 use wgpu::{
-    Backends, ExternalTexture, Features, Instance, InstanceDescriptor, InstanceFlags, PollType,
-    RequestAdapterOptions, TextureAspect, TextureDimension, TextureFormat, TextureUsages,
+    Backends, ExternalTexture, Features, Instance, InstanceDescriptor, InstanceFlags, MapMode,
+    PollType, RequestAdapterOptions, TextureAspect, TextureDimension, TextureFormat, TextureUsages,
     TextureViewDimension,
 };
 use wgpu_types::{
@@ -921,6 +920,38 @@ struct BackendErrorScope {
     errors: Vec<GpuErrorData>,
 }
 
+enum PendingQueueStep {
+    Submit(wgpu::CommandBuffer),
+    WriteBuffer {
+        buffer: wgpu::Buffer,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    WriteTexture {
+        texture: wgpu::Texture,
+        mip_level: u32,
+        origin: wgpu::Origin3d,
+        aspect: wgpu::TextureAspect,
+        layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+        data: Vec<u8>,
+    },
+    Unmap {
+        buffer: wgpu::Buffer,
+    },
+    Map {
+        buffer: wgpu::Buffer,
+        buffer_id: ObjectId,
+        request: RequestId,
+        mode_flags: u32,
+        offset: u64,
+        size: u64,
+    },
+    WorkDone {
+        request: RequestId,
+    },
+}
+
 struct DeviceState {
     /// The backend device object id.
     device_id: ObjectId,
@@ -936,8 +967,8 @@ struct DeviceState {
     internal_features: Features,
     /// The adapter's downlevel capabilities.
     downlevel_flags: DownlevelFlags,
-    /// The command buffers held until flush.
-    held: Vec<wgpu::CommandBuffer>,
+    /// Queue-timeline steps accumulated for the next SubmitQueues batch.
+    pending_queue_steps: Vec<PendingQueueStep>,
     /// The pending timeline-event listeners keyed by event request id, in
     /// registration order.
     timeline_listeners: Vec<(RequestId, TimelineEventSteps)>,
@@ -958,7 +989,7 @@ struct DeviceState {
 
 impl Drop for DeviceState {
     fn drop(&mut self) {
-        self.held.clear();
+        self.pending_queue_steps.clear();
     }
 }
 
@@ -1186,31 +1217,6 @@ fn handle_incoming(
                 error!("[webgpu] device timeline steps for unregistered client {client:?}");
                 return;
             };
-            let finish_resources = match &steps {
-                DeviceTimeline::CommandEncoderFinishSteps { encoder, .. } => {
-                    match content_timeline.objects.get(encoder) {
-                        Some(Resource::CommandEncoder(encoder)) => {
-                            Some(collect_command_buffer_resources(
-                                &content_timeline.objects,
-                                &encoder.operations,
-                            ))
-                        }
-                        _ => None,
-                    }
-                }
-                DeviceTimeline::FinishRenderBundleFinishSteps { encoder, .. } => {
-                    match content_timeline.objects.get(encoder) {
-                        Some(Resource::RenderBundleEncoder(encoder)) => {
-                            Some(collect_render_bundle_resources(
-                                &content_timeline.objects,
-                                &encoder.operations,
-                            ))
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
             let mapped_at_creation_buffer = match &steps {
                 DeviceTimeline::CreateBufferInitialisationSteps {
                     buffer, descriptor, ..
@@ -1223,29 +1229,8 @@ fn handle_incoming(
                 } => Some((*buffer, *request)),
                 _ => None,
             };
-            let mut traced = content_timeline.trace_sender.as_ref().and_then(|_| {
-                trace::traced_operation(&steps, |queue| {
-                    match content_timeline.objects.get(&queue) {
-                        Some(Resource::Queue { device }) => Some(*device),
-                        _ => None,
-                    }
-                })
-            });
-            if let (Some(operation), Some(resources)) = (traced.as_mut(), finish_resources.as_ref())
-            {
-                operation.set_dependencies(
-                    resources
-                        .uses
-                        .iter()
-                        .map(|resource| resource.object_id())
-                        .collect(),
-                );
-            }
             content_timeline.dispatch_all_errors();
             content_timeline.error_generated.set(false);
-            content_timeline
-                .current_operation_device
-                .set(traced.as_ref().map(trace::TracedOperation::device));
             handle_call(
                 instance,
                 event_tx,
@@ -1258,16 +1243,6 @@ fn handle_incoming(
             content_timeline.dispatch_all_errors();
             content_timeline.current_operation_device.set(None);
             flush_pending_releases(content_timeline);
-            if let Some(sender) = &content_timeline.trace_sender
-                && let Some(operation) = traced
-            {
-                trace::log_operation(
-                    sender,
-                    content_timeline.client,
-                    operation,
-                    content_timeline.error_generated.get(),
-                );
-            }
             if let Some(buffer) = mapped_at_creation_buffer
                 && matches!(
                     content_timeline.objects.get(&buffer),
@@ -1442,7 +1417,6 @@ impl ContentTimeline {
         force_fallback_adapter: bool,
         result: Option<wgpu::Adapter>,
     ) {
-        // Note: This is the asynchronous continuation of the Device timeline of GPU.requestAdapter (step 3's adapter selection runs on the future pool); it is not a Queue timeline step.
         // Step 3: Set adapter to either:
         // Step 4: Issue the resolution steps on contentTimeline.
         let Some(adapter) = result else {
@@ -1519,7 +1493,6 @@ impl ContentTimeline {
         downlevel_flags: DownlevelFlags,
         result: Result<Box<(wgpu::Device, wgpu::Queue)>, String>,
     ) {
-        // Note: This is the asynchronous continuation of Device timeline step 3.4 of GPUAdapter.requestDevice (wgpu device creation runs on the future pool); it is not a Queue timeline step. The content timeline steps run in content from the issued steps.
         // Step 3.4: Let device be the result of creating a new device from adapter with descriptor.
         // Step 3.5: Set adapter.[[adapter]].[[state]] to
         let outcome = if result.is_ok() {
@@ -1590,7 +1563,6 @@ impl ContentTimeline {
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
     /// Device timeline steps:
     fn handle_work_done_complete(&self, device: ObjectId, event: RequestId) {
-        // Note: This is the queue timeline completion that Device timeline step 1 waits on; step 2's subsequent content timeline steps run in content from the issued steps.
         // Step 1: Let event occur upon the completion of all currently-enqueued operations.
         // Step 2: Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
         let Some(state) = device_state(self, device) else {
@@ -1622,7 +1594,6 @@ impl ContentTimeline {
         event: RequestId,
         messages: Vec<CompilationMessageData>,
     ) {
-        // Note: This is the shader module creation completion that Device timeline step 1 waits on; it is not a Queue timeline step, and step 2's subsequent content timeline steps run in content from the issued steps.
         // Step 1: Let event occur upon the (successful or unsuccessful) completion of shader module creation for this.
         // Step 2: Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
         let Some(state) = device_state(self, device) else {
@@ -1839,10 +1810,10 @@ fn handle_call(
                 );
             }
         }
-        DeviceTimeline::Flush => flush_all_devices(client),
-        DeviceTimeline::FlushQueue { queue } => {
+        DeviceTimeline::SubmitQueues => submit_all_queues(client, event_tx),
+        DeviceTimeline::SubmitQueuesForQueue { queue } => {
             if let Some(state) = queue_device(client, queue) {
-                flush_device(client, &state);
+                submit_queues(client, &state, event_tx);
             }
         }
         DeviceTimeline::CreateTextureInitialisationSteps {
@@ -1974,10 +1945,8 @@ fn handle_request_adapter(
     adapter_id: ObjectId,
     options: AdapterOptions,
 ) {
-    // Note: This runs the Device timeline initialization steps of GPU.requestAdapter. Step 3's adapter selection runs asynchronously on the FuturePool but stays on the Device timeline; its continuation is handle_adapter_ready.
     // Step 1.1: options.featureLevel must be a feature level string.
     // Step 1.2: Let adapter be null, issue the resolution steps on contentTimeline, and return.
-    // Note: the resolution steps run in content when it receives this empty Adapter reply.
     if options.feature_level.is_none() {
         client.queue_content_timeline_steps(ContentTimelineSteps::Adapter {
             request,
@@ -2008,7 +1977,6 @@ fn handle_request_adapter(
     let event_tx = event_tx.clone();
     future_pool.spawn(move || {
         // Step 3: Set adapter to either: A new adapter object chosen according to the rules in § 4.2.2 Adapter Selection and the criteria in options, adhering to § 4.2.1 Adapter Capability Guarantees, with the capabilities determined in an implementation-defined way by the user agent. null, if the user agent is unable to return an adapter, or makes an implementation-defined choice not to return an adapter.
-        // Note: This future still runs on the Device timeline; step 4 is issued from handle_adapter_ready when this call returns.
         let adapter = pollster::block_on(instance.request_adapter(&adapter_options)).ok();
         if let Err(send_error) = event_tx.send(BackendEvent::AdapterReady {
             client: client_id,
@@ -2037,7 +2005,6 @@ fn handle_request_device(
     required_features: Features,
     required_limits: Vec<(String, u64)>,
 ) {
-    // Note: This runs the Device timeline initialization steps (steps 1-3) of GPUAdapter.requestDevice. Step 3.4's wgpu device creation runs asynchronously on the FuturePool but stays on the Device timeline; its continuation is handle_device_ready.
     let Some(Resource::Adapter(adapter_resource)) = client.objects.get(&adapter_id) else {
         client.queue_content_timeline_steps(ContentTimelineSteps::Device {
             request,
@@ -2173,7 +2140,6 @@ fn handle_request_device(
     let event_tx = event_tx.clone();
     future_pool.spawn(move || {
         // Step 3.4: Let device be the result of creating a new device from adapter with descriptor.
-        // Note: This future still runs on the Device timeline; step 3.5 and the content timeline steps run in handle_device_ready when this call returns.
         let device_descriptor = wgpu::DeviceDescriptor {
             label: Some(label.as_str()),
             required_features: internal_features,
@@ -2250,7 +2216,7 @@ fn create_device_state(
         webgpu_features,
         internal_features,
         downlevel_flags,
-        held: Vec::new(),
+        pending_queue_steps: Vec::new(),
         timeline_listeners: Vec::new(),
         error_scopes: Vec::new(),
         uncaptured_errors_rx,
@@ -2274,6 +2240,20 @@ fn trace_event(client: &ContentTimeline, event: &str, args: Vec<String>) {
         args.push(trace::client_id(client.client));
         trace::log_event(sender, event, args);
     }
+}
+
+/// Runs one Device timeline operation with wgpu errors attributed to
+/// `device_id`, then reports whether the operation generated a `GPUError`.
+fn run_device_operation(
+    client: &mut ContentTimeline,
+    device_id: ObjectId,
+    operation: impl FnOnce(&mut ContentTimeline),
+) -> bool {
+    client.current_operation_device.set(Some(device_id));
+    operation(client);
+    client.dispatch_all_errors();
+    client.current_operation_device.set(None);
+    client.error_generated.get()
 }
 
 fn next_usage_scope_id(client: &mut ContentTimeline) -> String {
@@ -2352,177 +2332,192 @@ fn handle_create_texture(
     descriptor: TextureDescriptor<String, Vec<TextureFormat>>,
     canvas: Option<(CanvasId, CanvasAlphaMode)>,
 ) {
-    let Some(state) = device_state(client, device_id) else {
-        client.objects.insert(texture_id, Resource::Invalid);
-        return;
-    };
-    let (device, limits, features, lost) = {
-        let state = state.borrow();
-        (
-            state.device.clone(),
-            state.webgpu_limits.clone(),
-            state.webgpu_features,
-            state.lost,
-        )
-    };
-    let usage_bits = descriptor.usage.bits();
-    let usage = descriptor.usage;
-    let size = descriptor.size;
-    let dimension = descriptor.dimension;
-    let format = descriptor.format;
-    let format_features = format.guaranteed_format_features(features);
-    let allowed_usages = format_features.allowed_usages;
-    let invalid_usage_bits = usage_bits == 0 || usage_bits & !0x3f != 0;
-    let mut validation_message = if lost {
-        Some(String::from("device is lost"))
-    } else if invalid_usage_bits {
-        Some(String::from("texture usage is invalid"))
-    } else if !allowed_usages.contains(usage) {
-        Some(String::from("texture usage is not supported by the format"))
-    } else if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
-        Some(String::from("texture size must be greater than zero"))
-    } else if descriptor.mip_level_count == 0 {
-        Some(String::from(
-            "texture mipLevelCount must be greater than zero",
-        ))
-    } else if descriptor.sample_count != 1 && descriptor.sample_count != 4 {
-        Some(String::from("texture sampleCount must be 1 or 4"))
-    } else {
-        match dimension {
-            wgpu::TextureDimension::D1 => {
-                if size.width > limits.max_texture_dimension_1d
-                    || size.height != 1
-                    || size.depth_or_array_layers != 1
-                    || descriptor.sample_count != 1
-                    || format.is_compressed()
-                    || format.is_depth_stencil_format()
-                {
-                    Some(String::from("1d texture descriptor is invalid"))
-                } else {
-                    None
+    let errored = run_device_operation(client, device_id, |client| {
+        let Some(state) = device_state(client, device_id) else {
+            client.objects.insert(texture_id, Resource::Invalid);
+            return;
+        };
+        let (device, limits, features, lost) = {
+            let state = state.borrow();
+            (
+                state.device.clone(),
+                state.webgpu_limits.clone(),
+                state.webgpu_features,
+                state.lost,
+            )
+        };
+        let usage_bits = descriptor.usage.bits();
+        let usage = descriptor.usage;
+        let size = descriptor.size;
+        let dimension = descriptor.dimension;
+        let format = descriptor.format;
+        let format_features = format.guaranteed_format_features(features);
+        let allowed_usages = format_features.allowed_usages;
+        let invalid_usage_bits = usage_bits == 0 || usage_bits & !0x3f != 0;
+        let mut validation_message = if lost {
+            Some(String::from("device is lost"))
+        } else if invalid_usage_bits {
+            Some(String::from("texture usage is invalid"))
+        } else if !allowed_usages.contains(usage) {
+            Some(String::from("texture usage is not supported by the format"))
+        } else if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
+            Some(String::from("texture size must be greater than zero"))
+        } else if descriptor.mip_level_count == 0 {
+            Some(String::from(
+                "texture mipLevelCount must be greater than zero",
+            ))
+        } else if descriptor.sample_count != 1 && descriptor.sample_count != 4 {
+            Some(String::from("texture sampleCount must be 1 or 4"))
+        } else {
+            match dimension {
+                wgpu::TextureDimension::D1 => {
+                    if size.width > limits.max_texture_dimension_1d
+                        || size.height != 1
+                        || size.depth_or_array_layers != 1
+                        || descriptor.sample_count != 1
+                        || format.is_compressed()
+                        || format.is_depth_stencil_format()
+                    {
+                        Some(String::from("1d texture descriptor is invalid"))
+                    } else {
+                        None
+                    }
                 }
-            }
-            wgpu::TextureDimension::D2 => {
-                if size.width > limits.max_texture_dimension_2d
-                    || size.height > limits.max_texture_dimension_2d
-                    || size.depth_or_array_layers > limits.max_texture_array_layers
-                {
-                    Some(String::from("texture size exceeds device limits"))
-                } else {
-                    None
+                wgpu::TextureDimension::D2 => {
+                    if size.width > limits.max_texture_dimension_2d
+                        || size.height > limits.max_texture_dimension_2d
+                        || size.depth_or_array_layers > limits.max_texture_array_layers
+                    {
+                        Some(String::from("texture size exceeds device limits"))
+                    } else {
+                        None
+                    }
                 }
-            }
-            wgpu::TextureDimension::D3 => {
-                if size.width > limits.max_texture_dimension_3d
-                    || size.height > limits.max_texture_dimension_3d
-                    || size.depth_or_array_layers > limits.max_texture_dimension_3d
-                    || descriptor.sample_count != 1
-                {
-                    Some(String::from("3d texture descriptor is invalid"))
-                } else {
-                    None
+                wgpu::TextureDimension::D3 => {
+                    if size.width > limits.max_texture_dimension_3d
+                        || size.height > limits.max_texture_dimension_3d
+                        || size.depth_or_array_layers > limits.max_texture_dimension_3d
+                        || descriptor.sample_count != 1
+                    {
+                        Some(String::from("3d texture descriptor is invalid"))
+                    } else {
+                        None
+                    }
                 }
-            }
-        }
-    };
-    if validation_message.is_none()
-        && descriptor.sample_count > 1
-        && (descriptor.mip_level_count != 1
-            || size.depth_or_array_layers != 1
-            || usage.contains(wgpu::TextureUsages::STORAGE_BINDING)
-            || !usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-            || !format_features.flags.sample_count_supported(4))
-    {
-        validation_message = Some(String::from("multisampled texture descriptor is invalid"));
-    }
-    if validation_message.is_none() {
-        let max_mip_dimension = match dimension {
-            wgpu::TextureDimension::D1 => 1,
-            wgpu::TextureDimension::D2 => size.width.max(size.height),
-            wgpu::TextureDimension::D3 => {
-                size.width.max(size.height).max(size.depth_or_array_layers)
             }
         };
-        let max_mip_levels = u32::BITS - max_mip_dimension.leading_zeros();
-        if descriptor.mip_level_count > max_mip_levels {
-            validation_message = Some(String::from("texture mipLevelCount exceeds maximum"));
+        if validation_message.is_none()
+            && descriptor.sample_count > 1
+            && (descriptor.mip_level_count != 1
+                || size.depth_or_array_layers != 1
+                || usage.contains(wgpu::TextureUsages::STORAGE_BINDING)
+                || !usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                || !format_features.flags.sample_count_supported(4))
+        {
+            validation_message = Some(String::from("multisampled texture descriptor is invalid"));
         }
-    }
-    if validation_message.is_none() && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
-        if dimension == wgpu::TextureDimension::D1 {
-            validation_message = Some(String::from("1d texture cannot be a render attachment"));
-        } else if !allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
-            validation_message = Some(String::from("texture format is not renderable"));
-        }
-    }
-    if validation_message.is_none()
-        && usage.contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
-        && (usage
-            != wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
-            || !descriptor.view_formats.is_empty()
-            || dimension != wgpu::TextureDimension::D2
-            || descriptor.mip_level_count != 1
-            || size.depth_or_array_layers != 1)
-    {
-        validation_message = Some(String::from(
-            "TRANSIENT_ATTACHMENT texture descriptor is invalid",
-        ));
-    }
-    if validation_message.is_none() && format.is_compressed() {
-        let (block_width, block_height) = format.block_dimensions();
-        if !size.width.is_multiple_of(block_width) || !size.height.is_multiple_of(block_height) {
-            validation_message = Some(String::from("compressed texture size is not block aligned"));
-        }
-    }
-    if validation_message.is_none() {
-        for view_format in &descriptor.view_formats {
-            let compatible = *view_format == format
-                || view_format.remove_srgb_suffix() == format.remove_srgb_suffix();
-            if !compatible {
-                validation_message = Some(String::from(
-                    "texture view format is not compatible with the format",
-                ));
-                break;
+        if validation_message.is_none() {
+            let max_mip_dimension = match dimension {
+                wgpu::TextureDimension::D1 => 1,
+                wgpu::TextureDimension::D2 => size.width.max(size.height),
+                wgpu::TextureDimension::D3 => {
+                    size.width.max(size.height).max(size.depth_or_array_layers)
+                }
+            };
+            let max_mip_levels = u32::BITS - max_mip_dimension.leading_zeros();
+            if descriptor.mip_level_count > max_mip_levels {
+                validation_message = Some(String::from("texture mipLevelCount exceeds maximum"));
             }
         }
-    }
-    // Step 1: If any of the following conditions are unsatisfied generate a validation error, invalidate t and return.
-    // Step 2: Set t.[[viewFormats]] to descriptor.viewFormats.
-    // Step 3: Create a device allocation for t where each block has an equivalent texel representation to a block with a bit representation of zero. If the allocation fails without side-effects, generate an out-of-memory error, invalidate t, and return.
-    // Note: this handler validates GPUTextureDescriptor; the allocation is
-    // created by wgpu.
-    if let Some(message) = validation_message {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message,
-            },
+        if validation_message.is_none() && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+            if dimension == wgpu::TextureDimension::D1 {
+                validation_message = Some(String::from("1d texture cannot be a render attachment"));
+            } else if !allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+                validation_message = Some(String::from("texture format is not renderable"));
+            }
+        }
+        if validation_message.is_none()
+            && usage.contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
+            && (usage
+                != wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
+                || !descriptor.view_formats.is_empty()
+                || dimension != wgpu::TextureDimension::D2
+                || descriptor.mip_level_count != 1
+                || size.depth_or_array_layers != 1)
+        {
+            validation_message = Some(String::from(
+                "TRANSIENT_ATTACHMENT texture descriptor is invalid",
+            ));
+        }
+        if validation_message.is_none() && format.is_compressed() {
+            let (block_width, block_height) = format.block_dimensions();
+            if !size.width.is_multiple_of(block_width) || !size.height.is_multiple_of(block_height)
+            {
+                validation_message =
+                    Some(String::from("compressed texture size is not block aligned"));
+            }
+        }
+        if validation_message.is_none() {
+            for view_format in &descriptor.view_formats {
+                let compatible = *view_format == format
+                    || view_format.remove_srgb_suffix() == format.remove_srgb_suffix();
+                if !compatible {
+                    validation_message = Some(String::from(
+                        "texture view format is not compatible with the format",
+                    ));
+                    break;
+                }
+            }
+        }
+        // Step 1: If any of the following conditions are unsatisfied generate a validation error, invalidate t and return.
+        // Step 2: Set t.[[viewFormats]] to descriptor.viewFormats.
+        // Step 3: Create a device allocation for t where each block has an equivalent texel representation to a block with a bit representation of zero. If the allocation fails without side-effects, generate an out-of-memory error, invalidate t, and return.
+        // Note: this handler validates GPUTextureDescriptor; the allocation is
+        // created by wgpu.
+        if let Some(message) = validation_message {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message,
+                },
+            );
+            client.objects.insert(texture_id, Resource::Invalid);
+            return;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(descriptor.label.as_str()),
+            size,
+            mip_level_count: descriptor.mip_level_count,
+            sample_count: descriptor.sample_count,
+            dimension,
+            format,
+            usage,
+            view_formats: &descriptor.view_formats,
+        });
+        client.objects.insert(
+            texture_id,
+            Resource::Texture(TextureResource {
+                device: device_id,
+                texture,
+                descriptor,
+                destroyed: false,
+                canvas,
+            }),
         );
-        client.objects.insert(texture_id, Resource::Invalid);
-        return;
-    }
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(descriptor.label.as_str()),
-        size,
-        mip_level_count: descriptor.mip_level_count,
-        sample_count: descriptor.sample_count,
-        dimension,
-        format,
-        usage,
-        view_formats: &descriptor.view_formats,
     });
-    client.objects.insert(
-        texture_id,
-        Resource::Texture(TextureResource {
-            device: device_id,
-            texture,
-            descriptor,
-            destroyed: false,
-            canvas,
-        }),
+    trace_event(
+        client,
+        "Create",
+        vec![
+            trace::trace_id(client.client, texture_id),
+            trace::trace_id(client.client, device_id),
+            String::from(if errored { "errored" } else { "ok" }),
+            String::from("texture"),
+        ],
     );
 }
 
@@ -2560,134 +2555,147 @@ fn handle_create_texture_view(
     descriptor: TextureViewDescriptor<String>,
     swizzle: String,
 ) {
-    let Some(state) = device_state(client, device_id) else {
-        client.objects.insert(view_id, Resource::Invalid);
-        return;
-    };
-    let view_resource = {
-        let Some(Resource::Texture(texture)) = client.objects.get(&texture_id) else {
-            dispatch_one_error(
-                client,
-                device_id,
-                &state,
-                GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message: String::from("texture view texture is invalid"),
-                },
-            );
+    let errored = run_device_operation(client, device_id, |client| {
+        let Some(state) = device_state(client, device_id) else {
             client.objects.insert(view_id, Resource::Invalid);
             return;
         };
-        if texture.device != device_id {
-            dispatch_one_error(
-                client,
-                device_id,
-                &state,
-                GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message: String::from("texture view texture belongs to another device"),
-                },
-            );
-            client.objects.insert(view_id, Resource::Invalid);
-            return;
-        }
-        let default_dimension = match texture.descriptor.dimension {
-            TextureDimension::D1 => TextureViewDimension::D1,
-            TextureDimension::D2 => {
-                if texture.descriptor.size.depth_or_array_layers > 1 {
-                    TextureViewDimension::D2Array
-                } else {
-                    TextureViewDimension::D2
-                }
+        let view_resource = {
+            let Some(Resource::Texture(texture)) = client.objects.get(&texture_id) else {
+                dispatch_one_error(
+                    client,
+                    device_id,
+                    &state,
+                    GpuErrorData {
+                        kind: GpuErrorKind::Validation,
+                        message: String::from("texture view texture is invalid"),
+                    },
+                );
+                client.objects.insert(view_id, Resource::Invalid);
+                return;
+            };
+            if texture.device != device_id {
+                dispatch_one_error(
+                    client,
+                    device_id,
+                    &state,
+                    GpuErrorData {
+                        kind: GpuErrorKind::Validation,
+                        message: String::from("texture view texture belongs to another device"),
+                    },
+                );
+                client.objects.insert(view_id, Resource::Invalid);
+                return;
             }
-            TextureDimension::D3 => TextureViewDimension::D3,
-        };
-        // Step 1: Set descriptor to the result of resolving GPUTextureViewDescriptor defaults for this with descriptor.
-        // Step 2: If any of the following conditions are unsatisfied generate a validation error, invalidate view and return.
-        // Note: this handler resolves format, dimension, usage and mipLevelCount
-        // and checks the swizzle feature and usage subset; the remaining step 2
-        // checks (aspect, format/viewFormats, dimension/array-layer rules) are
-        // left to wgpu's texture-view validation.
-        if swizzle != "rgba" {
-            dispatch_one_error(
-                client,
-                device_id,
-                &state,
-                GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message: String::from("texture-component-swizzle feature is not enabled"),
-                },
-            );
-            client.objects.insert(view_id, Resource::Invalid);
-            return;
-        }
-        let format = descriptor.format.unwrap_or(texture.descriptor.format);
-        let dimension = descriptor.dimension.unwrap_or(default_dimension);
-        let usage = match descriptor.usage {
-            Some(usage) if !usage.is_empty() => {
-                if !texture.descriptor.usage.contains(usage)
-                    || (texture
-                        .descriptor
-                        .usage
-                        .contains(TextureUsages::TRANSIENT_ATTACHMENT)
-                        && usage != texture.descriptor.usage)
-                {
-                    dispatch_one_error(
-                        client,
-                        device_id,
-                        &state,
-                        GpuErrorData {
-                            kind: GpuErrorKind::Validation,
-                            message: String::from("texture view usage is invalid"),
-                        },
-                    );
-                    client.objects.insert(view_id, Resource::Invalid);
-                    return;
+            let default_dimension = match texture.descriptor.dimension {
+                TextureDimension::D1 => TextureViewDimension::D1,
+                TextureDimension::D2 => {
+                    if texture.descriptor.size.depth_or_array_layers > 1 {
+                        TextureViewDimension::D2Array
+                    } else {
+                        TextureViewDimension::D2
+                    }
                 }
-                usage
+                TextureDimension::D3 => TextureViewDimension::D3,
+            };
+            // Step 1: Set descriptor to the result of resolving GPUTextureViewDescriptor defaults for this with descriptor.
+            // Step 2: If any of the following conditions are unsatisfied generate a validation error, invalidate view and return.
+            // Note: this handler resolves format, dimension, usage and mipLevelCount
+            // and checks the swizzle feature and usage subset; the remaining step 2
+            // checks (aspect, format/viewFormats, dimension/array-layer rules) are
+            // left to wgpu's texture-view validation.
+            if swizzle != "rgba" {
+                dispatch_one_error(
+                    client,
+                    device_id,
+                    &state,
+                    GpuErrorData {
+                        kind: GpuErrorKind::Validation,
+                        message: String::from("texture-component-swizzle feature is not enabled"),
+                    },
+                );
+                client.objects.insert(view_id, Resource::Invalid);
+                return;
             }
-            _ => texture.descriptor.usage,
+            let format = descriptor.format.unwrap_or(texture.descriptor.format);
+            let dimension = descriptor.dimension.unwrap_or(default_dimension);
+            let usage = match descriptor.usage {
+                Some(usage) if !usage.is_empty() => {
+                    if !texture.descriptor.usage.contains(usage)
+                        || (texture
+                            .descriptor
+                            .usage
+                            .contains(TextureUsages::TRANSIENT_ATTACHMENT)
+                            && usage != texture.descriptor.usage)
+                    {
+                        dispatch_one_error(
+                            client,
+                            device_id,
+                            &state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("texture view usage is invalid"),
+                            },
+                        );
+                        client.objects.insert(view_id, Resource::Invalid);
+                        return;
+                    }
+                    usage
+                }
+                _ => texture.descriptor.usage,
+            };
+            let mip_level_count = descriptor.mip_level_count.unwrap_or_else(|| {
+                texture
+                    .descriptor
+                    .mip_level_count
+                    .saturating_sub(descriptor.base_mip_level)
+            });
+            // Step 3: Let view be a new GPUTextureView object.
+            // Step 4: Set view.[[texture]] to this.
+            // Step 5: Set view.[[descriptor]] to descriptor.
+            let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some(descriptor.label.as_str()),
+                format: descriptor.format,
+                dimension: descriptor.dimension,
+                usage: Some(usage),
+                aspect: descriptor.aspect,
+                base_mip_level: descriptor.base_mip_level,
+                mip_level_count: descriptor.mip_level_count,
+                base_array_layer: descriptor.base_array_layer,
+                array_layer_count: descriptor.array_layer_count,
+            });
+            // Step 6: If descriptor.usage contains RENDER_ATTACHMENT: Let renderExtent be compute render extent([this.width, this.height, this.depthOrArrayLayers], descriptor.baseMipLevel). Set view.[[renderExtent]] to renderExtent.
+            // Note: renderExtent is not stored; the view record keeps the texture
+            // width and height.
+            TextureViewResource {
+                device: device_id,
+                texture: texture_id,
+                view,
+                format,
+                aspect: descriptor.aspect,
+                dimension,
+                mip_level_count,
+                sample_count: texture.descriptor.sample_count,
+                usage,
+                width: texture.descriptor.size.width,
+                height: texture.descriptor.size.height,
+            }
         };
-        let mip_level_count = descriptor.mip_level_count.unwrap_or_else(|| {
-            texture
-                .descriptor
-                .mip_level_count
-                .saturating_sub(descriptor.base_mip_level)
-        });
-        // Step 3: Let view be a new GPUTextureView object.
-        // Step 4: Set view.[[texture]] to this.
-        // Step 5: Set view.[[descriptor]] to descriptor.
-        let view = texture.texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some(descriptor.label.as_str()),
-            format: descriptor.format,
-            dimension: descriptor.dimension,
-            usage: Some(usage),
-            aspect: descriptor.aspect,
-            base_mip_level: descriptor.base_mip_level,
-            mip_level_count: descriptor.mip_level_count,
-            base_array_layer: descriptor.base_array_layer,
-            array_layer_count: descriptor.array_layer_count,
-        });
-        // Step 6: If descriptor.usage contains RENDER_ATTACHMENT: Let renderExtent be compute render extent([this.width, this.height, this.depthOrArrayLayers], descriptor.baseMipLevel). Set view.[[renderExtent]] to renderExtent.
-        // Note: renderExtent is not stored; the view record keeps the texture
-        // width and height.
-        TextureViewResource {
-            device: device_id,
-            texture: texture_id,
-            view,
-            format,
-            aspect: descriptor.aspect,
-            dimension,
-            mip_level_count,
-            sample_count: texture.descriptor.sample_count,
-            usage,
-            width: texture.descriptor.size.width,
-            height: texture.descriptor.size.height,
-        }
-    };
-    client
-        .objects
-        .insert(view_id, Resource::TextureView(view_resource));
+        client
+            .objects
+            .insert(view_id, Resource::TextureView(view_resource));
+    });
+    trace_event(
+        client,
+        "Create",
+        vec![
+            trace::trace_id(client.client, view_id),
+            trace::trace_id(client.client, device_id),
+            String::from(if errored { "errored" } else { "ok" }),
+            String::from("textureView"),
+            trace::trace_id(client.client, texture_id),
+        ],
+    );
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpucanvascontext-configure>
@@ -2740,53 +2748,65 @@ fn handle_create_query_set(
     query_set_id: ObjectId,
     descriptor: QuerySetDescriptor<String>,
 ) {
-    let Some(state) = device_state(client, device_id) else {
-        client.objects.insert(query_set_id, Resource::Invalid);
-        return;
-    };
-    // Step 1: If any of the following requirements are unmet, generate a validation error, invalidate q and return.
-    let (lost, count_valid) = {
-        let state = state.borrow();
-        (state.lost, descriptor.count <= 4096)
-    };
-    let validation_message = if lost {
-        Some(String::from("device is lost"))
-    } else if !count_valid {
-        Some(String::from("query set count exceeds 4096"))
-    } else {
-        None
-    };
-    if let Some(message) = validation_message {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message,
-            },
-        );
-        client.objects.insert(query_set_id, Resource::Invalid);
-        return;
-    }
-    // Step 2: Create a device allocation for q where each entry in the query set is zero. If the allocation fails without side-effects, generate an out-of-memory error, invalidate q, and return.
-    // Note: this handler clamps the wgpu query count to at least 1 and leaves
-    // allocation errors to wgpu's device error handler.
-    let device = state.borrow().device.clone();
-    let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
-        label: Some(descriptor.label.as_str()),
-        ty: descriptor.ty,
-        count: descriptor.count.max(1),
-    });
-    client.objects.insert(
-        query_set_id,
-        Resource::QuerySet(QuerySetResource {
-            device: device_id,
-            query_set,
+    let errored = run_device_operation(client, device_id, |client| {
+        let Some(state) = device_state(client, device_id) else {
+            client.objects.insert(query_set_id, Resource::Invalid);
+            return;
+        };
+        // Step 1: If any of the following requirements are unmet, generate a validation error, invalidate q and return.
+        let (lost, count_valid) = {
+            let state = state.borrow();
+            (state.lost, descriptor.count <= 4096)
+        };
+        let validation_message = if lost {
+            Some(String::from("device is lost"))
+        } else if !count_valid {
+            Some(String::from("query set count exceeds 4096"))
+        } else {
+            None
+        };
+        if let Some(message) = validation_message {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message,
+                },
+            );
+            client.objects.insert(query_set_id, Resource::Invalid);
+            return;
+        }
+        // Step 2: Create a device allocation for q where each entry in the query set is zero. If the allocation fails without side-effects, generate an out-of-memory error, invalidate q, and return.
+        // Note: this handler clamps the wgpu query count to at least 1 and leaves
+        // allocation errors to wgpu's device error handler.
+        let device = state.borrow().device.clone();
+        let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some(descriptor.label.as_str()),
             ty: descriptor.ty,
-            count: descriptor.count,
-            destroyed: false,
-        }),
+            count: descriptor.count.max(1),
+        });
+        client.objects.insert(
+            query_set_id,
+            Resource::QuerySet(QuerySetResource {
+                device: device_id,
+                query_set,
+                ty: descriptor.ty,
+                count: descriptor.count,
+                destroyed: false,
+            }),
+        );
+    });
+    trace_event(
+        client,
+        "Create",
+        vec![
+            trace::trace_id(client.client, query_set_id),
+            trace::trace_id(client.client, device_id),
+            String::from(if errored { "errored" } else { "ok" }),
+            String::from("querySet"),
+        ],
     );
 }
 
@@ -2803,94 +2823,121 @@ fn handle_write_texture(
     size: wgpu::Extent3d,
     shmem_regions: &HashMap<usize, IpcSharedRegion>,
 ) {
-    let Some(state) = queue_device(client, queue_id) else {
-        return;
-    };
+    let texture_id = destination.texture;
     let device_id = match client.objects.get(&queue_id) {
         Some(Resource::Queue { device }) => *device,
         _ => return,
     };
-    flush_device(client, &state);
-    if state.borrow().lost {
-        return;
-    }
-    // Step 1: Let aligned be false.
-    // Step 2: Let dataLength be dataBytes.length.
-    // Step 3: If any of the following conditions are unsatisfied, generate a validation error and return. destination.texture.[[destroyed]] is false. validating texture buffer copy(destination, dataLayout, dataLength, size, COPY_DST, aligned) returns true.
-    // Note: this handler checks the destination object, its destroyed state and
-    // device, and the data length; the texture-buffer-copy validation of step 3
-    // is left to wgpu::Queue::write_texture.
-    let Some(Resource::Texture(texture)) = client.objects.get(&destination.texture) else {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("writeTexture destination is invalid"),
-            },
-        );
-        return;
-    };
-    if texture.destroyed || texture.device != device_id {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("writeTexture destination texture is invalid"),
-            },
-        );
-        return;
-    }
-    let Some(region) = shmem_regions.get(&data_shmem_key) else {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("writeTexture data is missing"),
-            },
-        );
-        return;
-    };
-    let bytes = region.as_slice();
-    if data_len > bytes.len() {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("writeTexture data length is invalid"),
-            },
-        );
-        return;
-    }
-    // Step 4: Issue the subsequent steps on the Queue timeline of this.
-    // Step 1: Let blockWidth be the texel block width of destination.texture.
-    // Step 2: Let blockHeight be the texel block height of destination.texture.
-    // Step 3: Let dstOrigin be destination.origin;
-    // Step 4: Let dstBlockOriginX be (dstOrigin.x ÷ blockWidth).
-    // Step 5: Let dstBlockOriginY be (dstOrigin.y ÷ blockHeight).
-    // Step 6: Let blockColumns be (copySize.width ÷ blockWidth).
-    // Step 7: Let blockRows be (copySize.height ÷ blockHeight).
-    // Step 8: Assert that dstBlockOriginX, dstBlockOriginY, blockColumns, and blockRows are integers.
-    // Step 9: For each z in the range [0, copySize.depthOrArrayLayers − 1]: ... Set texel block ... to be an equivalent texel representation to the texel block described by dataBytes at offset blockOffset.
-    // Note: wgpu::Queue::write_texture performs these queue-timeline texel
-    // copies; flush_device ensures earlier submissions precede the write.
-    state.borrow().queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture.texture,
-            mip_level: destination.mip_level,
-            origin: destination.origin,
-            aspect: destination.aspect,
-        },
-        &bytes[..data_len],
-        layout,
-        size,
+    let errored = run_device_operation(client, device_id, |client| {
+        let Some(state) = queue_device(client, queue_id) else {
+            return;
+        };
+        if state.borrow().lost {
+            return;
+        }
+        // Step 1: Let aligned be false.
+        // Step 2: Let dataLength be dataBytes.length.
+        // Step 3: If any of the following conditions are unsatisfied, generate a validation error and return. destination.texture.[[destroyed]] is false. validating texture buffer copy(destination, dataLayout, dataLength, size, COPY_DST, aligned) returns true.
+        // Note: this handler checks the destination object, its destroyed state and
+        // device, and the data length; the texture-buffer-copy validation of step 3
+        // is left to wgpu::Queue::write_texture.
+        let Some(Resource::Texture(texture)) = client.objects.get(&destination.texture) else {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("writeTexture destination is invalid"),
+                },
+            );
+            return;
+        };
+        if texture.destroyed || texture.device != device_id {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("writeTexture destination texture is invalid"),
+                },
+            );
+            return;
+        }
+        let Some(region) = shmem_regions.get(&data_shmem_key) else {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("writeTexture data is missing"),
+                },
+            );
+            return;
+        };
+        let bytes = region.as_slice();
+        if data_len > bytes.len() {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("writeTexture data length is invalid"),
+                },
+            );
+            return;
+        }
+        // Step 4: Issue the subsequent steps on the Queue timeline of this.
+        // Step 1: Let blockWidth be the texel block width of destination.texture.
+        // Step 2: Let blockHeight be the texel block height of destination.texture.
+        // Step 3: Let dstOrigin be destination.origin;
+        // Step 4: Let dstBlockOriginX be (dstOrigin.x ÷ blockWidth).
+        // Step 5: Let dstBlockOriginY be (dstOrigin.y ÷ blockHeight).
+        // Step 6: Let blockColumns be (copySize.width ÷ blockWidth).
+        // Step 7: Let blockRows be (copySize.height ÷ blockHeight).
+        // Step 8: Assert that dstBlockOriginX, dstBlockOriginY, blockColumns, and blockRows are integers.
+        // Step 9: For each z in the range [0, copySize.depthOrArrayLayers − 1]: ... Set texel block ... to be an equivalent texel representation to the texel block described by dataBytes at offset blockOffset.
+        // Note: wgpu::Queue::write_texture performs these queue-timeline texel
+        // copies once submit_queues runs the batch.
+        let has_pending = !state.borrow().pending_queue_steps.is_empty();
+        if has_pending {
+            state
+                .borrow_mut()
+                .pending_queue_steps
+                .push(PendingQueueStep::WriteTexture {
+                    texture: texture.texture.clone(),
+                    mip_level: destination.mip_level,
+                    origin: destination.origin,
+                    aspect: destination.aspect,
+                    layout,
+                    size,
+                    data: bytes[..data_len].to_vec(),
+                });
+        } else {
+            state.borrow().queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture.texture,
+                    mip_level: destination.mip_level,
+                    origin: destination.origin,
+                    aspect: destination.aspect,
+                },
+                &bytes[..data_len],
+                layout,
+                size,
+            );
+        }
+    });
+    trace_event(
+        client,
+        "WriteTexture",
+        vec![
+            trace::trace_id(client.client, device_id),
+            String::from(if errored { "errored" } else { "ok" }),
+            trace::trace_id(client.client, texture_id),
+        ],
     );
 }
 
@@ -2903,108 +2950,207 @@ fn handle_submit(client: &mut ContentTimeline, queue_id: ObjectId, command_buffe
     }) else {
         return;
     };
-    let Some(state) = device_state(client, device_id) else {
-        return;
-    };
-    if state.borrow().lost {
-        return;
-    }
-    // Step 1: If any of the following requirements are unmet, generate a validation error, invalidate each GPUCommandBuffer in commandBuffers and return.
-    // Note: the [[used_bind_groups]] resource-availability check covers every
-    // buffer, texture and query set the command buffer uses, evaluated against
-    // the resource state at submit.
-    let mut seen = std::collections::HashSet::new();
-    let mut validation_message = None;
-    for command_buffer_id in &command_buffers {
-        if !seen.insert(*command_buffer_id) {
-            validation_message.get_or_insert("command buffer is listed more than once");
-            continue;
+    let submit_dependencies = command_buffers.clone();
+    let errored = run_device_operation(client, device_id, |client| {
+        let Some(state) = device_state(client, device_id) else {
+            return;
+        };
+        if state.borrow().lost {
+            return;
         }
-        match client.objects.get(command_buffer_id) {
-            Some(Resource::CommandBuffer {
-                device,
-                buffer,
-                resources,
-            }) if *device == device_id && buffer.is_some() => {
-                if validation_message.is_none()
-                    && resources
-                        .uses
-                        .iter()
-                        .any(|resource| !resource_use_is_available(client, *resource, device_id))
-                {
-                    validation_message = Some("command buffer resource is not available");
+        // Step 1: If any of the following requirements are unmet, generate a validation error, invalidate each GPUCommandBuffer in commandBuffers and return.
+        // Note: the [[used_bind_groups]] resource-availability check covers every
+        // buffer, texture and query set the command buffer uses, evaluated against
+        // the resource state at submit.
+        let mut seen = std::collections::HashSet::new();
+        let mut validation_message = None;
+        for command_buffer_id in &command_buffers {
+            if !seen.insert(*command_buffer_id) {
+                validation_message.get_or_insert("command buffer is listed more than once");
+                continue;
+            }
+            match client.objects.get(command_buffer_id) {
+                Some(Resource::CommandBuffer {
+                    device,
+                    buffer,
+                    resources,
+                }) if *device == device_id && buffer.is_some() => {
+                    if validation_message.is_none()
+                        && resources.uses.iter().any(|resource| {
+                            !resource_use_is_available(client, *resource, device_id)
+                        })
+                    {
+                        validation_message = Some("command buffer resource is not available");
+                    }
+                }
+                _ => {
+                    validation_message.get_or_insert("command buffer is invalid");
                 }
             }
-            _ => {
-                validation_message.get_or_insert("command buffer is invalid");
-            }
         }
-    }
-    if let Some(message) = validation_message {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from(message),
-            },
-        );
+        if let Some(message) = validation_message {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from(message),
+                },
+            );
+            for command_buffer_id in command_buffers {
+                if let Some(Resource::CommandBuffer {
+                    buffer, resources, ..
+                }) = client.objects.get_mut(&command_buffer_id)
+                {
+                    buffer.take();
+                    resources.uses.clear();
+                }
+            }
+            return;
+        }
+        // Step 2: For each commandBuffer in commandBuffers:
+        // Step 2.1: Invalidate commandBuffer.
+        let mut taken = Vec::with_capacity(command_buffers.len());
         for command_buffer_id in command_buffers {
             if let Some(Resource::CommandBuffer {
                 buffer, resources, ..
             }) = client.objects.get_mut(&command_buffer_id)
             {
-                buffer.take();
+                if let Some(buffer) = buffer.take() {
+                    taken.push(buffer);
+                }
                 resources.uses.clear();
             }
         }
-        return;
-    }
-    // Step 2: For each commandBuffer in commandBuffers:
-    // Step 2.1: Invalidate commandBuffer.
-    let mut taken = Vec::with_capacity(command_buffers.len());
-    for command_buffer_id in command_buffers {
-        if let Some(Resource::CommandBuffer {
-            buffer, resources, ..
-        }) = client.objects.get_mut(&command_buffer_id)
-        {
-            if let Some(buffer) = buffer.take() {
-                taken.push(buffer);
-            }
-            resources.uses.clear();
+        // Step 3: Issue the subsequent steps on the Queue timeline of this:
+        // Note: the Queue-timeline steps are batched in pending_queue_steps and
+        // run by submit_queues.
+        let mut state_ref = state.borrow_mut();
+        for command_buffer in taken {
+            state_ref
+                .pending_queue_steps
+                .push(PendingQueueStep::Submit(command_buffer));
         }
-    }
-    // Step 3: Issue the subsequent steps on the Queue timeline of this:
-    // Note: the queue-timeline steps run in flush_device, which logs FlushDevice
-    // and passes the held wgpu command buffers to wgpu::Queue::submit;
-    // WebGPU.tla models Submit as validation plus holding in heldSubmits and
-    // FlushDevice as the Queue-timeline submit job.
-    state.borrow_mut().held.extend(taken);
+    });
+    let mut args = vec![
+        trace::trace_id(client.client, device_id),
+        String::from(if errored { "errored" } else { "ok" }),
+    ];
+    args.extend(
+        submit_dependencies
+            .iter()
+            .map(|id| trace::trace_id(client.client, *id)),
+    );
+    trace_event(client, "Submit", args);
 }
 
-/// Passes the held wgpu command buffers to `wgpu::Queue::submit`, running the
-/// queue-timeline steps of <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>.
-fn flush_device(client: &ContentTimeline, state: &Rc<RefCell<DeviceState>>) {
-    let mut state = state.borrow_mut();
-    if state.lost {
-        state.held.clear();
+/// Runs the batched Queue timeline steps in order, performing
+/// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit> step 3:
+/// "Issue the subsequent steps on the Queue timeline of this:".
+fn submit_queues(
+    client: &ContentTimeline,
+    state: &Rc<RefCell<DeviceState>>,
+    event_tx: &Sender<BackendEvent>,
+) {
+    let mut state_ref = state.borrow_mut();
+    if state_ref.lost {
+        state_ref.pending_queue_steps.clear();
         return;
     }
-    if state.held.is_empty() {
+    if state_ref.pending_queue_steps.is_empty() {
         return;
     }
-    let device_id = state.device_id;
+    let device_id = state_ref.device_id;
     trace_event(
         client,
-        "FlushDevice",
+        "SubmitQueues",
         vec![trace::trace_id(client.client, device_id)],
     );
-    let held: Vec<wgpu::CommandBuffer> = state.held.drain(..).collect();
-    state.queue.submit(held);
+    let steps = std::mem::take(&mut state_ref.pending_queue_steps);
+    let queue = state_ref.queue.clone();
+    let client_id = client.client;
+    let mut needs_poll = false;
+    let mut command_buffers = Vec::new();
+    for step in steps {
+        match step {
+            PendingQueueStep::Submit(command_buffer) => command_buffers.push(command_buffer),
+            PendingQueueStep::WriteBuffer {
+                buffer,
+                offset,
+                data,
+            } => {
+                if !command_buffers.is_empty() {
+                    queue.submit(command_buffers.drain(..));
+                }
+                queue.write_buffer(&buffer, offset, &data);
+            }
+            PendingQueueStep::WriteTexture {
+                texture,
+                mip_level,
+                origin,
+                aspect,
+                layout,
+                size,
+                data,
+            } => {
+                if !command_buffers.is_empty() {
+                    queue.submit(command_buffers.drain(..));
+                }
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level,
+                        origin,
+                        aspect,
+                    },
+                    &data,
+                    layout,
+                    size,
+                );
+            }
+            PendingQueueStep::Unmap { buffer } => {
+                if !command_buffers.is_empty() {
+                    queue.submit(command_buffers.drain(..));
+                }
+                buffer.unmap();
+            }
+            PendingQueueStep::Map {
+                buffer,
+                buffer_id,
+                request,
+                mode_flags,
+                offset,
+                size,
+            } => {
+                if !command_buffers.is_empty() {
+                    queue.submit(command_buffers.drain(..));
+                }
+                start_map_async(
+                    event_tx, client_id, device_id, buffer, buffer_id, request, mode_flags, offset,
+                    size,
+                );
+                needs_poll = true;
+            }
+            PendingQueueStep::WorkDone { request } => {
+                if !command_buffers.is_empty() {
+                    queue.submit(command_buffers.drain(..));
+                }
+                register_work_done_callback(event_tx, client_id, device_id, &queue, request);
+                needs_poll = true;
+            }
+        }
+    }
+    if !command_buffers.is_empty() {
+        queue.submit(command_buffers);
+    }
+    drop(state_ref);
+    if needs_poll {
+        send_poll_request(state, event_tx);
+    }
 }
 
-fn flush_all_devices(client: &ContentTimeline) {
+fn submit_all_queues(client: &ContentTimeline, event_tx: &Sender<BackendEvent>) {
     let mut states = Vec::new();
     for resource in client.objects.values() {
         if let Resource::Device(state) = resource {
@@ -3012,8 +3158,61 @@ fn flush_all_devices(client: &ContentTimeline) {
         }
     }
     for state in states {
-        flush_device(client, &state);
+        submit_queues(client, &state, event_tx);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_map_async(
+    event_tx: &Sender<BackendEvent>,
+    client_id: ClientId,
+    device_id: ObjectId,
+    buffer: wgpu::Buffer,
+    buffer_id: ObjectId,
+    request: RequestId,
+    mode_flags: u32,
+    offset: u64,
+    size: u64,
+) {
+    let map_mode = if mode_flags == 0x1 {
+        MapMode::Read
+    } else {
+        MapMode::Write
+    };
+    let callback_tx = event_tx.clone();
+    buffer
+        .slice(offset..offset + size)
+        .map_async(map_mode, move |result| {
+            if let Err(send_error) = callback_tx.send(BackendEvent::Map {
+                client: client_id,
+                device: device_id,
+                buffer: buffer_id,
+                request,
+                success: result.is_ok(),
+            }) {
+                error!("[webgpu] failed to report map result: {send_error}");
+            }
+        });
+}
+
+fn register_work_done_callback(
+    event_tx: &Sender<BackendEvent>,
+    client_id: ClientId,
+    device_id: ObjectId,
+    queue: &wgpu::Queue,
+    request: RequestId,
+) {
+    let callback_tx = event_tx.clone();
+    queue.on_submitted_work_done(move || {
+        if let Err(send_error) = callback_tx.send(BackendEvent::TimelineEvent {
+            client: client_id,
+            device: device_id,
+            event: request,
+            data: TimelineEventData::WorkDone,
+        }) {
+            error!("[webgpu] failed to report submitted work done event: {send_error}");
+        }
+    });
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
@@ -3033,7 +3232,6 @@ fn handle_on_submitted_work_done(
     let Some(state) = device_state(client, device_id) else {
         return;
     };
-    flush_device(client, &state);
     trace_event(
         client,
         "OnSubmittedWorkDoneDevice",
@@ -3047,23 +3245,20 @@ fn handle_on_submitted_work_done(
     // Step 1: Let event occur upon the completion of all currently-enqueued operations.
     // Note: on a lost device the listener's lost condition completes the
     // event without waiting on the queue.
+    let mut needs_poll = false;
     if !state.borrow().lost {
-        let queue = state.borrow().queue.clone();
-        let callback_tx = event_tx.clone();
-        queue.on_submitted_work_done(move || {
-            if let Err(send_error) = callback_tx.send(BackendEvent::TimelineEvent {
-                client: client_id,
-                device: device_id,
-                event: request,
-                data: TimelineEventData::WorkDone,
-            }) {
-                error!("[webgpu] failed to report submitted work done event: {send_error}");
-            }
-        });
+        if state.borrow().pending_queue_steps.is_empty() {
+            let queue = state.borrow().queue.clone();
+            register_work_done_callback(event_tx, client_id, device_id, &queue, request);
+            needs_poll = true;
+        } else {
+            state
+                .borrow_mut()
+                .pending_queue_steps
+                .push(PendingQueueStep::WorkDone { request });
+        }
     }
     // Step 2: Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
-    // Note: content resolves the promise (content-timeline step 1) when it
-    // receives the WorkDone reply.
     listen_for_timeline_event(
         &state,
         request,
@@ -3079,7 +3274,7 @@ fn handle_on_submitted_work_done(
             );
         }),
     );
-    if !state.borrow().lost {
+    if needs_poll {
         send_poll_request(&state, event_tx);
     }
 }
@@ -3090,7 +3285,6 @@ fn handle_push_error_scope(client: &mut ContentTimeline, device_id: ObjectId, fi
     let Some(state) = device_state(client, device_id) else {
         return;
     };
-    flush_device(client, &state);
     // Step 1: Let scope be a new GPU error scope.
     // Step 2: Set scope.[[filter]] to filter.
     // Step 3: Push scope onto this.[[errorScopeStack]].
@@ -3130,10 +3324,8 @@ fn handle_pop_error_scope(client: &mut ContentTimeline, device_id: ObjectId, req
         );
         return;
     };
-    flush_device(client, &state);
     // Step 1: If this is lost:
     // Step 1.1.1: Resolve promise with null.
-    // Note: content resolves the promise with null when it receives Error(None).
     if state.borrow().lost {
         trace_event(
             client,
@@ -3179,8 +3371,7 @@ fn handle_pop_error_scope(client: &mut ContentTimeline, device_id: ObjectId, req
     // Step 4: Let error be any one of the items in scope.[[errors]], or null if there are none.
     // Step 5: At an unspecified point now or in the future, issue the subsequent steps on contentTimeline.
     // Step 1: Resolve promise with error.
-    // Note: the first recorded error is selected; content creates the
-    // GPUError object and resolves the promise from this reply.
+    // Note: the first recorded error is selected.
     let error = scope.errors.into_iter().next();
     let result_name = match &error {
         Some(data) => gpu_error_kind_name(data.kind),
@@ -3210,7 +3401,6 @@ fn handle_destroy_device(client: &mut ContentTimeline, device_id: ObjectId) {
     let Some(state) = device_state(client, device_id) else {
         return;
     };
-    flush_device(client, &state);
     let device = state.borrow().device.clone();
     // Step 1: Lose the device(this.[[device]], "destroyed").
     // Note: content unmaps the device's buffers (content-timeline step 1)
@@ -3223,7 +3413,6 @@ impl ContentTimeline {
     /// <https://www.w3.org/TR/webgpu/#lose-the-device>
     /// Device timeline steps:
     fn lose_device(&mut self, device_id: ObjectId, reason: DeviceLostReason, message: String) {
-        // Note: This runs the Device timeline steps of lose the device and issues the content timeline steps of step 2.
         let Some(state) = device_state(self, device_id) else {
             return;
         };
@@ -3234,7 +3423,7 @@ impl ContentTimeline {
                 return;
             }
             state.lost = true;
-            state.held.clear();
+            state.pending_queue_steps.clear();
             std::mem::take(&mut state.timeline_listeners)
         };
         let reason_name = match reason {
@@ -3251,7 +3440,6 @@ impl ContentTimeline {
         );
         // Step 2: Issue the following steps on the content timeline of device.[[content device]]:
         // Step 2.1: Resolve device.lost with a new GPUDeviceLostInfo with reason set to reason and message set to an implementation-defined value.
-        // Note: content resolves device.lost from this DeviceLost reply.
         self.queue_global_task_for_gpudevice(
             device_id,
             ContentTimelineSteps::DeviceLost {

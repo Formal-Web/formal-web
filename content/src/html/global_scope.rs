@@ -462,9 +462,9 @@ pub struct GlobalScope {
     #[ignore_trace]
     webgpu_collected: Rc<RefCell<Vec<ObjectId>>>,
 
-    /// Whether a submission awaits the end-of-task flush.
+    /// Whether batched queue steps await the end-of-task SubmitQueues.
     #[ignore_trace]
-    webgpu_needs_flush: Rc<Cell<bool>>,
+    webgpu_needs_submit_queues: Rc<Cell<bool>>,
 
     /// Weak references to the WebGPU canvas contexts of this realm.
     #[ignore_trace]
@@ -597,7 +597,7 @@ impl GlobalScope {
             webgpu_client_id: Rc::new(RefCell::new(None)),
             webgpu_reply_sender: Rc::new(RefCell::new(None)),
             webgpu_collected: Rc::new(RefCell::new(Vec::new())),
-            webgpu_needs_flush: Rc::new(Cell::new(false)),
+            webgpu_needs_submit_queues: Rc::new(Cell::new(false)),
             webgpu_canvases: Rc::new(RefCell::new(Vec::new())),
             epoch_anchor: Rc::new(std::cell::Cell::new(None)),
             epoch_anchor_wall_ms: Rc::new(std::cell::Cell::new(None)),
@@ -2399,12 +2399,12 @@ impl GlobalScope {
         std::mem::take(&mut *self.webgpu_collected.borrow_mut())
     }
 
-    pub(crate) fn set_webgpu_needs_flush(&self, needs_flush: bool) {
-        self.webgpu_needs_flush.set(needs_flush);
+    pub(crate) fn set_webgpu_needs_submit_queues(&self, needs_submit_queues: bool) {
+        self.webgpu_needs_submit_queues.set(needs_submit_queues);
     }
 
-    pub(crate) fn take_webgpu_needs_flush(&self) -> bool {
-        self.webgpu_needs_flush.replace(false)
+    pub(crate) fn take_webgpu_needs_submit_queues(&self) -> bool {
+        self.webgpu_needs_submit_queues.replace(false)
     }
 
     pub(crate) fn register_webgpu_canvas(&self, state: &Rc<RefCell<GpuCanvasState>>) {

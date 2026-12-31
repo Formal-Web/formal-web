@@ -208,7 +208,6 @@ impl GpuBuffer {
         size: Option<u64>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
-        // Note: These are the Content timeline steps of GPUBuffer.mapAsync; the Device timeline validation steps run in graphics handle_map_async and the later Content timeline steps run in resolve_map_reply.
         // Step 1: Let contentTimeline be the current Content timeline.
         let (device, client, buffer_size, buffer) = {
             let state = self.state.borrow();
@@ -388,7 +387,6 @@ pub(crate) fn unmap_shared(
     shared: &BufferShared,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    // Note: These are the Content timeline steps of GPUBuffer.unmap; step 7 issues the Device timeline subsequent steps, which run in graphics handle_unmap.
     let (client, buffer, pending_map) = {
         let state = shared.state.borrow();
         (state.client, state.buffer, state.pending_map)
@@ -464,9 +462,8 @@ pub(crate) fn unmap_shared(
     };
     // Step 6: Set this.[[mapping]] to null.
     // Step 7: Issue the subsequent steps on the Device timeline of this.[[device]].
-    // Note: the device timeline steps run in graphics handle_unmap
-    // (graphics/src/webgpu/mod.rs); bufferUpdate travels as shared memory and
-    // wgpu::Buffer::unmap() performs the Queue-timeline write inside it.
+    // Note: bufferUpdate travels as shared memory and wgpu::Buffer::unmap()
+    // performs the Queue-timeline write inside it.
     log_tla_event(
         ec,
         "WebGPU",
@@ -526,8 +523,6 @@ impl GpuBuffer {
             state.write_ranges.shrink_to_fit();
         }
         // Step 2: Issue the subsequent steps on the Device timeline of this.[[device]].
-        // Note: the graphics process sets the device-timeline destroyed state in
-        // handle_destroy_buffer.
         log_tla_event(
             ec,
             "WebGPU",
@@ -575,7 +570,6 @@ impl GpuBuffer {
         result: MapResult,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // Note: These are the "Content timeline steps" issued by the map success and map failure steps of GPUBuffer.mapAsync's device timeline step 5; the call-time content timeline steps ran in map_async.
         // Step 1: If this.[[pending_map]] != p:
         // Note: unmap() removes the pending entry and records a cancellation;
         // the promise was already rejected with AbortError, so the remaining

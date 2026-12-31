@@ -136,8 +136,6 @@ impl GpuRenderPipeline {
             Ok(global_scope.webgpu_object_handle(layout))
         })?;
         // Step 2: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline steps 1-3 run in graphics
-        // handle_get_bind_group_layout.
         log_tla_event(
             ec,
             "WebGPU",
@@ -222,8 +220,6 @@ impl GpuComputePipeline {
             Ok(global_scope.webgpu_object_handle(layout))
         })?;
         // Step 2: Issue the initialization steps on the Device timeline of this.
-        // Note: device-timeline steps 1-3 run in graphics
-        // handle_get_bind_group_layout.
         log_tla_event(
             ec,
             "WebGPU",
@@ -297,7 +293,6 @@ impl GpuComputePipeline {
         };
         let pipeline = *pipeline;
         let device = *device;
-        // Note: These are the content timeline steps issued by the subsequent Device timeline steps that step 3 of GPUDevice.createComputePipelineAsync listens for; the call-time content timeline steps ran in create_compute_pipeline_async.
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {
                 // Step 1.1.1: Resolve promise with pipeline.
@@ -377,7 +372,6 @@ impl GpuRenderPipeline {
         };
         let pipeline = *pipeline;
         let device = *device;
-        // Note: These are the content timeline steps issued by the subsequent Device timeline steps that step 3 of GPUDevice.createRenderPipelineAsync listens for; the call-time content timeline steps ran in create_render_pipeline_async.
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {
                 // Step 1.1.1: Resolve promise with pipeline.

@@ -4,7 +4,7 @@ EXTENDS Naturals, Sequences, WebGPUTraceData
 VARIABLES calls, settles, scriptObjects, scriptKinds, scriptDevices,
           scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
           scriptMappings, scriptMappedViews,
-          deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues, heldSubmits,
+          deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues, pendingQueueSteps,
           backendAdapters, adapterState, backendDevices, backendQueues,
           backendDeviceAdapter, owners, kinds, invalid, lost, dependencies,
           unavailable, destroyed, commandBuffers, errorScopes,
@@ -16,7 +16,7 @@ VARIABLES calls, settles, scriptObjects, scriptKinds, scriptDevices,
 modelVars == <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
                scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
                scriptMappings, scriptMappedViews,
-               deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues, heldSubmits,
+               deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues, pendingQueueSteps,
                backendAdapters, adapterState, backendDevices, backendQueues,
                backendDeviceAdapter, owners, kinds, invalid, lost,
                dependencies, unavailable, destroyed, commandBuffers,
@@ -29,7 +29,7 @@ modelVars == <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
 vars == <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
           scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
           scriptMappings, scriptMappedViews,
-          deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues, heldSubmits,
+          deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues, pendingQueueSteps,
           backendAdapters, adapterState, backendDevices, backendQueues,
           backendDeviceAdapter, owners, kinds, invalid, lost, dependencies,
           unavailable, destroyed, commandBuffers, errorScopes,
@@ -123,7 +123,7 @@ Next ==
     \/ Step("GetCompilationInfoDevice") /\
           Base!GetCompilationInfoDevice(Arg(1), Arg(2), Arg(3))
     \/ Step("UnmapDevice") /\ Base!UnmapDevice(Arg(1))
-    \/ Step("FlushDevice") /\ Base!FlushDevice(Arg(1))
+    \/ Step("SubmitQueues") /\ Base!SubmitQueues(Arg(1))
     \/ Step("Create") /\
           Base!Create(Arg(1), Arg(2), Deps(5), Arg(3) = "errored", Arg(4))
     \/ Step("Finish") /\

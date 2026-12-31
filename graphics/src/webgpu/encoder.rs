@@ -17,7 +17,8 @@ use super::{
     CommandBufferResources, CommandEncoderResource, CommandEncoderState, ContentTimeline,
     DeviceState, OpenPassResource, RenderBundleEncoderResource, RenderBundleResource, Resource,
     ResourceUse, bind_group_usage_scope, device_state, dispatch_one_error, log_usage_scope,
-    next_usage_scope_id, render_op_usage_scope, render_pass_usage_scope,
+    next_usage_scope_id, render_op_usage_scope, render_pass_usage_scope, run_device_operation,
+    trace, trace_event,
 };
 
 pub(super) fn collect_command_buffer_resources(
@@ -823,71 +824,97 @@ pub(super) fn handle_finish_render_bundle(
     encoder_id: ObjectId,
     bundle_id: ObjectId,
 ) {
-    let Some(state) = device_state(client, device_id) else {
-        client.objects.insert(bundle_id, Resource::Invalid);
-        return;
+    let dependencies: Vec<ObjectId> = match client.objects.get(&encoder_id) {
+        Some(Resource::RenderBundleEncoder(encoder)) => {
+            collect_render_bundle_resources(&client.objects, &encoder.operations)
+                .uses
+                .iter()
+                .map(|resource| resource.object_id())
+                .collect()
+        }
+        _ => Vec::new(),
     };
-    let mut validation_error = None;
-    let mut bundle_resource = None;
-    let mut usage_scope_trace = None;
-    match client.objects.get_mut(&encoder_id) {
-        Some(Resource::RenderBundleEncoder(encoder)) if encoder.device == device_id => {
-            // Step 1: Let validationSucceeded be true if all of the following requirements are met, and false otherwise.
-            let was_finished = encoder.finished;
-            let usage_passes = encoder.usage_scope.passes_validation();
-            usage_scope_trace = Some((encoder.usage_scope.clone(), usage_passes));
-            let validation_succeeded =
-                !was_finished && encoder.valid && encoder.debug_group_depth == 0 && usage_passes;
-            // Step 2: Set this.[[state]] to "ended".
-            encoder.finished = true;
-            if validation_succeeded {
-                // Step 4: Set renderBundle.[[command_list]] to this.[[commands]].
-                // Step 5: Set renderBundle.[[used_bind_groups]] to this.[[used_bind_groups]].
-                // Step 6: Set renderBundle.[[usage scope]] to this.[[usage scope]].
-                // Step 7: Set renderBundle.[[drawCount]] to this.[[drawCount]].
-                bundle_resource = Some(RenderBundleResource {
-                    device: device_id,
-                    operations: std::mem::take(&mut encoder.operations),
-                    color_formats: encoder.color_formats.clone(),
-                    depth_stencil_format: encoder.depth_stencil_format,
-                    sample_count: encoder.sample_count,
-                    depth_read_only: encoder.depth_read_only,
-                    stencil_read_only: encoder.stencil_read_only,
-                    usage_scope: encoder.usage_scope.clone(),
-                });
-            } else {
-                // Step 3: If validationSucceeded is false, then:
-                // Step 3.1: Generate a validation error.
-                // Step 3.2: Return an invalidated GPURenderBundle.
+    let errored = run_device_operation(client, device_id, |client| {
+        let Some(state) = device_state(client, device_id) else {
+            client.objects.insert(bundle_id, Resource::Invalid);
+            return;
+        };
+        let mut validation_error = None;
+        let mut bundle_resource = None;
+        let mut usage_scope_trace = None;
+        match client.objects.get_mut(&encoder_id) {
+            Some(Resource::RenderBundleEncoder(encoder)) if encoder.device == device_id => {
+                // Step 1: Let validationSucceeded be true if all of the following requirements are met, and false otherwise.
+                let was_finished = encoder.finished;
+                let usage_passes = encoder.usage_scope.passes_validation();
+                usage_scope_trace = Some((encoder.usage_scope.clone(), usage_passes));
+                let validation_succeeded = !was_finished
+                    && encoder.valid
+                    && encoder.debug_group_depth == 0
+                    && usage_passes;
+                // Step 2: Set this.[[state]] to "ended".
+                encoder.finished = true;
+                if validation_succeeded {
+                    // Step 4: Set renderBundle.[[command_list]] to this.[[commands]].
+                    // Step 5: Set renderBundle.[[used_bind_groups]] to this.[[used_bind_groups]].
+                    // Step 6: Set renderBundle.[[usage scope]] to this.[[usage scope]].
+                    // Step 7: Set renderBundle.[[drawCount]] to this.[[drawCount]].
+                    bundle_resource = Some(RenderBundleResource {
+                        device: device_id,
+                        operations: std::mem::take(&mut encoder.operations),
+                        color_formats: encoder.color_formats.clone(),
+                        depth_stencil_format: encoder.depth_stencil_format,
+                        sample_count: encoder.sample_count,
+                        depth_read_only: encoder.depth_read_only,
+                        stencil_read_only: encoder.stencil_read_only,
+                        usage_scope: encoder.usage_scope.clone(),
+                    });
+                } else {
+                    // Step 3: If validationSucceeded is false, then:
+                    // Step 3.1: Generate a validation error.
+                    // Step 3.2: Return an invalidated GPURenderBundle.
+                    validation_error = Some(String::from("render bundle encoder is invalid"));
+                }
+            }
+            _ => {
                 validation_error = Some(String::from("render bundle encoder is invalid"));
             }
         }
-        _ => {
-            validation_error = Some(String::from("render bundle encoder is invalid"));
+        if let Some((scope, passed)) = usage_scope_trace {
+            let scope_id = next_usage_scope_id(client);
+            log_usage_scope(client, &scope_id, &scope, passed);
         }
-    }
-    if let Some((scope, passed)) = usage_scope_trace {
-        let scope_id = next_usage_scope_id(client);
-        log_usage_scope(client, &scope_id, &scope, passed);
-    }
-    if let Some(bundle) = bundle_resource {
-        client
-            .objects
-            .insert(bundle_id, Resource::RenderBundle(bundle));
-    } else {
-        if let Some(message) = validation_error {
-            dispatch_one_error(
-                client,
-                device_id,
-                &state,
-                GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message,
-                },
-            );
+        if let Some(bundle) = bundle_resource {
+            client
+                .objects
+                .insert(bundle_id, Resource::RenderBundle(bundle));
+        } else {
+            if let Some(message) = validation_error {
+                dispatch_one_error(
+                    client,
+                    device_id,
+                    &state,
+                    GpuErrorData {
+                        kind: GpuErrorKind::Validation,
+                        message,
+                    },
+                );
+            }
+            client.objects.insert(bundle_id, Resource::Invalid);
         }
-        client.objects.insert(bundle_id, Resource::Invalid);
-    }
+    });
+    let mut args = vec![
+        trace::trace_id(client.client, bundle_id),
+        trace::trace_id(client.client, device_id),
+        String::from(if errored { "errored" } else { "ok" }),
+        String::from("renderBundle"),
+    ];
+    args.extend(
+        dependencies
+            .iter()
+            .map(|id| trace::trace_id(client.client, *id)),
+    );
+    trace_event(client, "Create", args);
 }
 
 #[derive(Clone)]
@@ -976,148 +1003,116 @@ pub(super) fn handle_finish(
     command_buffer_id: ObjectId,
     encoder_id: ObjectId,
 ) {
-    let Some(state) = device_state(client, device_id) else {
-        client.objects.insert(command_buffer_id, Resource::Invalid);
-        return;
-    };
-    let device = state.borrow().device.clone();
-    if state.borrow().lost {
-        client.objects.insert(command_buffer_id, Resource::Invalid);
-        return;
-    }
-    let (validation_succeeded, operations, validation_error) =
-        match client.objects.get_mut(&encoder_id) {
-            Some(Resource::CommandEncoder(encoder)) if encoder.device == device_id => {
-                // Step 1: Let validationSucceeded be true if all of the following requirements are met, and false otherwise.
-                let validation_succeeded = encoder.valid
-                    && encoder.state == CommandEncoderState::Open
-                    && encoder.debug_group_depth == 0;
-                // Step 2: Set this.[[state]] to "ended".
-                encoder.state = CommandEncoderState::Ended;
-                encoder.pass = None;
-                let operations = if validation_succeeded {
-                    std::mem::take(&mut encoder.operations)
-                } else {
-                    Vec::new()
-                };
-                (
-                    validation_succeeded,
-                    operations,
-                    (!validation_succeeded).then(|| String::from("command encoder is invalid")),
-                )
-            }
-            _ => (
-                false,
-                Vec::new(),
-                Some(String::from("command encoder is invalid")),
-            ),
-        };
-    if !validation_succeeded {
-        if let Some(message) = validation_error {
-            dispatch_one_error(
-                client,
-                device_id,
-                &state,
-                GpuErrorData {
-                    kind: GpuErrorKind::Validation,
-                    message,
-                },
-            );
+    let dependencies: Vec<ObjectId> = match client.objects.get(&encoder_id) {
+        Some(Resource::CommandEncoder(encoder)) => {
+            collect_command_buffer_resources(&client.objects, &encoder.operations)
+                .uses
+                .iter()
+                .map(|resource| resource.object_id())
+                .collect()
         }
-        client.objects.insert(command_buffer_id, Resource::Invalid);
-        return;
-    }
-    // Step 3: If validationSucceeded is false, then: Generate a validation error. Return an invalidated GPUCommandBuffer.
-    // Step 4: Set commandBuffer.[[command_list]] to this.[[commands]].
-    // Note: the recorded operations are encoded into a wgpu command buffer;
-    // any error generated here leaves the command buffer invalid
-    // (graphics/README.md).
-    let mut encoder = device.create_command_encoder(&Default::default());
-    let mut resources = CommandBufferResources::default();
-    for operation in operations {
-        match operation {
-            EncoderOp::ComputePass {
-                operations: ops,
-                timestamp_query_set,
-            } => {
-                if let Some(query_set) = timestamp_query_set {
-                    match client.objects.get(&query_set) {
-                        Some(Resource::QuerySet(_)) => resources.record_query_set(query_set),
-                        _ => dispatch_one_error(
-                            client,
-                            device_id,
-                            &state,
-                            GpuErrorData {
-                                kind: GpuErrorKind::Validation,
-                                message: String::from(
-                                    "compute pass timestamp query set is invalid",
-                                ),
-                            },
-                        ),
-                    }
+        _ => Vec::new(),
+    };
+    let errored = run_device_operation(client, device_id, |client| {
+        let Some(state) = device_state(client, device_id) else {
+            client.objects.insert(command_buffer_id, Resource::Invalid);
+            return;
+        };
+        let device = state.borrow().device.clone();
+        if state.borrow().lost {
+            client.objects.insert(command_buffer_id, Resource::Invalid);
+            return;
+        }
+        let (validation_succeeded, operations, validation_error) =
+            match client.objects.get_mut(&encoder_id) {
+                Some(Resource::CommandEncoder(encoder)) if encoder.device == device_id => {
+                    // Step 1: Let validationSucceeded be true if all of the following requirements are met, and false otherwise.
+                    let validation_succeeded = encoder.valid
+                        && encoder.state == CommandEncoderState::Open
+                        && encoder.debug_group_depth == 0;
+                    // Step 2: Set this.[[state]] to "ended".
+                    encoder.state = CommandEncoderState::Ended;
+                    encoder.pass = None;
+                    let operations = if validation_succeeded {
+                        std::mem::take(&mut encoder.operations)
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        validation_succeeded,
+                        operations,
+                        (!validation_succeeded).then(|| String::from("command encoder is invalid")),
+                    )
                 }
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                let mut immediate_state =
-                    ImmediateReplayState::new(state.borrow().webgpu_limits.max_immediate_size);
-                let mut current_pipeline: Option<(naga::valid::ImmediateSlots, u32)> = None;
-                let mut wgpu_immediate_dirty = false;
-                for op in ops {
-                    match op {
-                        ComputeOp::SetPipeline(pipeline_id) => {
-                            match client.objects.get(&pipeline_id) {
-                                Some(Resource::ComputePipeline(pipeline)) => {
-                                    pass.set_pipeline(&pipeline.pipeline);
-                                    current_pipeline = Some((
-                                        pipeline.immediate_slots_used,
-                                        pipeline.immediate_size,
-                                    ));
-                                    wgpu_immediate_dirty = true;
-                                }
-                                _ => {
-                                    current_pipeline = None;
-                                    dispatch_one_error(
-                                        client,
-                                        device_id,
-                                        &state,
-                                        GpuErrorData {
-                                            kind: GpuErrorKind::Validation,
-                                            message: String::from("compute pipeline is invalid"),
-                                        },
-                                    );
-                                }
-                            }
+                _ => (
+                    false,
+                    Vec::new(),
+                    Some(String::from("command encoder is invalid")),
+                ),
+            };
+        if !validation_succeeded {
+            if let Some(message) = validation_error {
+                dispatch_one_error(
+                    client,
+                    device_id,
+                    &state,
+                    GpuErrorData {
+                        kind: GpuErrorKind::Validation,
+                        message,
+                    },
+                );
+            }
+            client.objects.insert(command_buffer_id, Resource::Invalid);
+            return;
+        }
+        // Step 3: If validationSucceeded is false, then: Generate a validation error. Return an invalidated GPUCommandBuffer.
+        // Step 4: Set commandBuffer.[[command_list]] to this.[[commands]].
+        // Note: the recorded operations are encoded into a wgpu command buffer;
+        // any error generated here leaves the command buffer invalid
+        // (graphics/README.md).
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut resources = CommandBufferResources::default();
+        for operation in operations {
+            match operation {
+                EncoderOp::ComputePass {
+                    operations: ops,
+                    timestamp_query_set,
+                } => {
+                    if let Some(query_set) = timestamp_query_set {
+                        match client.objects.get(&query_set) {
+                            Some(Resource::QuerySet(_)) => resources.record_query_set(query_set),
+                            _ => dispatch_one_error(
+                                client,
+                                device_id,
+                                &state,
+                                GpuErrorData {
+                                    kind: GpuErrorKind::Validation,
+                                    message: String::from(
+                                        "compute pass timestamp query set is invalid",
+                                    ),
+                                },
+                            ),
                         }
-                        ComputeOp::SetImmediates { offset, data } => {
-                            let max_size = state.borrow().webgpu_limits.max_immediate_size;
-                            if let Err(message) =
-                                immediate_state.validate_and_record(offset, &data, max_size)
-                            {
-                                dispatch_one_error(
-                                    client,
-                                    device_id,
-                                    &state,
-                                    GpuErrorData {
-                                        kind: GpuErrorKind::Validation,
-                                        message,
-                                    },
-                                );
-                            }
-                            wgpu_immediate_dirty = true;
-                        }
-                        ComputeOp::SetBindGroup {
-                            index,
-                            group,
-                            offsets,
-                        } => {
-                            let bind_group =
-                                group.and_then(|group_id| match client.objects.get(&group_id) {
-                                    Some(Resource::BindGroup(group, _, used_resources, _)) => {
-                                        for resource in used_resources {
-                                            resources.record(*resource);
-                                        }
-                                        Some(group.clone())
+                    }
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    let mut immediate_state =
+                        ImmediateReplayState::new(state.borrow().webgpu_limits.max_immediate_size);
+                    let mut current_pipeline: Option<(naga::valid::ImmediateSlots, u32)> = None;
+                    let mut wgpu_immediate_dirty = false;
+                    for op in ops {
+                        match op {
+                            ComputeOp::SetPipeline(pipeline_id) => {
+                                match client.objects.get(&pipeline_id) {
+                                    Some(Resource::ComputePipeline(pipeline)) => {
+                                        pass.set_pipeline(&pipeline.pipeline);
+                                        current_pipeline = Some((
+                                            pipeline.immediate_slots_used,
+                                            pipeline.immediate_size,
+                                        ));
+                                        wgpu_immediate_dirty = true;
                                     }
                                     _ => {
+                                        current_pipeline = None;
                                         dispatch_one_error(
                                             client,
                                             device_id,
@@ -1125,18 +1120,112 @@ pub(super) fn handle_finish(
                                             GpuErrorData {
                                                 kind: GpuErrorKind::Validation,
                                                 message: String::from(
-                                                    "compute bind group is invalid",
+                                                    "compute pipeline is invalid",
                                                 ),
                                             },
                                         );
-                                        None
+                                    }
+                                }
+                            }
+                            ComputeOp::SetImmediates { offset, data } => {
+                                let max_size = state.borrow().webgpu_limits.max_immediate_size;
+                                if let Err(message) =
+                                    immediate_state.validate_and_record(offset, &data, max_size)
+                                {
+                                    dispatch_one_error(
+                                        client,
+                                        device_id,
+                                        &state,
+                                        GpuErrorData {
+                                            kind: GpuErrorKind::Validation,
+                                            message,
+                                        },
+                                    );
+                                }
+                                wgpu_immediate_dirty = true;
+                            }
+                            ComputeOp::SetBindGroup {
+                                index,
+                                group,
+                                offsets,
+                            } => {
+                                let bind_group = group.and_then(|group_id| {
+                                    match client.objects.get(&group_id) {
+                                        Some(Resource::BindGroup(group, _, used_resources, _)) => {
+                                            for resource in used_resources {
+                                                resources.record(*resource);
+                                            }
+                                            Some(group.clone())
+                                        }
+                                        _ => {
+                                            dispatch_one_error(
+                                                client,
+                                                device_id,
+                                                &state,
+                                                GpuErrorData {
+                                                    kind: GpuErrorKind::Validation,
+                                                    message: String::from(
+                                                        "compute bind group is invalid",
+                                                    ),
+                                                },
+                                            );
+                                            None
+                                        }
                                     }
                                 });
-                            pass.set_bind_group(index, bind_group.as_ref(), &offsets);
-                        }
-                        ComputeOp::Dispatch { x, y, z } => {
-                            if let Some((required, immediate_size)) = current_pipeline {
-                                if !immediate_state.contains(required) {
+                                pass.set_bind_group(index, bind_group.as_ref(), &offsets);
+                            }
+                            ComputeOp::Dispatch { x, y, z } => {
+                                if let Some((required, immediate_size)) = current_pipeline {
+                                    if !immediate_state.contains(required) {
+                                        dispatch_one_error(
+                                            client,
+                                            device_id,
+                                            &state,
+                                            GpuErrorData {
+                                                kind: GpuErrorKind::Validation,
+                                                message: String::from(
+                                                    "required immediate data has not been set",
+                                                ),
+                                            },
+                                        );
+                                        continue;
+                                    }
+                                    if wgpu_immediate_dirty {
+                                        immediate_state.apply_to(immediate_size, |offset, data| {
+                                            pass.set_immediates(offset, data);
+                                        });
+                                        wgpu_immediate_dirty = false;
+                                    }
+                                }
+                                pass.dispatch_workgroups(x, y, z);
+                            }
+                            ComputeOp::DispatchIndirect { buffer, offset } => {
+                                if let Some((required, immediate_size)) = current_pipeline {
+                                    if !immediate_state.contains(required) {
+                                        dispatch_one_error(
+                                            client,
+                                            device_id,
+                                            &state,
+                                            GpuErrorData {
+                                                kind: GpuErrorKind::Validation,
+                                                message: String::from(
+                                                    "required immediate data has not been set",
+                                                ),
+                                            },
+                                        );
+                                        continue;
+                                    }
+                                    if wgpu_immediate_dirty {
+                                        immediate_state.apply_to(immediate_size, |offset, data| {
+                                            pass.set_immediates(offset, data);
+                                        });
+                                        wgpu_immediate_dirty = false;
+                                    }
+                                }
+                                let Some(Resource::Buffer(buffer_resource)) =
+                                    client.objects.get(&buffer)
+                                else {
                                     dispatch_one_error(
                                         client,
                                         device_id,
@@ -1144,24 +1233,17 @@ pub(super) fn handle_finish(
                                         GpuErrorData {
                                             kind: GpuErrorKind::Validation,
                                             message: String::from(
-                                                "required immediate data has not been set",
+                                                "indirect dispatch buffer is invalid",
                                             ),
                                         },
                                     );
                                     continue;
-                                }
-                                if wgpu_immediate_dirty {
-                                    immediate_state.apply_to(immediate_size, |offset, data| {
-                                        pass.set_immediates(offset, data);
-                                    });
-                                    wgpu_immediate_dirty = false;
-                                }
-                            }
-                            pass.dispatch_workgroups(x, y, z);
-                        }
-                        ComputeOp::DispatchIndirect { buffer, offset } => {
-                            if let Some((required, immediate_size)) = current_pipeline {
-                                if !immediate_state.contains(required) {
+                                };
+                                if !offset.is_multiple_of(4)
+                                    || offset
+                                        .checked_add(12)
+                                        .is_none_or(|end| end > buffer_resource.size)
+                                {
                                     dispatch_one_error(
                                         client,
                                         device_id,
@@ -1169,391 +1251,367 @@ pub(super) fn handle_finish(
                                         GpuErrorData {
                                             kind: GpuErrorKind::Validation,
                                             message: String::from(
-                                                "required immediate data has not been set",
+                                                "indirect dispatch buffer range is invalid",
                                             ),
                                         },
                                     );
                                     continue;
                                 }
-                                if wgpu_immediate_dirty {
-                                    immediate_state.apply_to(immediate_size, |offset, data| {
-                                        pass.set_immediates(offset, data);
-                                    });
-                                    wgpu_immediate_dirty = false;
-                                }
+                                resources.record_buffer(buffer);
+                                pass.dispatch_workgroups_indirect(&buffer_resource.buffer, offset);
                             }
-                            let Some(Resource::Buffer(buffer_resource)) =
-                                client.objects.get(&buffer)
-                            else {
-                                dispatch_one_error(
-                                    client,
-                                    device_id,
-                                    &state,
-                                    GpuErrorData {
-                                        kind: GpuErrorKind::Validation,
-                                        message: String::from(
-                                            "indirect dispatch buffer is invalid",
-                                        ),
-                                    },
-                                );
-                                continue;
-                            };
-                            if !offset.is_multiple_of(4)
-                                || offset
-                                    .checked_add(12)
-                                    .is_none_or(|end| end > buffer_resource.size)
-                            {
-                                dispatch_one_error(
-                                    client,
-                                    device_id,
-                                    &state,
-                                    GpuErrorData {
-                                        kind: GpuErrorKind::Validation,
-                                        message: String::from(
-                                            "indirect dispatch buffer range is invalid",
-                                        ),
-                                    },
-                                );
-                                continue;
-                            }
-                            resources.record_buffer(buffer);
-                            pass.dispatch_workgroups_indirect(&buffer_resource.buffer, offset);
                         }
                     }
+                    drop(pass);
                 }
-                drop(pass);
-            }
-            EncoderOp::RenderPass {
-                descriptor,
-                operations,
-            } => {
-                handle_render_pass(
-                    client,
-                    device_id,
-                    &state,
-                    &mut encoder,
+                EncoderOp::RenderPass {
                     descriptor,
                     operations,
-                    &mut resources,
-                );
-            }
-            EncoderOp::CopyBufferToBuffer {
-                source,
-                source_offset,
-                destination,
-                destination_offset,
-                size,
-            } => {
-                let source_resource = match client.objects.get(&source) {
-                    Some(Resource::Buffer(buffer_resource))
-                        if buffer_resource.device == device_id =>
-                    {
-                        Some((
-                            buffer_resource.buffer.clone(),
-                            buffer_resource.size,
-                            buffer_resource.usage,
-                        ))
-                    }
-                    _ => None,
-                };
-                let destination_resource = match client.objects.get(&destination) {
-                    Some(Resource::Buffer(buffer_resource))
-                        if buffer_resource.device == device_id =>
-                    {
-                        Some((
-                            buffer_resource.buffer.clone(),
-                            buffer_resource.size,
-                            buffer_resource.usage,
-                        ))
-                    }
-                    _ => None,
-                };
-                let (
-                    Some((source_buffer, source_size, source_usage)),
-                    Some((destination_buffer, destination_size, destination_usage)),
-                ) = (source_resource, destination_resource)
-                else {
-                    dispatch_one_error(
+                } => {
+                    handle_render_pass(
                         client,
                         device_id,
                         &state,
-                        GpuErrorData {
-                            kind: GpuErrorKind::Validation,
-                            message: String::from("copy buffer is invalid"),
-                        },
+                        &mut encoder,
+                        descriptor,
+                        operations,
+                        &mut resources,
                     );
-                    continue;
-                };
-                let size = size.unwrap_or_else(|| source_size.saturating_sub(source_offset));
-                let valid = source_usage.contains(wgpu::BufferUsages::COPY_SRC)
-                    && destination_usage.contains(wgpu::BufferUsages::COPY_DST)
-                    && source_offset.is_multiple_of(4)
-                    && destination_offset.is_multiple_of(4)
-                    && size.is_multiple_of(4)
-                    && source_offset
-                        .checked_add(size)
-                        .is_some_and(|end| end <= source_size)
-                    && destination_offset
-                        .checked_add(size)
-                        .is_some_and(|end| end <= destination_size)
-                    && source != destination;
-                if !valid {
-                    dispatch_one_error(
-                        client,
-                        device_id,
-                        &state,
-                        GpuErrorData {
-                            kind: GpuErrorKind::Validation,
-                            message: String::from("copyBufferToBuffer range is invalid"),
-                        },
-                    );
-                    continue;
                 }
-                resources.record_buffer(source);
-                resources.record_buffer(destination);
-                encoder.copy_buffer_to_buffer(
-                    &source_buffer,
+                EncoderOp::CopyBufferToBuffer {
+                    source,
                     source_offset,
-                    &destination_buffer,
+                    destination,
                     destination_offset,
-                    Some(size),
-                );
-            }
-            EncoderOp::CopyBufferToTexture {
-                source,
-                destination,
-                copy_size,
-            } => {
-                let src_buffer = match client.objects.get(&source.buffer) {
-                    Some(Resource::Buffer(buffer_resource)) => Some(buffer_resource.buffer.clone()),
-                    _ => None,
-                };
-                let dst_texture = match client.objects.get(&destination.texture) {
-                    Some(Resource::Texture(texture_resource)) => {
-                        Some(texture_resource.texture.clone())
-                    }
-                    _ => None,
-                };
-                match (src_buffer, dst_texture) {
-                    (Some(src_buffer), Some(dst_texture)) => {
-                        resources.record_buffer(source.buffer);
-                        resources.record_texture(destination.texture);
-                        encoder.copy_buffer_to_texture(
-                            wgpu::TexelCopyBufferInfo {
-                                buffer: &src_buffer,
-                                layout: source.layout,
+                    size,
+                } => {
+                    let source_resource = match client.objects.get(&source) {
+                        Some(Resource::Buffer(buffer_resource))
+                            if buffer_resource.device == device_id =>
+                        {
+                            Some((
+                                buffer_resource.buffer.clone(),
+                                buffer_resource.size,
+                                buffer_resource.usage,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    let destination_resource = match client.objects.get(&destination) {
+                        Some(Resource::Buffer(buffer_resource))
+                            if buffer_resource.device == device_id =>
+                        {
+                            Some((
+                                buffer_resource.buffer.clone(),
+                                buffer_resource.size,
+                                buffer_resource.usage,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    let (
+                        Some((source_buffer, source_size, source_usage)),
+                        Some((destination_buffer, destination_size, destination_usage)),
+                    ) = (source_resource, destination_resource)
+                    else {
+                        dispatch_one_error(
+                            client,
+                            device_id,
+                            &state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("copy buffer is invalid"),
                             },
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &dst_texture,
-                                mip_level: destination.mip_level,
-                                origin: destination.origin,
-                                aspect: destination.aspect,
-                            },
-                            copy_size,
                         );
-                    }
-                    _ => dispatch_one_error(
-                        client,
-                        device_id,
-                        &state,
-                        GpuErrorData {
-                            kind: GpuErrorKind::Validation,
-                            message: String::from("copyBufferToTexture resource is invalid"),
-                        },
-                    ),
-                }
-            }
-            EncoderOp::CopyTextureToBuffer {
-                source,
-                destination,
-                copy_size,
-            } => {
-                let src_texture = match client.objects.get(&source.texture) {
-                    Some(Resource::Texture(texture_resource)) => {
-                        Some(texture_resource.texture.clone())
-                    }
-                    _ => None,
-                };
-                let dst_buffer = match client.objects.get(&destination.buffer) {
-                    Some(Resource::Buffer(buffer_resource)) => Some(buffer_resource.buffer.clone()),
-                    _ => None,
-                };
-                match (src_texture, dst_buffer) {
-                    (Some(src_texture), Some(dst_buffer)) => {
-                        resources.record_texture(source.texture);
-                        resources.record_buffer(destination.buffer);
-                        encoder.copy_texture_to_buffer(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &src_texture,
-                                mip_level: source.mip_level,
-                                origin: source.origin,
-                                aspect: source.aspect,
+                        continue;
+                    };
+                    let size = size.unwrap_or_else(|| source_size.saturating_sub(source_offset));
+                    let valid = source_usage.contains(wgpu::BufferUsages::COPY_SRC)
+                        && destination_usage.contains(wgpu::BufferUsages::COPY_DST)
+                        && source_offset.is_multiple_of(4)
+                        && destination_offset.is_multiple_of(4)
+                        && size.is_multiple_of(4)
+                        && source_offset
+                            .checked_add(size)
+                            .is_some_and(|end| end <= source_size)
+                        && destination_offset
+                            .checked_add(size)
+                            .is_some_and(|end| end <= destination_size)
+                        && source != destination;
+                    if !valid {
+                        dispatch_one_error(
+                            client,
+                            device_id,
+                            &state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("copyBufferToBuffer range is invalid"),
                             },
-                            wgpu::TexelCopyBufferInfo {
-                                buffer: &dst_buffer,
-                                layout: destination.layout,
-                            },
-                            copy_size,
                         );
+                        continue;
                     }
-                    _ => dispatch_one_error(
-                        client,
-                        device_id,
-                        &state,
-                        GpuErrorData {
-                            kind: GpuErrorKind::Validation,
-                            message: String::from("copyTextureToBuffer resource is invalid"),
-                        },
-                    ),
-                }
-            }
-            EncoderOp::CopyTextureToTexture {
-                source,
-                destination,
-                copy_size,
-            } => {
-                let src_texture = match client.objects.get(&source.texture) {
-                    Some(Resource::Texture(texture_resource)) => {
-                        Some(texture_resource.texture.clone())
-                    }
-                    _ => None,
-                };
-                let dst_texture = match client.objects.get(&destination.texture) {
-                    Some(Resource::Texture(texture_resource)) => {
-                        Some(texture_resource.texture.clone())
-                    }
-                    _ => None,
-                };
-                match (src_texture, dst_texture) {
-                    (Some(src_texture), Some(dst_texture)) => {
-                        resources.record_texture(source.texture);
-                        resources.record_texture(destination.texture);
-                        encoder.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &src_texture,
-                                mip_level: source.mip_level,
-                                origin: source.origin,
-                                aspect: source.aspect,
-                            },
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &dst_texture,
-                                mip_level: destination.mip_level,
-                                origin: destination.origin,
-                                aspect: destination.aspect,
-                            },
-                            copy_size,
-                        );
-                    }
-                    _ => dispatch_one_error(
-                        client,
-                        device_id,
-                        &state,
-                        GpuErrorData {
-                            kind: GpuErrorKind::Validation,
-                            message: String::from("copyTextureToTexture resource is invalid"),
-                        },
-                    ),
-                }
-            }
-            EncoderOp::ClearBuffer {
-                buffer,
-                offset,
-                size,
-            } => {
-                let buffer_resource = match client.objects.get(&buffer) {
-                    Some(Resource::Buffer(buffer_resource)) => {
-                        Some((buffer_resource.buffer.clone(), buffer_resource.size))
-                    }
-                    _ => None,
-                };
-                let Some((buffer_handle, buffer_size)) = buffer_resource else {
-                    dispatch_one_error(
-                        client,
-                        device_id,
-                        &state,
-                        GpuErrorData {
-                            kind: GpuErrorKind::Validation,
-                            message: String::from("clearBuffer buffer is invalid"),
-                        },
+                    resources.record_buffer(source);
+                    resources.record_buffer(destination);
+                    encoder.copy_buffer_to_buffer(
+                        &source_buffer,
+                        source_offset,
+                        &destination_buffer,
+                        destination_offset,
+                        Some(size),
                     );
-                    continue;
-                };
-                let size = size.unwrap_or_else(|| buffer_size.saturating_sub(offset));
-                let valid = offset.is_multiple_of(4)
-                    && size.is_multiple_of(4)
-                    && offset
-                        .checked_add(size)
-                        .is_some_and(|end| end <= buffer_size);
-                if !valid {
-                    dispatch_one_error(
-                        client,
-                        device_id,
-                        &state,
-                        GpuErrorData {
-                            kind: GpuErrorKind::Validation,
-                            message: String::from("clearBuffer range is invalid"),
-                        },
-                    );
-                    continue;
                 }
-                resources.record_buffer(buffer);
-                encoder.clear_buffer(&buffer_handle, offset, Some(size));
-            }
-            EncoderOp::ResolveQuerySet {
-                query_set,
-                first_query,
-                query_count,
-                destination,
-                destination_offset,
-            } => {
-                let query_set_handle = match client.objects.get(&query_set) {
-                    Some(Resource::QuerySet(resource)) => Some(resource.query_set.clone()),
-                    _ => None,
-                };
-                let destination_handle = match client.objects.get(&destination) {
-                    Some(Resource::Buffer(buffer)) => Some(buffer.buffer.clone()),
-                    _ => None,
-                };
-                match (query_set_handle, destination_handle) {
-                    (Some(query_set_handle), Some(destination_handle)) => {
-                        resources.record_query_set(query_set);
-                        resources.record_buffer(destination);
-                        encoder.resolve_query_set(
-                            &query_set_handle,
-                            first_query..first_query.saturating_add(query_count),
-                            &destination_handle,
-                            destination_offset,
-                        )
+                EncoderOp::CopyBufferToTexture {
+                    source,
+                    destination,
+                    copy_size,
+                } => {
+                    let src_buffer = match client.objects.get(&source.buffer) {
+                        Some(Resource::Buffer(buffer_resource)) => {
+                            Some(buffer_resource.buffer.clone())
+                        }
+                        _ => None,
+                    };
+                    let dst_texture = match client.objects.get(&destination.texture) {
+                        Some(Resource::Texture(texture_resource)) => {
+                            Some(texture_resource.texture.clone())
+                        }
+                        _ => None,
+                    };
+                    match (src_buffer, dst_texture) {
+                        (Some(src_buffer), Some(dst_texture)) => {
+                            resources.record_buffer(source.buffer);
+                            resources.record_texture(destination.texture);
+                            encoder.copy_buffer_to_texture(
+                                wgpu::TexelCopyBufferInfo {
+                                    buffer: &src_buffer,
+                                    layout: source.layout,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &dst_texture,
+                                    mip_level: destination.mip_level,
+                                    origin: destination.origin,
+                                    aspect: destination.aspect,
+                                },
+                                copy_size,
+                            );
+                        }
+                        _ => dispatch_one_error(
+                            client,
+                            device_id,
+                            &state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("copyBufferToTexture resource is invalid"),
+                            },
+                        ),
                     }
-                    _ => dispatch_one_error(
-                        client,
-                        device_id,
-                        &state,
-                        GpuErrorData {
-                            kind: GpuErrorKind::Validation,
-                            message: String::from("resolveQuerySet resource is invalid"),
-                        },
-                    ),
+                }
+                EncoderOp::CopyTextureToBuffer {
+                    source,
+                    destination,
+                    copy_size,
+                } => {
+                    let src_texture = match client.objects.get(&source.texture) {
+                        Some(Resource::Texture(texture_resource)) => {
+                            Some(texture_resource.texture.clone())
+                        }
+                        _ => None,
+                    };
+                    let dst_buffer = match client.objects.get(&destination.buffer) {
+                        Some(Resource::Buffer(buffer_resource)) => {
+                            Some(buffer_resource.buffer.clone())
+                        }
+                        _ => None,
+                    };
+                    match (src_texture, dst_buffer) {
+                        (Some(src_texture), Some(dst_buffer)) => {
+                            resources.record_texture(source.texture);
+                            resources.record_buffer(destination.buffer);
+                            encoder.copy_texture_to_buffer(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &src_texture,
+                                    mip_level: source.mip_level,
+                                    origin: source.origin,
+                                    aspect: source.aspect,
+                                },
+                                wgpu::TexelCopyBufferInfo {
+                                    buffer: &dst_buffer,
+                                    layout: destination.layout,
+                                },
+                                copy_size,
+                            );
+                        }
+                        _ => dispatch_one_error(
+                            client,
+                            device_id,
+                            &state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("copyTextureToBuffer resource is invalid"),
+                            },
+                        ),
+                    }
+                }
+                EncoderOp::CopyTextureToTexture {
+                    source,
+                    destination,
+                    copy_size,
+                } => {
+                    let src_texture = match client.objects.get(&source.texture) {
+                        Some(Resource::Texture(texture_resource)) => {
+                            Some(texture_resource.texture.clone())
+                        }
+                        _ => None,
+                    };
+                    let dst_texture = match client.objects.get(&destination.texture) {
+                        Some(Resource::Texture(texture_resource)) => {
+                            Some(texture_resource.texture.clone())
+                        }
+                        _ => None,
+                    };
+                    match (src_texture, dst_texture) {
+                        (Some(src_texture), Some(dst_texture)) => {
+                            resources.record_texture(source.texture);
+                            resources.record_texture(destination.texture);
+                            encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &src_texture,
+                                    mip_level: source.mip_level,
+                                    origin: source.origin,
+                                    aspect: source.aspect,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &dst_texture,
+                                    mip_level: destination.mip_level,
+                                    origin: destination.origin,
+                                    aspect: destination.aspect,
+                                },
+                                copy_size,
+                            );
+                        }
+                        _ => dispatch_one_error(
+                            client,
+                            device_id,
+                            &state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("copyTextureToTexture resource is invalid"),
+                            },
+                        ),
+                    }
+                }
+                EncoderOp::ClearBuffer {
+                    buffer,
+                    offset,
+                    size,
+                } => {
+                    let buffer_resource = match client.objects.get(&buffer) {
+                        Some(Resource::Buffer(buffer_resource)) => {
+                            Some((buffer_resource.buffer.clone(), buffer_resource.size))
+                        }
+                        _ => None,
+                    };
+                    let Some((buffer_handle, buffer_size)) = buffer_resource else {
+                        dispatch_one_error(
+                            client,
+                            device_id,
+                            &state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("clearBuffer buffer is invalid"),
+                            },
+                        );
+                        continue;
+                    };
+                    let size = size.unwrap_or_else(|| buffer_size.saturating_sub(offset));
+                    let valid = offset.is_multiple_of(4)
+                        && size.is_multiple_of(4)
+                        && offset
+                            .checked_add(size)
+                            .is_some_and(|end| end <= buffer_size);
+                    if !valid {
+                        dispatch_one_error(
+                            client,
+                            device_id,
+                            &state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("clearBuffer range is invalid"),
+                            },
+                        );
+                        continue;
+                    }
+                    resources.record_buffer(buffer);
+                    encoder.clear_buffer(&buffer_handle, offset, Some(size));
+                }
+                EncoderOp::ResolveQuerySet {
+                    query_set,
+                    first_query,
+                    query_count,
+                    destination,
+                    destination_offset,
+                } => {
+                    let query_set_handle = match client.objects.get(&query_set) {
+                        Some(Resource::QuerySet(resource)) => Some(resource.query_set.clone()),
+                        _ => None,
+                    };
+                    let destination_handle = match client.objects.get(&destination) {
+                        Some(Resource::Buffer(buffer)) => Some(buffer.buffer.clone()),
+                        _ => None,
+                    };
+                    match (query_set_handle, destination_handle) {
+                        (Some(query_set_handle), Some(destination_handle)) => {
+                            resources.record_query_set(query_set);
+                            resources.record_buffer(destination);
+                            encoder.resolve_query_set(
+                                &query_set_handle,
+                                first_query..first_query.saturating_add(query_count),
+                                &destination_handle,
+                                destination_offset,
+                            )
+                        }
+                        _ => dispatch_one_error(
+                            client,
+                            device_id,
+                            &state,
+                            GpuErrorData {
+                                kind: GpuErrorKind::Validation,
+                                message: String::from("resolveQuerySet resource is invalid"),
+                            },
+                        ),
+                    }
                 }
             }
         }
-    }
-    if client.error_generated.get() {
-        client.objects.insert(command_buffer_id, Resource::Invalid);
-        return;
-    }
-    let command_buffer = encoder.finish();
-    // Step 5: Set commandBuffer.[[used_bind_groups]] to this.[[used_bind_groups]].
-    // Note: the resources the command buffer uses are checked for availability
-    // at submit, not here.
-    client.objects.insert(
-        command_buffer_id,
-        Resource::CommandBuffer {
-            device: device_id,
-            buffer: Some(command_buffer),
-            resources,
-        },
+        if client.error_generated.get() {
+            client.objects.insert(command_buffer_id, Resource::Invalid);
+            return;
+        }
+        let command_buffer = encoder.finish();
+        // Step 5: Set commandBuffer.[[used_bind_groups]] to this.[[used_bind_groups]].
+        // Note: the resources the command buffer uses are checked for availability
+        // at submit, not here.
+        client.objects.insert(
+            command_buffer_id,
+            Resource::CommandBuffer {
+                device: device_id,
+                buffer: Some(command_buffer),
+                resources,
+            },
+        );
+    });
+    let mut args = vec![
+        trace::trace_id(client.client, command_buffer_id),
+        trace::trace_id(client.client, device_id),
+        String::from(if errored { "errored" } else { "ok" }),
+        String::from("commandBuffer"),
+    ];
+    args.extend(
+        dependencies
+            .iter()
+            .map(|id| trace::trace_id(client.client, *id)),
     );
+    trace_event(client, "Finish", args);
 }
 
 /// Encodes the recorded render pass operations into the wgpu command encoder

@@ -264,7 +264,7 @@ async function commandBufferSubmitRules() {
   duplicateEncoder.clearBuffer(target, 0, 16);
   const duplicate = duplicateEncoder.finish();
   device.queue.submit([duplicate, duplicate]);
-  // An empty commandBuffers list holds nothing and records no FlushDevice.
+  // An empty commandBuffers list holds nothing and records no SubmitQueues.
   device.queue.submit([]);
   await device.queue.onSubmittedWorkDone();
 }

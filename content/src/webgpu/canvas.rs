@@ -413,7 +413,7 @@ pub(crate) fn take_presentations(
             if let Err(error) = graphics_sender.send(command) {
                 log::error!("failed to send WebGPU Present command: {error}");
             }
-            global_scope.set_webgpu_needs_flush(false);
+            global_scope.set_webgpu_needs_submit_queues(false);
         }
         Ok(taken
             .into_iter()

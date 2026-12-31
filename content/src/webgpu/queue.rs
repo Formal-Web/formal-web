@@ -76,9 +76,8 @@ impl GpuQueue {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1: Issue the subsequent steps on the Device timeline of this:
-        // Note: the device-timeline steps run in the graphics process's
-        // handle_submit; the command buffer ids travel to the backend, which
-        // holds them until the next flush.
+        // Note: the command buffer ids travel to the backend, which batches
+        // them for the next SubmitQueues.
         let queue = self.handle.id();
         let ids: Vec<ObjectId> = command_buffers
             .iter()
@@ -97,7 +96,7 @@ impl GpuQueue {
             },
         )?;
         with_global_scope(ec, |global_scope, _ec| {
-            global_scope.set_webgpu_needs_flush(true);
+            global_scope.set_webgpu_needs_submit_queues(true);
             Ok(())
         })
     }
@@ -108,7 +107,6 @@ impl GpuQueue {
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
-        // Note: These are the Content timeline steps of GPUQueue.onSubmittedWorkDone; the Device timeline synchronization steps run in graphics handle_on_submitted_work_done and the later Content timeline step runs in resolve_on_submitted_work_done.
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
@@ -161,7 +159,6 @@ impl GpuQueue {
                 request.0
             );
         };
-        // Note: This is the "Content timeline steps" block issued by step 2 (Device timeline) of GPUQueue.onSubmittedWorkDone; the call-time content timeline steps ran in on_submitted_work_done.
         // Step 1: Resolve promise.
         log_tla_event(
             ec,
@@ -233,8 +230,7 @@ impl GpuQueue {
         }
         let contents = bytes[start..end_byte].to_vec();
         // Step 7: Issue the subsequent steps on the Device timeline of this.
-        // Note: the device timeline validation steps run in the backend; the
-        // bytes are copied into shared memory before returning.
+        // Note: the bytes are copied into shared memory before returning.
         let mut shmem = HashMap::new();
         shmem.insert(0usize, IpcSharedRegion::from_bytes(&contents));
         let queue = self.handle.id();

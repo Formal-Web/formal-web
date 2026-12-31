@@ -59,24 +59,25 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
   content device wrapper exists; device operations use the owning device's
   id). It consumes `deviceTimelineQueues`, creates and updates internal
   objects (`owners`, `kinds`, `invalid`, `lost`, `destroyed`, `unavailable`,
-  `dependencies`), calls into wgpu by appending a job to the target queue
-  timeline queue, and appends the content-timeline steps issued by device loss
-  and device-lost listener completion. `Submit` models `handle_submit`'s
-  validation and holding of command buffers in `heldSubmits`; an empty
-  `commandBuffers` list holds nothing because `flush_device` returns early and
-  the trace has no `FlushDevice`; `Submit` also requires `message.args = cbs`,
-  so the submitted list is the one content traced. `UnmapDevice` has a cancel
-  path that consumes an `unmap` message without the unavailable assertion when
-  content cancelled a pending map whose validation failed. `FlushDevice`
-  requires non-empty held
-  submits and adds the Queue timeline submit jobs when `flush_device` calls
-  `wgpu::Queue::submit` (from content's end-of-task `DeviceTimeline::Flush` or
-  before an operation that needs prior queue work submitted); `FlushDevice`
-  has no protocol message of its own and fires only on that trace event.
-  `MapComplete` accepts an `aborted` result only after the map promise has
-  settled (the unmap cancellation path), so removing an earlier map job cannot
-  let a later work-done job complete first. `WorkDoneComplete` requires its
-  job to be the first map/work-done job on the queue timeline.
+  `dependencies`), queues Queue-timeline jobs either directly on the target
+  queue timeline or into the device's `pendingQueueSteps` batch when a batch
+  is already pending, and appends the content-timeline steps issued by device
+  loss and device-lost listener completion. `Submit` models `handle_submit`'s
+  validation and batching of command buffers in `pendingQueueSteps`; an empty
+  `commandBuffers` list holds nothing because `submit_queues` returns early
+  and the trace has no `SubmitQueues`; `Submit` also requires
+  `message.args = cbs`, so the submitted list is the one content traced.
+  `UnmapDevice` has a cancel path that consumes an `unmap` message without the
+  unavailable assertion when content cancelled a pending map whose validation
+  failed. `SubmitQueues` requires a non-empty batch and appends the batched
+  Queue-timeline jobs (submit, queue writes, parked map/work-done steps) in
+  order when `submit_queues` runs at a batching boundary: content's end-of-task
+  `DeviceTimeline::SubmitQueues` or canvas presentation. It has no protocol
+  method of its own and fires only on that trace event. `MapComplete` accepts
+  an `aborted` result only after the map promise has settled (the unmap
+  cancellation path), so removing an earlier map job cannot let a later
+  work-done job complete first. `WorkDoneComplete` requires its job to be the
+  first map/work-done job on the queue timeline.
   `CompleteQueueJob` is an internal, untraced action that drains the head
   submit/write queue job; it stands for execution inside wgpu, which the model
   does not trace. `AdapterReady`, `DeviceReady`, `PipelineComplete`, and
@@ -182,23 +183,23 @@ Device timeline actions:
 |---|---|---|---|
 | `RequestAdapterDevice` | head `requestAdapter` for the call and adapter; not already pending | dequeues the message and marks the request pending | step 1 `featureLevel` check, step 2 downgrade and step 3 adapter selection are folded into the asynchronous `AdapterReady` continuation |
 | `RequestDeviceDevice` | head `requestDevice` matches the call, adapter and device; adapter is a valid backend adapter; queue id fresh | dequeues the message and marks the request pending | step 1/2 feature and limit checks are abstracted into `DeviceReady`'s outcome; expired-adapter/lost-device branch is not modeled; step 3.5 consumption happens in `DeviceReady` |
-| `OnSubmittedWorkDoneDevice` | head `workDone`; backend device; `HeldSubmits(device) = <<>>` | dequeues; live device enqueues a `workDone` queue job, lost device enqueues a direct resolve message | the empty-held guard is the code's flush-before-register order, not a spec condition; the queue job represents device step 1's event on completion of currently-enqueued operations; step 2's listener becomes the content message |
+| `OnSubmittedWorkDoneDevice` | head `workDone`; backend device | dequeues; live device enqueues a `workDone` queue job directly or appends it to `pendingQueueSteps`, lost device enqueues a direct resolve message | the queue job represents device step 1's event on completion of currently-enqueued operations and is parked behind any pending batch; step 2's listener becomes the content message |
 | `GetCompilationInfoDevice` | head `compilationInfo` for the call and module; backend device | live device records a pending device event; lost device enqueues a direct resolve message (device steps 1–2) | shader-module creation completion is abstracted into the pending event resolved by `CompilationInfoComplete`; lost-device resolution follows the skipped-steps rule |
-| `UnmapDevice` | head `unmap`; buffer owned with buffer kind; either buffer unavailable (normal path) or not unavailable with no write update (pending-map cancel path); `HeldSubmits(device) = <<>>` | normal path dequeues, enqueues a write buffer update when present, removes buffer from `unavailable`; cancel path dequeues without touching unavailable or the queue (device steps 1–4) | step 1 validity is approximated by ownership/kind; step 2's assertion is the `unavailable` guard on the normal path; the cancel path follows content issuing device cancellation steps for a pending map whose validation failed, where the spec's unmap returns before device steps; the queue job represents step 3.1.1's write; the empty-held guard is the code flush barrier |
-| `Submit` | head `submit` whose command buffer list equals `message.args`; backend queue belongs to the device | validation bookkeeping (step 1), command buffer invalidation (step 2.1), lost-device invalidation; accepted non-empty submits append a `submit` job to `heldSubmits` | step 3's Queue timeline execution is deferred to `FlushDevice` and completed by `CompleteQueueJob`; an empty list holds nothing because `flush_device` returns early; the generated error is the `errored` argument plus a `DispatchError` action |
-| `FlushDevice` | backend device and queue not lost; `HeldSubmits(device)` is non-empty; queue has room | moves held submit jobs to the queue timeline and clears `heldSubmits` | no protocol method of its own: it models `flush_device` called from content's end-of-task `Flush` or before an operation that needs prior queue work; the moved jobs are the Queue timeline steps of `submit` |
+| `UnmapDevice` | head `unmap`; buffer owned with buffer kind; either buffer unavailable (normal path) or not unavailable with no write update (pending-map cancel path) | normal path dequeues, queues a write buffer update when present directly or in `pendingQueueSteps`, removes buffer from `unavailable`; cancel path dequeues without touching unavailable or the queue (device steps 1–4) | step 1 validity is approximated by ownership/kind; step 2's assertion is the `unavailable` guard on the normal path; the cancel path follows content issuing device cancellation steps for a pending map whose validation failed, where the spec's unmap returns before device steps; the queue job represents step 3.1.1's write |
+| `Submit` | head `submit` whose command buffer list equals `message.args`; backend queue belongs to the device | validation bookkeeping (step 1), command buffer invalidation (step 2.1), lost-device invalidation; accepted non-empty submits append a `submit` job to `pendingQueueSteps` | step 3's Queue timeline execution is deferred to `SubmitQueues` and completed by `CompleteQueueJob`; an empty list holds nothing because `submit_queues` returns early; the generated error is the `errored` argument plus a `DispatchError` action |
+| `SubmitQueues` | backend device and queue not lost; `PendingQueueSteps(device)` is non-empty; queue has room | moves the batched Queue-timeline jobs to the queue timeline in order and clears `pendingQueueSteps` | no protocol method of its own: it models `submit_queues` called from content's end-of-task `DeviceTimeline::SubmitQueues` or canvas presentation; the moved jobs are the Queue timeline steps of submit, queue writes and parked map/work-done continuations |
 | `CompleteQueueJob` | backend device and queue not lost; queue head is a `submit`, `writeBuffer`, `writeTexture` or `unmapWrite` job | removes the head job | internal untraced transition: execution happens inside wgpu; without it the bounded queue fills with submit/write jobs forever |
-| `WriteBuffer` | head `writeBuffer`; backend queue belongs to the device; `HeldSubmits(device) = <<>>` | validation bookkeeping (step 1); accepted write enqueues a `writeBuffer` queue job (step 2 / queue step 1) | the queue job executes out of model; `CompleteQueueJob` removes it; the empty-held guard is the code flush barrier |
-| `WriteTexture` | head `writeTexture`; backend queue belongs to the device; `HeldSubmits(device) = <<>>` | validation bookkeeping for taint and destroyed texture (step 3); accepted write enqueues a `writeTexture` queue job (step 4 / queue step 9) | `validating texture buffer copy` is not modeled; only the object and taint conditions are; execution is out of model and removed by `CompleteQueueJob`; the empty-held guard is the code flush barrier |
-| `MapAsyncDevice` | head `mapAsync` for the call, device and buffer; `HeldSubmits(device) = <<>>` | validation bookkeeping for steps 2–3; accepted map enqueues a `map` queue job; error/lost case enqueues a rejection message | range-size defaulting runs in content; step 4's unavailability is the separate `SetUnavailable` state action; step 5's completion is `MapComplete`; the empty-held guard is the code flush barrier |
-| `PushErrorScope` | head `pushErrorScope`; device; `HeldSubmits(device) = <<>>`; stack below `QueueBound` | dequeues and pushes a new scope with the filter (device steps 1–3) | the stack bound is model finiteness, not spec; the empty-held guard follows the code's flush before the scope change |
+| `WriteBuffer` | head `writeBuffer`; backend queue belongs to the device | validation bookkeeping (step 1); accepted write queues a `writeBuffer` job (step 2 / queue step 1) directly or in `pendingQueueSteps` | the queue job executes out of model; `CompleteQueueJob` removes it |
+| `WriteTexture` | head `writeTexture`; backend queue belongs to the device | validation bookkeeping for taint and destroyed texture (step 3); accepted write queues a `writeTexture` job (step 4 / queue step 9) directly or in `pendingQueueSteps` | `validating texture buffer copy` is not modeled; only the object and taint conditions are; execution is out of model and removed by `CompleteQueueJob` |
+| `MapAsyncDevice` | head `mapAsync` for the call, device and buffer | validation bookkeeping for steps 2–3; accepted map queues a `map` job directly or parks it in `pendingQueueSteps`; error/lost case enqueues a rejection message | range-size defaulting runs in content; step 4's unavailability is the separate `SetUnavailable` state action; step 5's completion is `MapComplete`, which runs after `SubmitQueues` hands the parked map to wgpu |
+| `PushErrorScope` | head `pushErrorScope`; device; stack below `QueueBound` | dequeues and pushes a new scope with the filter (device steps 1–3) | the stack bound is model finiteness, not spec |
 | `Create` | head `createObject` or async pipeline creation for the device/object/kind; backend device; object not already owned | records owner, kind, dependencies and invalidity bookkeeping; async pipelines add a pending event | merges the object-creation initialisation steps of every create method; descriptors, limits and shader compilation are abstracted into `errored` and dependency taint; asynchronous pipeline creation resolves in `PipelineComplete`; contagious invalidity is the dependency set |
 | `Finish` | head `createObject` with kind `commandBuffer`; backend device; object fresh | records owner, kind, dependencies and invalidity; adds the object to `commandBuffers` (device steps 1–5) | command recording/command-list contents are not modeled, only dependencies and invalidity; validation conditions are abstracted into `errored` |
-| `PopErrorScope` | head `popErrorScope`; `HeldSubmits(device) = <<>>`; result constrained by lost, empty stack, or an error in the popped scope | dequeues; enqueues a resolve/reject content message; pops the scope when not lost/empty (device steps 1–5) | lost resolves `null`; empty stack rejects `OperationError`; any item in the scope's error set may be selected, matching the spec's unspecified choice; empty-held guard is the code flush barrier |
+| `PopErrorScope` | head `popErrorScope`; result constrained by lost, empty stack, or an error in the popped scope | dequeues; enqueues a resolve/reject content message; pops the scope when not lost/empty (device steps 1–5) | lost resolves `null`; empty stack rejects `OperationError`; any item in the scope's error set may be selected, matching the spec's unspecified choice |
 | `DestroyObject` | head `destroyBuffer`/`destroyTexture`/`destroyQuerySet` matches the owned object's kind and it is not already destroyed | dequeues; adds to `destroyed`; removes from `unavailable` (the three destroy algorithms' device step 1) | one action covers the three destroy methods; buffer destroy's content `unmap()` is a separate `BufferUnmapCall` |
 | `SetUnavailable` | owned, valid, non-destroyed buffer not already unavailable | adds buffer to `unavailable` | an abstract state transition for the trace's `SetUnavailable` event (createBuffer device step / mapAsync step 4), not a standalone spec algorithm; the mappedAtCreation mapping is installed by `CreateObject` |
 | `SetAvailable` | buffer exists, is unavailable and not destroyed | removes buffer from `unavailable` (unmap step 4 / map failure recovery) | an abstract state transition for the trace's `SetAvailable` event; the spec step belongs to the enclosing unmap/map algorithm |
-| `LoseDevice` | backend device not lost; `destroyed` reason needs head `destroyDevice`; `unknown` reason is spontaneous | invalidates/loses the device (step 1); clears pending device events (step 3); queues `deviceLost`, lost map/work-done and pending compilation-info messages (step 2); clears held submits and drops unfinished map/work-done queue jobs | `unknown` models the backend device-lost event without a script call; `KeepUnfinishedJobs` leaves submit/write execution jobs in the queue because they have no promise; `device.lost` is resolved by `DeviceLostResolved` |
+| `LoseDevice` | backend device not lost; `destroyed` reason needs head `destroyDevice`; `unknown` reason is spontaneous | invalidates/loses the device (step 1); clears pending device events (step 3); queues `deviceLost`, lost map/work-done and pending compilation-info messages (step 2); clears `pendingQueueSteps` and drops unfinished map/work-done queue jobs | `unknown` models the backend device-lost event without a script call; `KeepUnfinishedJobs` leaves submit/write execution jobs in the queue because they have no promise; `device.lost` is resolved by `DeviceLostResolved` |
 | `AdapterReady` | pending requestAdapter event; outcome is adapter or null | enqueues the resolution message; success records the backend adapter and state (remaining steps of requestAdapter) | asynchronous continuation of device step 3; not a Queue timeline step |
 | `DeviceReady` | pending requestDevice event; outcome created or operation-error | enqueues the resolution message; success records backend device/queue and consumes the adapter (requestDevice steps 3.4–3.5) | asynchronous continuation of device step 3.4; feature/limit validation outcomes are collapsed into `operation-error` |
 | `PipelineComplete` | pending compute/render pipeline event; object owned with matching kind | enqueues the pipeline resolution or error message (pipeline listener steps 1–3) | asynchronous continuation of pipeline creation; not a Queue timeline step |
@@ -257,7 +258,7 @@ Content traces script calls and settlements (`MapAsyncCall`,
 `UncapturedError` and `DeviceLostResolved`). `CreateObject` carries the
 `mappedAtCreation` flag before the timeline argument. Graphics traces
 device-timeline calls (`Create`,
-`Finish`, `Submit`, `FlushDevice`, `WriteBuffer`, `WriteTexture`, `MapAsyncDevice`,
+`Finish`, `Submit`, `SubmitQueues`, `WriteBuffer`, `WriteTexture`, `MapAsyncDevice`,
 `UnmapDevice`, `RequestAdapterDevice`, `RequestDeviceDevice`,
 `OnSubmittedWorkDoneDevice`, `GetCompilationInfoDevice`, `SetUnavailable`,
 `SetAvailable`, `DestroyObject`, `LoseDevice`, `DeviceLostResolved`,
@@ -267,10 +268,10 @@ asynchronous continuations
 resource usage scope validations (`UsageScopeEntry` and `UsageScopeResult`,
 emitted at compute dispatch, render pass end and render bundle finish), and
 queue-timeline completions (`MapComplete`, `WorkDoneComplete`). `Submit` is
-traced when graphics validates and holds the command buffers; `FlushDevice` is
-traced when `flush_device` hands held command buffers (including canvas blit
-submissions) to wgpu. `CompleteQueueJob` is not traced; it exists only in the
-base model to drain execution jobs. Every WebGPU
+traced when graphics validates and batches the command buffers; `SubmitQueues`
+is traced when `submit_queues` runs the batched queue steps (including canvas
+blit submissions) on wgpu. `CompleteQueueJob` is not traced; it exists only in
+the base model to drain execution jobs. Every WebGPU
 trace event carries the client's content timeline id as its last argument. The
 model comments map each action to the corresponding WebGPU algorithm steps,
 and each property quotes the spec prose or step it checks.

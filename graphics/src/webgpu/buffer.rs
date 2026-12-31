@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use crossbeam_channel::Sender;
 use ipc::{IpcSharedRegion, SharedBytes};
 use ipc_messages::webgpu::{ContentTimelineSteps, MapResult, ObjectId, RequestId};
-use log::error;
 use wgpu::MapMode;
 use wgpu_types::BufferDescriptor;
 
 use super::{
-    BackendEvent, ContentTimeline, GpuErrorData, GpuErrorKind, Resource, device_state,
-    dispatch_one_error, flush_device, queue_device, send_poll_request, trace, trace_event,
+    BackendEvent, ContentTimeline, GpuErrorData, GpuErrorKind, PendingQueueStep, Resource,
+    device_state, dispatch_one_error, queue_device, run_device_operation, send_poll_request,
+    start_map_async, trace, trace_event,
 };
 
 pub(super) struct BufferResource {
@@ -41,82 +41,88 @@ pub(super) fn handle_create_buffer(
     buffer_id: ObjectId,
     descriptor: BufferDescriptor<String>,
 ) {
-    // Step 1: If any of the following requirements are unmet, generate a validation error, invalidate b and return.
-    let Some(state) = device_state(client, device_id) else {
-        client.objects.insert(buffer_id, Resource::Invalid);
-        return;
-    };
-    let (lost, max_buffer_size) = {
-        let state = state.borrow();
-        (state.lost, state.webgpu_limits.max_buffer_size)
-    };
-    let usage_bits = descriptor.usage.bits();
-    let map_read = 0x0001;
-    let map_write = 0x0002;
-    let copy_src = 0x0004;
-    let copy_dst = 0x0008;
-    let invalid_usage = usage_bits == 0
-        || usage_bits & !0x03ff != 0
-        || (usage_bits & map_read != 0 && usage_bits & !(copy_dst | map_read) != 0)
-        || (usage_bits & map_write != 0 && usage_bits & !(copy_src | map_write) != 0);
-    let validation_message = if lost {
-        Some(String::from("device is lost"))
-    } else if invalid_usage {
-        Some(String::from("buffer usage is invalid"))
-    } else if descriptor.size > max_buffer_size {
-        Some(String::from("buffer size exceeds maxBufferSize"))
-    } else {
-        None
-    };
-    if let Some(message) = validation_message {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message,
-            },
-        );
-        client.objects.insert(buffer_id, Resource::Invalid);
-        return;
-    }
-    let device = state.borrow().device.clone();
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(descriptor.label.as_str()),
-        size: descriptor.size,
-        usage: descriptor.usage,
-        mapped_at_creation: descriptor.mapped_at_creation,
-    });
-    client.objects.insert(
-        buffer_id,
-        Resource::Buffer(BufferResource {
-            device: device_id,
-            buffer,
+    let errored = run_device_operation(client, device_id, |client| {
+        // Step 1: If any of the following requirements are unmet, generate a validation error, invalidate b and return.
+        let Some(state) = device_state(client, device_id) else {
+            client.objects.insert(buffer_id, Resource::Invalid);
+            return;
+        };
+        let (lost, max_buffer_size) = {
+            let state = state.borrow();
+            (state.lost, state.webgpu_limits.max_buffer_size)
+        };
+        let usage_bits = descriptor.usage.bits();
+        let map_read = 0x0001;
+        let map_write = 0x0002;
+        let copy_src = 0x0004;
+        let copy_dst = 0x0008;
+        let invalid_usage = usage_bits == 0
+            || usage_bits & !0x03ff != 0
+            || (usage_bits & map_read != 0 && usage_bits & !(copy_dst | map_read) != 0)
+            || (usage_bits & map_write != 0 && usage_bits & !(copy_src | map_write) != 0);
+        let validation_message = if lost {
+            Some(String::from("device is lost"))
+        } else if invalid_usage {
+            Some(String::from("buffer usage is invalid"))
+        } else if descriptor.size > max_buffer_size {
+            Some(String::from("buffer size exceeds maxBufferSize"))
+        } else {
+            None
+        };
+        if let Some(message) = validation_message {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message,
+                },
+            );
+            client.objects.insert(buffer_id, Resource::Invalid);
+            return;
+        }
+        let device = state.borrow().device.clone();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(descriptor.label.as_str()),
             size: descriptor.size,
             usage: descriptor.usage,
-            destroyed: false,
-            mapped: descriptor.mapped_at_creation,
-            map_mode: descriptor.mapped_at_creation.then_some(MapMode::Write),
-            map_offset: 0,
-            map_size: descriptor.size,
-            current_map: None,
-        }),
+            mapped_at_creation: descriptor.mapped_at_creation,
+        });
+        client.objects.insert(
+            buffer_id,
+            Resource::Buffer(BufferResource {
+                device: device_id,
+                buffer,
+                size: descriptor.size,
+                usage: descriptor.usage,
+                destroyed: false,
+                mapped: descriptor.mapped_at_creation,
+                map_mode: descriptor.mapped_at_creation.then_some(MapMode::Write),
+                map_offset: 0,
+                map_size: descriptor.size,
+                current_map: None,
+            }),
+        );
+    });
+    trace_event(
+        client,
+        "Create",
+        vec![
+            trace::trace_id(client.client, buffer_id),
+            trace::trace_id(client.client, device_id),
+            String::from(if errored { "errored" } else { "ok" }),
+            String::from("buffer"),
+        ],
     );
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-destroy>
 /// Device timeline steps:
 pub(super) fn handle_destroy_buffer(client: &mut ContentTimeline, buffer_id: ObjectId) {
-    let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
+    let Some(Resource::Buffer(_)) = client.objects.get(&buffer_id) else {
         return;
     };
-    let device = buffer_resource.device;
-    if let Some(state) = device_state(client, device) {
-        // Note: flush_device submits held command buffers before the state
-        // change so queued work still observes the buffer.
-        flush_device(client, &state);
-    }
     let mut destroyed = false;
     if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id)
         && !buffer_resource.destroyed
@@ -156,57 +162,37 @@ pub(super) fn handle_map_async(
     offset: u64,
     size: u64,
 ) {
-    // Note: this handler runs the device-timeline validation steps of
-    // GPUBuffer.mapAsync (device-timeline steps 1-4); the content timeline
-    // steps run in content/src/webgpu/buffer.rs.
-    let Some(state) = device_state(client, device_id) else {
-        client.queue_global_task_for_gpudevice(
-            device_id,
-            ContentTimelineSteps::Map {
-                request,
-                result: MapResult::Failed { aborted: false },
-            },
-        );
-        return;
-    };
-    if state.borrow().lost {
-        client.queue_global_task_for_gpudevice(
-            device_id,
-            ContentTimelineSteps::Map {
-                request,
-                result: MapResult::Failed { aborted: true },
-            },
-        );
-        return;
-    }
-    if !matches!(client.objects.get(&buffer_id), Some(Resource::Buffer(_))) {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("buffer is invalid"),
-            },
-        );
-        client.queue_global_task_for_gpudevice(
-            device_id,
-            ContentTimelineSteps::Map {
-                request,
-                result: MapResult::Failed { aborted: false },
-            },
-        );
-        return;
-    }
-    flush_device(client, &state);
-    let (buffer_handle, buffer_size, usage, destroyed) = match client.objects.get(&buffer_id) {
-        Some(Resource::Buffer(buffer_resource)) => (
-            buffer_resource.buffer.clone(),
-            buffer_resource.size,
-            buffer_resource.usage,
-            buffer_resource.destroyed,
-        ),
-        _ => {
+    let errored = run_device_operation(client, device_id, |client| {
+        let Some(state) = device_state(client, device_id) else {
+            client.queue_global_task_for_gpudevice(
+                device_id,
+                ContentTimelineSteps::Map {
+                    request,
+                    result: MapResult::Failed { aborted: false },
+                },
+            );
+            return;
+        };
+        if state.borrow().lost {
+            client.queue_global_task_for_gpudevice(
+                device_id,
+                ContentTimelineSteps::Map {
+                    request,
+                    result: MapResult::Failed { aborted: true },
+                },
+            );
+            return;
+        }
+        if !matches!(client.objects.get(&buffer_id), Some(Resource::Buffer(_))) {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("buffer is invalid"),
+                },
+            );
             client.queue_global_task_for_gpudevice(
                 device_id,
                 ContentTimelineSteps::Map {
@@ -216,88 +202,125 @@ pub(super) fn handle_map_async(
             );
             return;
         }
-    };
-    // Step 1: If size is undefined:
-    // Step 2: If any of the following conditions are unsatisfied: this.[[device]] must be valid.
-    // Step 2.1: Set deviceLost to true.
-    // Step 2.2: Issue the map failure steps on contentTimeline.
-    // Step 2.3: Return.
-    // Note: the lost-device branch already returned above with MapResult::Failed
-    // { aborted: true }; the map failure content steps run in content.
-    // Step 3: If any of the following conditions are unsatisfied: this must be valid, this.[[internal state]] is "available", offset is a multiple of 8, rangeSize is a multiple of 4, offset + rangeSize ≤ this.size, mode contains only bits defined in GPUMapMode, mode contains exactly one of READ or WRITE, If mode contains READ then this.usage must contain MAP_READ, If mode contains WRITE then this.usage must contain MAP_WRITE. Then: Set deviceLost to false. Issue the map failure steps on contentTimeline. Generate a validation error. Return.
-    // Note: the rangeSize defaulting (step 1) ran in content before the call;
-    // the checks below cover the remaining step 3 conditions. The content
-    // timeline map failure steps run when this reply returns Failed.
-    let valid_mode = matches!(mode_flags, 0x1 | 0x2);
-    let mut validation_message = None;
-    if destroyed {
-        validation_message = Some(String::from("buffer is destroyed"));
-    } else if !valid_mode {
-        validation_message = Some(String::from("map mode must be READ or WRITE"));
-    } else if !offset.is_multiple_of(8) {
-        validation_message = Some(String::from("map offset must be a multiple of 8"));
-    } else if !size.is_multiple_of(4) {
-        validation_message = Some(String::from("map size must be a multiple of 4"));
-    } else if offset.checked_add(size).is_none_or(|end| end > buffer_size) {
-        validation_message = Some(String::from("map range is outside the buffer"));
-    } else if mode_flags == 0x1 && !usage.contains(wgpu::BufferUsages::MAP_READ) {
-        validation_message = Some(String::from("buffer usage does not include MAP_READ"));
-    } else if mode_flags == 0x2 && !usage.contains(wgpu::BufferUsages::MAP_WRITE) {
-        validation_message = Some(String::from("buffer usage does not include MAP_WRITE"));
-    }
-    if let Some(message) = validation_message {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message,
-            },
-        );
-        client.queue_global_task_for_gpudevice(
-            device_id,
-            ContentTimelineSteps::Map {
-                request,
-                result: MapResult::Failed { aborted: false },
-            },
-        );
-        return;
-    }
-    // Step 4: Set this.[[internal state]] to "unavailable".
-    let map_mode = if mode_flags == 0x1 {
-        MapMode::Read
-    } else {
-        MapMode::Write
-    };
-    if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id) {
-        buffer_resource.current_map = Some(request);
-        buffer_resource.map_mode = Some(map_mode);
-        buffer_resource.map_offset = offset;
-        buffer_resource.map_size = size;
-        buffer_resource.mapped = false;
-    }
-    // Step 5: When either of the following events occur (whichever comes first), or if either has already occurred: The device timeline becomes informed of the completion of an unspecified queue timeline point after the completion of currently-enqueued operations that use this and no later than the completion of all currently-enqueued operations (regardless of whether they use this); this.[[device]] becomes lost. Then issue the subsequent steps on the device timeline of this.[[device]].
-    // Note: the wgpu map callback reports the completion through
-    // BackendEvent::Map to handle_map_callback.
-    let callback_tx = event_tx.clone();
-    let callback_client = client.client;
-    let callback_device = device_id;
-    let callback_buffer = buffer_id;
-    buffer_handle
-        .slice(offset..offset + size)
-        .map_async(map_mode, move |result| {
-            if let Err(send_error) = callback_tx.send(BackendEvent::Map {
-                client: callback_client,
-                device: callback_device,
-                buffer: callback_buffer,
-                request,
-                success: result.is_ok(),
-            }) {
-                error!("[webgpu] failed to report map result: {send_error}");
+        let (buffer_handle, buffer_size, usage, destroyed) = match client.objects.get(&buffer_id) {
+            Some(Resource::Buffer(buffer_resource)) => (
+                buffer_resource.buffer.clone(),
+                buffer_resource.size,
+                buffer_resource.usage,
+                buffer_resource.destroyed,
+            ),
+            _ => {
+                client.queue_global_task_for_gpudevice(
+                    device_id,
+                    ContentTimelineSteps::Map {
+                        request,
+                        result: MapResult::Failed { aborted: false },
+                    },
+                );
+                return;
             }
-        });
-    send_poll_request(&state, event_tx);
+        };
+        // Step 1: If size is undefined:
+        // Step 2: If any of the following conditions are unsatisfied: this.[[device]] must be valid.
+        // Step 2.1: Set deviceLost to true.
+        // Step 2.2: Issue the map failure steps on contentTimeline.
+        // Step 2.3: Return.
+        // Note: the lost-device branch already returned above with MapResult::Failed
+        // { aborted: true }; the map failure content steps run in content.
+        // Step 3: If any of the following conditions are unsatisfied: this must be valid, this.[[internal state]] is "available", offset is a multiple of 8, rangeSize is a multiple of 4, offset + rangeSize ≤ this.size, mode contains only bits defined in GPUMapMode, mode contains exactly one of READ or WRITE, If mode contains READ then this.usage must contain MAP_READ, If mode contains WRITE then this.usage must contain MAP_WRITE. Then: Set deviceLost to false. Issue the map failure steps on contentTimeline. Generate a validation error. Return.
+        // Note: the rangeSize defaulting (step 1) ran in content before the call;
+        // the checks below cover the remaining step 3 conditions. The content
+        // timeline map failure steps run when this reply returns Failed.
+        let valid_mode = matches!(mode_flags, 0x1 | 0x2);
+        let mut validation_message = None;
+        if destroyed {
+            validation_message = Some(String::from("buffer is destroyed"));
+        } else if !valid_mode {
+            validation_message = Some(String::from("map mode must be READ or WRITE"));
+        } else if !offset.is_multiple_of(8) {
+            validation_message = Some(String::from("map offset must be a multiple of 8"));
+        } else if !size.is_multiple_of(4) {
+            validation_message = Some(String::from("map size must be a multiple of 4"));
+        } else if offset.checked_add(size).is_none_or(|end| end > buffer_size) {
+            validation_message = Some(String::from("map range is outside the buffer"));
+        } else if mode_flags == 0x1 && !usage.contains(wgpu::BufferUsages::MAP_READ) {
+            validation_message = Some(String::from("buffer usage does not include MAP_READ"));
+        } else if mode_flags == 0x2 && !usage.contains(wgpu::BufferUsages::MAP_WRITE) {
+            validation_message = Some(String::from("buffer usage does not include MAP_WRITE"));
+        }
+        if let Some(message) = validation_message {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message,
+                },
+            );
+            client.queue_global_task_for_gpudevice(
+                device_id,
+                ContentTimelineSteps::Map {
+                    request,
+                    result: MapResult::Failed { aborted: false },
+                },
+            );
+            return;
+        }
+        // Step 4: Set this.[[internal state]] to "unavailable".
+        let map_mode = if mode_flags == 0x1 {
+            MapMode::Read
+        } else {
+            MapMode::Write
+        };
+        if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id) {
+            buffer_resource.current_map = Some(request);
+            buffer_resource.map_mode = Some(map_mode);
+            buffer_resource.map_offset = offset;
+            buffer_resource.map_size = size;
+            buffer_resource.mapped = false;
+        }
+        // Step 5: When either of the following events occur (whichever comes first), or if either has already occurred: The device timeline becomes informed of the completion of an unspecified queue timeline point after the completion of currently-enqueued operations that use this and no later than the completion of all currently-enqueued operations (regardless of whether they use this); this.[[device]] becomes lost. Then issue the subsequent steps on the device timeline of this.[[device]].
+        // Note: when queue work is batched, the map runs after submit_queues
+        // hands that batch to wgpu; the wgpu map callback then reports the
+        // completion through BackendEvent::Map to handle_map_callback.
+        let has_pending = !state.borrow().pending_queue_steps.is_empty();
+        if has_pending {
+            state
+                .borrow_mut()
+                .pending_queue_steps
+                .push(PendingQueueStep::Map {
+                    buffer: buffer_handle,
+                    buffer_id,
+                    request,
+                    mode_flags,
+                    offset,
+                    size,
+                });
+        } else {
+            start_map_async(
+                event_tx,
+                client.client,
+                device_id,
+                buffer_handle,
+                buffer_id,
+                request,
+                mode_flags,
+                offset,
+                size,
+            );
+            send_poll_request(&state, event_tx);
+        }
+    });
+    trace_event(
+        client,
+        "MapAsyncDevice",
+        vec![
+            trace::trace_id(client.client, device_id),
+            String::from(if errored { "errored" } else { "ok" }),
+            trace::trace_id(client.client, buffer_id),
+        ],
+    );
 }
 
 impl ContentTimeline {
@@ -310,7 +333,6 @@ impl ContentTimeline {
         request: RequestId,
         success: bool,
     ) {
-        // Note: This is the asynchronous continuation of Device timeline step 5 of GPUBuffer.mapAsync; it runs on the Device timeline, not the Queue timeline. The map success and map failure content timeline steps run in content from the issued steps.
         let Some(Resource::Buffer(buffer_resource)) = self.objects.get(&buffer_id) else {
             self.queue_global_task_for_gpudevice(
                 device_id,
@@ -489,7 +511,6 @@ pub(super) fn handle_unmap(
     let Some(state) = device_state(client, device_id) else {
         return;
     };
-    flush_device(client, &state);
     trace_event(
         client,
         "UnmapDevice",
@@ -514,12 +535,10 @@ pub(super) fn handle_unmap(
     // Step 3.1: Issue the following steps on the Queue timeline of this.[[device]].queue:
     // Step 3.1.1: Update the contents of this at offset bufferUpdate.offset with the data bufferUpdate.data.
     // Step 4: Set this.[[internal state]] to "available".
-    // Note: the content timeline steps (unmap()) run in
-    // content/src/webgpu/buffer.rs; bufferUpdate arrives as the shared-memory
-    // bytes copied into the mapped range below. Step 3.1.1 runs inside
-    // buffer_handle.unmap(), whose wgpu implementation flushes the mapped range
-    // and unmaps the buffer; this process enqueues no separate Queue-timeline
-    // job for the update.
+    // Note: bufferUpdate arrives as the shared-memory bytes copied into the
+    // mapped range below. Step 3.1.1 runs inside buffer_handle.unmap(), whose
+    // wgpu implementation flushes the mapped range and unmaps the buffer; this
+    // process enqueues no separate Queue-timeline job for the update.
     let had_mapping = mapped || current_map.is_some();
     if !destroyed && had_mapping {
         if mapped
@@ -553,7 +572,17 @@ pub(super) fn handle_unmap(
                 }
             }
         }
-        buffer_handle.unmap();
+        let has_pending = !state.borrow().pending_queue_steps.is_empty();
+        if has_pending {
+            state
+                .borrow_mut()
+                .pending_queue_steps
+                .push(PendingQueueStep::Unmap {
+                    buffer: buffer_handle,
+                });
+        } else {
+            buffer_handle.unmap();
+        }
     }
     if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id) {
         buffer_resource.current_map = None;
@@ -572,90 +601,113 @@ pub(super) fn handle_write_buffer(
     data_len: usize,
     shmem_regions: &HashMap<usize, IpcSharedRegion>,
 ) {
-    let Some(state) = queue_device(client, queue_id) else {
-        return;
-    };
     let device_id = match client.objects.get(&queue_id) {
         Some(Resource::Queue { device }) => *device,
         _ => return,
     };
-    flush_device(client, &state);
-    if state.borrow().lost {
-        return;
-    }
-    let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("writeBuffer target is not a valid buffer"),
-            },
-        );
-        return;
-    };
-    let buffer_handle = buffer_resource.buffer.clone();
-    let buffer_size = buffer_resource.size;
-    let buffer_device = buffer_resource.device;
-    let destroyed = buffer_resource.destroyed;
-    let mapped = buffer_resource.mapped;
-    let pending_map = buffer_resource.current_map.is_some();
-    let usage = buffer_resource.usage;
-    let Some(region) = shmem_regions.get(&data_shmem_key) else {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message: String::from("writeBuffer data is missing"),
-            },
-        );
-        return;
-    };
-    // Step 1: If any of the following conditions are unsatisfied, generate a validation error and return. buffer is valid to use with this. buffer.[[internal state]] is "available". buffer.usage includes COPY_DST. bufferOffset, converted to bytes, is a multiple of 4 bytes. bufferOffset + contentsSize, converted to bytes, ≤ buffer.size bytes.
-    let bytes = region.as_slice();
-    let mut validation_message = None;
-    if buffer_device != device_id {
-        validation_message = Some(String::from("buffer belongs to another device"));
-    } else if destroyed {
-        validation_message = Some(String::from("buffer is destroyed"));
-    } else if mapped {
-        validation_message = Some(String::from("buffer is mapped"));
-    } else if pending_map {
-        validation_message = Some(String::from("buffer has a pending map"));
-    } else if !usage.contains(wgpu::BufferUsages::COPY_DST) {
-        validation_message = Some(String::from("buffer usage does not include COPY_DST"));
-    } else if data_len > bytes.len() {
-        validation_message = Some(String::from("writeBuffer data length is invalid"));
-    } else if !offset.is_multiple_of(4) || !(data_len as u64).is_multiple_of(4) {
-        validation_message = Some(String::from(
-            "writeBuffer offset and size must be multiples of 4",
-        ));
-    } else if offset
-        .checked_add(data_len as u64)
-        .is_none_or(|end| end > buffer_size)
-    {
-        validation_message = Some(String::from("writeBuffer range is outside the buffer"));
-    }
-    if let Some(message) = validation_message {
-        dispatch_one_error(
-            client,
-            device_id,
-            &state,
-            GpuErrorData {
-                kind: GpuErrorKind::Validation,
-                message,
-            },
-        );
-        return;
-    }
-    // Step 2: Issue the subsequent steps on the Queue timeline of this.
-    // Step 1: Write contents into buffer starting at bufferOffset.
-    // Note: wgpu::Queue::write_buffer enqueues the write on the queue timeline.
-    state
-        .borrow()
-        .queue
-        .write_buffer(&buffer_handle, offset, &bytes[..data_len]);
+    let errored = run_device_operation(client, device_id, |client| {
+        let Some(state) = queue_device(client, queue_id) else {
+            return;
+        };
+        if state.borrow().lost {
+            return;
+        }
+        let Some(Resource::Buffer(buffer_resource)) = client.objects.get(&buffer_id) else {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("writeBuffer target is not a valid buffer"),
+                },
+            );
+            return;
+        };
+        let buffer_handle = buffer_resource.buffer.clone();
+        let buffer_size = buffer_resource.size;
+        let buffer_device = buffer_resource.device;
+        let destroyed = buffer_resource.destroyed;
+        let mapped = buffer_resource.mapped;
+        let pending_map = buffer_resource.current_map.is_some();
+        let usage = buffer_resource.usage;
+        let Some(region) = shmem_regions.get(&data_shmem_key) else {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message: String::from("writeBuffer data is missing"),
+                },
+            );
+            return;
+        };
+        // Step 1: If any of the following conditions are unsatisfied, generate a validation error and return. buffer is valid to use with this. buffer.[[internal state]] is "available". buffer.usage includes COPY_DST. bufferOffset, converted to bytes, is a multiple of 4 bytes. bufferOffset + contentsSize, converted to bytes, ≤ buffer.size bytes.
+        let bytes = region.as_slice();
+        let mut validation_message = None;
+        if buffer_device != device_id {
+            validation_message = Some(String::from("buffer belongs to another device"));
+        } else if destroyed {
+            validation_message = Some(String::from("buffer is destroyed"));
+        } else if mapped {
+            validation_message = Some(String::from("buffer is mapped"));
+        } else if pending_map {
+            validation_message = Some(String::from("buffer has a pending map"));
+        } else if !usage.contains(wgpu::BufferUsages::COPY_DST) {
+            validation_message = Some(String::from("buffer usage does not include COPY_DST"));
+        } else if data_len > bytes.len() {
+            validation_message = Some(String::from("writeBuffer data length is invalid"));
+        } else if !offset.is_multiple_of(4) || !(data_len as u64).is_multiple_of(4) {
+            validation_message = Some(String::from(
+                "writeBuffer offset and size must be multiples of 4",
+            ));
+        } else if offset
+            .checked_add(data_len as u64)
+            .is_none_or(|end| end > buffer_size)
+        {
+            validation_message = Some(String::from("writeBuffer range is outside the buffer"));
+        }
+        if let Some(message) = validation_message {
+            dispatch_one_error(
+                client,
+                device_id,
+                &state,
+                GpuErrorData {
+                    kind: GpuErrorKind::Validation,
+                    message,
+                },
+            );
+            return;
+        }
+        // Step 2: Issue the subsequent steps on the Queue timeline of this.
+        // Step 1: Write contents into buffer starting at bufferOffset.
+        // Note: wgpu::Queue::write_buffer enqueues the write on the queue
+        // timeline once submit_queues runs the batch.
+        let has_pending = !state.borrow().pending_queue_steps.is_empty();
+        if has_pending {
+            state
+                .borrow_mut()
+                .pending_queue_steps
+                .push(PendingQueueStep::WriteBuffer {
+                    buffer: buffer_handle,
+                    offset,
+                    data: bytes[..data_len].to_vec(),
+                });
+        } else {
+            state
+                .borrow()
+                .queue
+                .write_buffer(&buffer_handle, offset, &bytes[..data_len]);
+        }
+    });
+    trace_event(
+        client,
+        "WriteBuffer",
+        vec![
+            trace::trace_id(client.client, device_id),
+            String::from(if errored { "errored" } else { "ok" }),
+            trace::trace_id(client.client, buffer_id),
+        ],
+    );
 }

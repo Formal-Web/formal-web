@@ -15,8 +15,8 @@ use crate::iosurface::create_iosurface_texture_for_device;
 #[cfg(any(not(target_os = "macos"), feature = "cpu_readback"))]
 use super::send_poll_request;
 use super::{
-    BackendEvent, ContentTimeline, DeviceState, Resource, WebGpuPresentationEvent, device_state,
-    flush_device,
+    BackendEvent, ContentTimeline, DeviceState, PendingQueueStep, Resource,
+    WebGpuPresentationEvent, device_state, submit_queues,
 };
 #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 use super::{DevicePollDone, PresentationSurface, send_poll_request_with_done};
@@ -416,8 +416,11 @@ pub(super) fn handle_present(
                 send_presentation_failure(presentation_tx, canvas_id, presentation);
             }
             let command_buffer = encoder.finish();
-            state.borrow_mut().held.push(command_buffer);
-            flush_device(client, &state);
+            state
+                .borrow_mut()
+                .pending_queue_steps
+                .push(PendingQueueStep::Submit(command_buffer));
+            submit_queues(client, &state, event_tx);
             if !done.is_empty() {
                 send_poll_request_with_done(
                     &state,
@@ -542,8 +545,11 @@ pub(super) fn handle_present(
                 mapped_any = true;
             }
             let command_buffer = encoder.finish();
-            state.borrow_mut().held.push(command_buffer);
-            flush_device(client, &state);
+            state
+                .borrow_mut()
+                .pending_queue_steps
+                .push(PendingQueueStep::Submit(command_buffer));
+            submit_queues(client, &state, event_tx);
             if mapped_any {
                 send_poll_request(&state, event_tx);
             }

@@ -157,7 +157,6 @@ impl GpuShaderModule {
         &self,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsValue, Types> {
-        // Note: These are the Content timeline steps of GPUShaderModule.getCompilationInfo; the Device timeline synchronization steps run in graphics handle_get_compilation_info and the later Content timeline steps run in resolve_get_compilation_info.
         // Step 1: Let contentTimeline be the current Content timeline.
         // Step 2: Let promise be a new promise.
         let (promise, resolvers) = ec.new_promise_pending()?;
@@ -211,7 +210,6 @@ impl GpuShaderModule {
         let client = global_scope
             .webgpu_client_id()
             .expect("WebGPU getCompilationInfo reply requires a client id");
-        // Note: These are the "Content timeline steps" issued by step 2 (Device timeline) of GPUShaderModule.getCompilationInfo; the call-time content timeline steps ran in get_compilation_info.
         log_tla_event(
             ec,
             "WebGPU",

@@ -958,8 +958,8 @@ pub enum DeviceTimeline {
         /// The bundle object id.
         bundle: ObjectId,
     },
-    Flush,
-    FlushQueue {
+    SubmitQueues,
+    SubmitQueuesForQueue {
         /// The `queue` field.
         queue: ObjectId,
     },

@@ -1,4 +1,8 @@
 //! Trace events for `verification/tla_specs/WebGPU.tla`.
+//!
+//! `Submit` records the Device-timeline validation and holding of command
+//! buffers; the Queue-timeline submission is traced as `FlushDevice` from
+//! `flush_device`.
 
 use ipc_messages::webgpu::{
     BindGroupResourceDescriptor, ClientId, DeviceTimeline, ObjectId, RequestId,

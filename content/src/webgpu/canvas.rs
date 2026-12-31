@@ -433,13 +433,10 @@ pub(crate) fn has_current_canvas_texture(
 }
 
 /// Whether a configuration descriptor is for a supported canvas format.
-pub(crate) fn is_supported_canvas_format(format: TextureFormat) -> bool {
+fn is_supported_canvas_format(format: TextureFormat) -> bool {
     matches!(
         format,
-        TextureFormat::Rgba8Unorm
-            | TextureFormat::Rgba8UnormSrgb
-            | TextureFormat::Bgra8Unorm
-            | TextureFormat::Bgra8UnormSrgb
+        TextureFormat::Rgba8Unorm | TextureFormat::Bgra8Unorm | TextureFormat::Rgba16Float
     )
 }
 

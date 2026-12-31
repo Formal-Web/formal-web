@@ -405,11 +405,18 @@ their steps run on the content timeline captured at call time, before a device
 exists. A new reply from an operation on a `GPUDevice` names its device so it
 is delivered through `queue_global_task_for_gpudevice`.
 
-All wgpu device polling — the shared graphics device and every WebGPU
-device — runs on the one `formal-web:gpu-poll` thread. The WebGPU thread
-schedules a poll by sending the device and any presentation completion back
-to the main graphics loop (`WebGpuRuntime::poll_request_receiver`), which
-forwards the request to that thread; a `DeviceState` owns no poll thread.
+The compositor's `formal-web:gpu-poll` thread polls only the shared graphics
+device. WebGPU devices are polled on their own `formal-web:webgpu-poll`
+thread inside `WebGpuRuntime`, so a lazy compute dispatch that holds a WebGPU
+`device.poll(Wait)` cannot delay a compositor frame behind it.
+
+A panic while handling a WebGPU command or backend event loses the client's
+devices and clears its object table, but keeps the client registered so later
+calls still settle their promises. If the WebGPU presentation channel closes,
+the graphics loop disables WebGPU instead of exiting. When a content process
+exits, the user agent sends `ReleaseClientsForEventLoop` so graphics drops the
+exited event loop's WebGPU clients even though the content process could not
+send `ReleaseClient`.
 
 Asynchronous timeline events (`getCompilationInfo`, `onSubmittedWorkDone`)
 register their subsequent steps through `listen_for_timeline_event` in
@@ -444,7 +451,8 @@ resource in `handle_finish`.
 
 When content's JS wrapper for an object is collected it sends `ReleaseObjects`
 with the object id; graphics removes the entry from `client.objects` except for
-`Device` and `Queue`, which stay until `ReleaseClient`. The removal waits in
+`Device` and `Queue`, which stay until `ReleaseClient` or
+`ReleaseClientsForEventLoop`. The removal waits in
 `pending_releases` while an open encoder, unsubmitted command buffer, open
 render-bundle encoder or render bundle still needs the table lookup, then runs
 after the call that finishes the work. Every object kind created through

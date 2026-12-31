@@ -50,6 +50,14 @@ pub(crate) struct ActiveMapping {
     pub(crate) bytes: Vec<u8>,
 }
 
+/// A byte range written through a WRITE mapping, kept in write order.
+struct WrittenRange {
+    /// The byte offset of the range within the buffer.
+    offset: u64,
+    /// The bytes written to the range.
+    bytes: Vec<u8>,
+}
+
 pub(crate) struct BufferState {
     /// The WebGPU client this buffer belongs to.
     pub(crate) client: ClientId,
@@ -67,6 +75,10 @@ pub(crate) struct BufferState {
     pub(crate) pending_map: Option<RequestId>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapping-slot>
     pub(crate) mapping: Option<ActiveMapping>,
+    /// Bytes written through previous WRITE mappings. A buffer with MAP_WRITE
+    /// can only also have COPY_SRC, so the GPU never writes it; these ranges
+    /// are the buffer's contents when the next mapping starts.
+    write_ranges: Vec<WrittenRange>,
     /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-internal-state-slot>
     pub(crate) destroyed: bool,
 }
@@ -156,6 +168,7 @@ impl GpuBuffer {
                 map_state,
                 pending_map: None,
                 mapping,
+                write_ranges: Vec::new(),
                 destroyed: false,
             })),
             views: gc_cell_new(Vec::new(), ec),
@@ -445,23 +458,34 @@ pub(crate) fn unmap_shared(
     // Step 5: If this.[[mapping]].mode contains WRITE:
     // Step 5.1: Set bufferUpdate to { data: this.[[mapping]].data, offset: this.[[mapping]].range[0] }.
     let buffer_update = if mapping.mode_flags & 0x2 != 0 {
-        Some(updated_bytes)
+        Some((mapping.offset, updated_bytes))
     } else {
         None
     };
     // Step 6: Set this.[[mapping]] to null.
     // Step 7: Issue the subsequent steps on the Device timeline of this.[[device]].
-    // Note: the device timeline steps write the bytes on the queue timeline
-    // and mark the buffer available; the backend performs them.
+    // Note: the device timeline steps run in graphics handle_unmap
+    // (graphics/src/webgpu/mod.rs); bufferUpdate travels as shared memory and
+    // wgpu::Buffer::unmap() performs the Queue-timeline write inside it.
     log_tla_event(
         ec,
         "WebGPU",
         "BufferUnmapCall",
         vec![trace_id(client, buffer.0), trace_client(client)],
     );
-    if let Some(data) = buffer_update {
-        let mut shmem = std::collections::HashMap::new();
+    if let Some((offset, data)) = buffer_update {
+        let data_len = data.len();
         let region = IpcSharedRegion::from_bytes(&data);
+        {
+            let mut state = shared.state.borrow_mut();
+            if state.usage & 0x2 != 0 {
+                state.write_ranges.push(WrittenRange {
+                    offset,
+                    bytes: data,
+                });
+            }
+        }
+        let mut shmem = std::collections::HashMap::new();
         shmem.insert(0usize, region);
         send_call_with_shmem(
             ec,
@@ -469,7 +493,7 @@ pub(crate) fn unmap_shared(
             DeviceTimeline::BufferUnmapSubsequentSteps {
                 buffer,
                 data_shmem_key: Some(0),
-                data_len: data.len(),
+                data_len,
             },
             shmem,
         )?;
@@ -495,7 +519,12 @@ impl GpuBuffer {
         self.unmap(ec)?;
         let client = self.state.borrow().client;
         let buffer = self.handle.id();
-        self.state.borrow_mut().destroyed = true;
+        {
+            let mut state = self.state.borrow_mut();
+            state.destroyed = true;
+            state.write_ranges.clear();
+            state.write_ranges.shrink_to_fit();
+        }
         // Step 2: Issue the subsequent steps on the Device timeline of this.[[device]].
         // Note: the graphics process sets the device-timeline destroyed state in
         // handle_destroy_buffer.
@@ -599,7 +628,27 @@ impl GpuBuffer {
                         .map(|shared| shared.to_vec())
                         .unwrap_or_else(|| vec![0; size as usize])
                 } else {
-                    vec![0; size as usize]
+                    let mut data = vec![0; size as usize];
+                    let state_ref = state.borrow();
+                    let map_start = offset;
+                    let map_end = offset + size;
+                    for range in &state_ref.write_ranges {
+                        let range_start = range.offset;
+                        let range_end = range_start + range.bytes.len() as u64;
+                        let overlap_start = range_start.max(map_start);
+                        let overlap_end = range_end.min(map_end);
+                        if overlap_start < overlap_end {
+                            let source_start = (overlap_start - range_start) as usize;
+                            let source_end = (overlap_end - range_start) as usize;
+                            let destination_start = (overlap_start - map_start) as usize;
+                            let destination_end = destination_start + (source_end - source_start);
+                            if destination_end <= data.len() && source_end <= range.bytes.len() {
+                                data[destination_start..destination_end]
+                                    .copy_from_slice(&range.bytes[source_start..source_end]);
+                            }
+                        }
+                    }
+                    data
                 };
                 // Step 5: Set the content of mapping.data to dataForMappedRegion.
                 // Step 6: Set this.[[mapping]] to mapping.

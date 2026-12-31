@@ -175,12 +175,13 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
     let mut webviews: HashMap<WebviewId, WebviewState<R>> = HashMap::new();
     let event_sender = graphics_event_tx;
 
-    // Readback plumbing created once at startup: one poll thread blocks in
-    // device.poll(Wait) for each submitted frame (firing the readback map
-    // callbacks on the CPU path) and polls WebGPU devices when the WebGPU
-    // thread schedules a poll, so the select! loop never has to poll at an
-    // interval or busy-wait. Completed frames arrive on the single
-    // `render_done` channel, whose message type is the renderer's RenderData.
+    // Readback plumbing created once at startup: the compositor poll thread
+    // blocks in device.poll(Wait) for each submitted frame (firing the
+    // readback map callbacks on the CPU path), so the select! loop never has
+    // to poll at an interval or busy-wait. Completed frames arrive on the
+    // single `render_done` channel, whose message type is the renderer's
+    // RenderData. WebGPU devices have their own poll thread in WebGpuRuntime
+    // so a long WebGPU poll cannot delay a compositor frame.
     let shared_gpu =
         std::rc::Rc::new(SharedGpu::new().unwrap_or_else(|error| panic!("renderer init: {error}")));
     let (channels, poll_rx, render_done_rx) = ReadbackChannels::<R::RenderData>::new(shared_gpu);
@@ -212,7 +213,6 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
                             error!("[graphics] failed to deliver render done: {send_error}");
                         }
                     }
-                    PollRequest::WebGpu(request) => request.poll(),
                 }
             }
         })
@@ -260,8 +260,7 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
     // traced.
     let mut tla_tracer = TLATracer::new("RenderingOpportunity", "formal-web:graphics", None);
     let mut webgpu_runtime = webgpu::WebGpuRuntime::start();
-    let webgpu_presentation_rx = webgpu_runtime.presentation_receiver().clone();
-    let webgpu_poll_request_rx = webgpu_runtime.poll_request_receiver().clone();
+    let mut webgpu_presentation_rx = webgpu_runtime.presentation_receiver().clone();
 
     // Use crossbeam's never() channel when there's no backend so the select! loop
     // has a single uniform structure regardless of whether a backend exists.
@@ -371,23 +370,23 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
                 handle_render_done(&mut webviews, &event_sender, done, &mut tla_tracer);
             }
             recv(webgpu_presentation_rx) -> event => {
-                let Ok(event) = event else { break };
-                handle_webgpu_presentation(
-                    event,
-                    &mut webviews,
-                    &canvas_to_webview,
-                    &pipeline_webview_map,
-                    &finished_videos,
-                    &child_webview_to_parent,
-                    &event_sender,
-                    &mut tla_tracer,
-                    &channels,
-                );
-            }
-            recv(webgpu_poll_request_rx) -> request => {
-                let Ok(request) = request else { break };
-                if let Err(send_error) = channels.poll_tx.send(PollRequest::WebGpu(request)) {
-                    error!("[graphics] failed to schedule WebGPU device poll: {send_error}");
+                match event {
+                    Ok(event) => handle_webgpu_presentation(
+                        event,
+                        &mut webviews,
+                        &canvas_to_webview,
+                        &pipeline_webview_map,
+                        &finished_videos,
+                        &child_webview_to_parent,
+                        &event_sender,
+                        &mut tla_tracer,
+                        &channels,
+                    ),
+                    Err(_) => {
+                        error!("[graphics] WebGPU channel closed; disabling WebGPU");
+                        webgpu_runtime.disable();
+                        webgpu_presentation_rx = never();
+                    }
                 }
             }
             recv(deadline_timer) -> _ => {
@@ -404,12 +403,10 @@ pub fn run_graphics_process<B: MediaBackend + 'static, R: SurfaceRenderer>(
     }
 
     // Shutdown: drop every renderer poll sender (the renderers'
-    // ReadbackChannels clones and the main channels) so the poll thread's
-    // channel closes, then join it. The poll thread may still be blocked in
-    // device.poll(Wait) for the current submission; that completes, the next
-    // recv() sees the closed channel, and the thread exits. The WebGPU thread
-    // stays alive until the poll thread has drained its queued poll requests
-    // so their completions still reach the WebGPU event channel.
+    // ReadbackChannels clones and the main channels) so the compositor poll
+    // thread's channel closes, then join it. The poll thread may still be
+    // blocked in device.poll(Wait) for the current submission; that completes,
+    // the next recv() sees the closed channel, and the thread exits.
     drop(webviews);
     drop(channels);
     if let Err(error) = poll_thread.join() {

@@ -978,6 +978,10 @@ pub enum WebGpuCommand {
         /// The `client` field.
         client: ClientId,
     },
+    ReleaseClientsForEventLoop {
+        /// The event loop whose clients are released.
+        event_loop: EventLoopId,
+    },
     ReleaseObjects {
         /// The `client` field.
         client: ClientId,

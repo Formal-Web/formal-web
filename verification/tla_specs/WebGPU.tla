@@ -8,7 +8,7 @@ VARIABLES
     calls, settles,
     scriptObjects, scriptKinds, scriptDevices, scriptDeviceAdapter,
     scriptTimelines, scriptPendingMaps, scriptMappings, scriptMappedViews,
-    deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues,
+    deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues, heldSubmits,
     backendAdapters, adapterState,
     backendDevices, backendQueues, backendDeviceAdapter,
     owners, kinds, invalid, lost, dependencies, unavailable, destroyed,
@@ -37,7 +37,7 @@ violationVars == <<acceptedInvalid, acceptedDuplicate, acceptedUnusable,
                   lostViolations>>
 backendVars == <<adapterVars, deviceVars, objectVars>>
 vars == <<promiseVars, scriptVars, timelineVars, backendVars, scopeVars,
-          requestVars, lifecycleVars, violationVars>>
+          requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 Range(s) == {s[i] : i \in 1..Len(s)}
 Called == {calls[i].promise : i \in 1..Len(calls)}
@@ -74,6 +74,7 @@ ScriptDeviceAdapter(d) == ValueOf(scriptDeviceAdapter, d, "none")
 DeviceQueue(deviceId) == ValueOf(deviceTimelineQueues, deviceId, <<>>)
 QueueTimeline(queueId) == ValueOf(queueTimelineQueues, queueId, <<>>)
 ContentQueue(timelineId) == ValueOf(contentTimelineQueues, timelineId, <<>>)
+HeldSubmits(deviceId) == ValueOf(heldSubmits, deviceId, <<>>)
 
 Enqueue(queues, key, item) ==
     ReplaceValue(queues, key, Append(ValueOf(queues, key, <<>>), item))
@@ -266,25 +267,62 @@ SubmitUnavailable(d, cbs) ==
         /\ ~ResourceStateOk(d, pair[2])
 
 Init ==
-    /\ calls = <<>> /\ settles = <<>>
-    /\ scriptObjects = {} /\ scriptKinds = {} /\ scriptDevices = {}
-    /\ scriptDeviceAdapter = {} /\ scriptTimelines = {}
-    /\ scriptPendingMaps = {} /\ scriptMappings = {}
-    /\ scriptMappedViews = {}
-    /\ deviceTimelineQueues = {} /\ queueTimelineQueues = {}
-    /\ contentTimelineQueues = {}
-    /\ backendAdapters = {} /\ adapterState = {}
-    /\ backendDevices = {} /\ backendQueues = {} /\ backendDeviceAdapter = {}
-    /\ owners = {} /\ kinds = {} /\ invalid = {} /\ lost = {}
-    /\ dependencies = {} /\ unavailable = {} /\ destroyed = {}
-    /\ commandBuffers = {}
-    /\ errorScopes = {} /\ uncapturedPending = {}
-    /\ completedRequests = {} /\ pendingDeviceTimelineEvents = {}
-    /\ lostResolved = {}
-    /\ usageScopes = {} /\ usageScopeResults = {}
-    /\ acceptedInvalid = {} /\ acceptedDuplicate = {}
-    /\ acceptedUnusable = {} /\ acceptedQueueState = {}
-    /\ stateViolations = {} /\ scopeViolations = {} /\ lostViolations = {}
+    \/ /\ Objects = {}
+       /\ calls = <<>> /\ settles = <<>>
+       /\ scriptObjects = {} /\ scriptKinds = {} /\ scriptDevices = {}
+       /\ scriptDeviceAdapter = {} /\ scriptTimelines = {}
+       /\ scriptPendingMaps = {} /\ scriptMappings = {}
+       /\ scriptMappedViews = {}
+       /\ deviceTimelineQueues = {} /\ queueTimelineQueues = {}
+       /\ contentTimelineQueues = {} /\ heldSubmits = {}
+       /\ backendAdapters = {} /\ adapterState = {}
+       /\ backendDevices = {} /\ backendQueues = {} /\ backendDeviceAdapter = {}
+       /\ owners = {} /\ kinds = {} /\ invalid = {} /\ lost = {}
+       /\ dependencies = {} /\ unavailable = {} /\ destroyed = {}
+       /\ commandBuffers = {}
+       /\ errorScopes = {} /\ uncapturedPending = {}
+       /\ completedRequests = {} /\ pendingDeviceTimelineEvents = {}
+       /\ lostResolved = {}
+       /\ usageScopes = {} /\ usageScopeResults = {}
+       /\ acceptedInvalid = {} /\ acceptedDuplicate = {}
+       /\ acceptedUnusable = {} /\ acceptedQueueState = {}
+       /\ stateViolations = {} /\ scopeViolations = {} /\ lostViolations = {}
+    \/ /\ Objects # {} /\ Devices # {} /\ Promises # {} /\ ContentTimelines # {}
+       /\ Cardinality(Objects) >= 2
+       /\ LET timeline == CHOOSE t \in ContentTimelines : TRUE
+              adapter == CHOOSE o \in Objects : TRUE
+              queue == CHOOSE o \in (Objects \ {adapter}) : TRUE
+              device == CHOOSE d \in Devices : TRUE
+          IN
+            /\ adapter # device /\ queue # device
+            /\ calls = <<>> /\ settles = <<>>
+            /\ scriptObjects = {adapter, device, queue}
+            /\ scriptKinds = {<<adapter, "adapter">>, <<device, "device">>,
+                              <<queue, "queue">>}
+            /\ scriptDevices = {<<device, device>>, <<queue, device>>}
+            /\ scriptDeviceAdapter = {<<device, adapter>>}
+            /\ scriptTimelines = {<<adapter, timeline>>, <<device, timeline>>,
+                                  <<queue, timeline>>}
+            /\ scriptPendingMaps = {} /\ scriptMappings = {}
+            /\ scriptMappedViews = {}
+            /\ deviceTimelineQueues = {} /\ queueTimelineQueues = {}
+            /\ contentTimelineQueues = {} /\ heldSubmits = {}
+            /\ backendAdapters = {adapter}
+            /\ adapterState = {<<adapter, "consumed">>}
+            /\ backendDevices = {device}
+            /\ backendQueues = {<<queue, device>>}
+            /\ backendDeviceAdapter = {<<device, adapter>>}
+            /\ owners = {} /\ kinds = {} /\ invalid = {} /\ lost = {}
+            /\ dependencies = {} /\ unavailable = {} /\ destroyed = {}
+            /\ commandBuffers = {}
+            /\ errorScopes = {} /\ uncapturedPending = {}
+            /\ completedRequests = {} /\ pendingDeviceTimelineEvents = {}
+            /\ lostResolved = {}
+            /\ usageScopes = {} /\ usageScopeResults = {}
+            /\ acceptedInvalid = {} /\ acceptedDuplicate = {}
+            /\ acceptedUnusable = {} /\ acceptedQueueState = {}
+            /\ stateViolations = {} /\ scopeViolations = {}
+            /\ lostViolations = {}
 
 ---------------------------------------------------------------------------
 \* Content timeline: script calls and object creation.
@@ -302,7 +340,7 @@ RequestAdapterCall(p, adapter, timeline) ==
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, adapter,
           DeviceMsg("requestAdapter", "none", adapter, "adapter", p, adapter, "none", <<>>))
     /\ UNCHANGED <<settles, scriptVars, queueTimelineQueues, contentTimelineQueues,
-                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
+                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
 \* Content timeline steps:
@@ -319,7 +357,7 @@ RequestDeviceCall(p, device, adapter, timeline) ==
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("requestDevice", device, "none", "device", p, adapter, "none", <<>>))
     /\ UNCHANGED <<settles, scriptVars, queueTimelineQueues, contentTimelineQueues,
-                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
+                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
 \* Content timeline steps:
@@ -342,7 +380,7 @@ MapAsyncCall(p, device, buffer, mode, timeline) ==
     /\ UNCHANGED <<settles, scriptObjects, scriptKinds, scriptDevices,
                    scriptDeviceAdapter, scriptTimelines, scriptMappings,
                    scriptMappedViews, queueTimelineQueues, contentTimelineQueues,
-                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
+                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
 \* Content timeline steps:
@@ -352,12 +390,13 @@ MapAsyncRejectedCall(p, device, buffer, timeline) ==
     /\ ScriptKind(buffer) = "buffer"
     /\ ScriptDeviceOf(buffer) = device
     /\ ScriptTimelineOf(device) = timeline
+    /\ (MappingMode(buffer) # "none" \/ PendingMapFor(buffer) # "none")
     /\ calls' = Append(calls, CallRecord("map", p, device, "none", buffer, timeline))
     \* Step 2.2: "Return a promise rejected with OperationError."
     /\ completedRequests' = completedRequests \cup {p}
     /\ settles' = Append(settles, p)
     /\ UNCHANGED <<scriptVars, timelineVars, backendVars, scopeVars,
-                   pendingDeviceTimelineEvents, lifecycleVars, violationVars>>
+                   pendingDeviceTimelineEvents, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-getmappedrange>
 \* Content timeline step 6.
@@ -371,7 +410,7 @@ GetMappedRangeCall(buffer, timeline) ==
     /\ UNCHANGED <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
                    scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
                    scriptMappings, timelineVars, backendVars, scopeVars,
-                   requestVars, lifecycleVars, violationVars>>
+                   requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
 \* Content timeline steps:
@@ -385,7 +424,7 @@ OnSubmittedWorkDoneCall(p, device, timeline) ==
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("workDone", device, "none", "none", p, "none", "none", <<>>))
     /\ UNCHANGED <<settles, scriptVars, queueTimelineQueues, contentTimelineQueues,
-                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
+                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
@@ -396,6 +435,7 @@ PipelineAsyncCall(kind, p, device, pipeline, timeline) ==
     /\ ScriptTimelineOf(device) = timeline
     /\ ScriptKind(pipeline) = "none"
     /\ pipeline \notin backendDevices
+    /\ \A i \in 1..Len(calls) : calls[i].object # pipeline
     /\ Len(DeviceQueue(device)) < QueueBound
     \* Step 2: "Let promise be a new promise."
     /\ calls' = Append(calls, CallRecord(kind, p, device, "none", pipeline, timeline))
@@ -405,7 +445,7 @@ PipelineAsyncCall(kind, p, device, pipeline, timeline) ==
                     ELSE "createRenderPipelineAsync",
                    device, pipeline, kind, p, "none", "none", <<>>))
     /\ UNCHANGED <<settles, scriptVars, queueTimelineQueues, contentTimelineQueues,
-                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
+                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
 \* Content timeline steps:
@@ -431,7 +471,7 @@ GetCompilationInfoCall(p, device, module, timeline) ==
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("compilationInfo", device, module, "shaderModule", p, "none", "none", <<>>))
     /\ UNCHANGED <<settles, scriptVars, queueTimelineQueues, contentTimelineQueues,
-                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
+                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
 \* Content timeline steps:
@@ -445,7 +485,7 @@ PopErrorScopeCall(p, device, timeline) ==
     /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
           DeviceMsg("popErrorScope", device, "none", "none", p, "none", "none", <<>>))
     /\ UNCHANGED <<settles, scriptVars, queueTimelineQueues, contentTimelineQueues,
-                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars>>
+                   backendVars, scopeVars, requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#abstract-opdef-create-a-new-webgpu-object>
 \* Content timeline steps:
@@ -455,6 +495,7 @@ CreateObject(object, device, kind, timeline) ==
     /\ ScriptKind(object) = "none"
     /\ ~Owned(object)
     /\ object \notin backendDevices /\ object \notin backendAdapters
+    /\ \A i \in 1..Len(calls) : calls[i].object # object
     /\ kind \in {"buffer", "texture", "querySet", "shaderModule", "sampler",
                  "textureView", "bindGroup", "bindGroupLayout", "pipelineLayout",
                  "computePipeline", "renderPipeline", "commandBuffer",
@@ -470,7 +511,7 @@ CreateObject(object, device, kind, timeline) ==
     /\ UNCHANGED <<calls, settles, scriptDeviceAdapter, scriptPendingMaps,
                    scriptMappings, scriptMappedViews, queueTimelineQueues,
                    contentTimelineQueues, backendVars, scopeVars, requestVars,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
 \* Content timeline steps:
@@ -504,7 +545,7 @@ ResolveObject(object, device, kind, timeline) ==
     /\ UNCHANGED <<calls, scriptDeviceAdapter, scriptPendingMaps,
                    scriptMappings, scriptMappedViews, deviceTimelineQueues,
                    queueTimelineQueues, backendVars, scopeVars,
-                   pendingDeviceTimelineEvents, lifecycleVars, violationVars>>
+                   pendingDeviceTimelineEvents, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpu-requestadapter>
 \* Content timeline steps:
@@ -533,7 +574,7 @@ AdapterCreated(request, adapter, timeline) ==
                    scriptPendingMaps, scriptMappings, scriptMappedViews,
                    deviceTimelineQueues, queueTimelineQueues, backendVars,
                    scopeVars, pendingDeviceTimelineEvents, lifecycleVars,
-                   violationVars>>
+                   violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
 \* Content timeline steps:
@@ -573,7 +614,7 @@ DeviceCreated(request, device, queue, timeline) ==
     /\ UNCHANGED <<calls, scriptPendingMaps, scriptMappings,
                    scriptMappedViews, deviceTimelineQueues, queueTimelineQueues,
                    backendVars, scopeVars, pendingDeviceTimelineEvents,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-unmap>
 \* Content timeline steps:
@@ -592,7 +633,6 @@ BufferUnmapCall(buffer, timeline) ==
     /\ device # "none"
     \* Step 1: "If this.[[pending_map]] is not null:"
     /\ (pending = "none" \/ MaySettle(pending))
-    /\ Len(DeviceQueue(device)) < QueueBound
     /\ settles' = IF pending = "none" THEN settles ELSE Append(settles, pending)
     /\ scriptPendingMaps' = {pair \in scriptPendingMaps : pair[1] # buffer}
     /\ contentTimelineQueues' =
@@ -606,14 +646,18 @@ BufferUnmapCall(buffer, timeline) ==
     \* Step 6: "Set this.[[mapping]] to null."
     /\ scriptMappings' = {pair \in scriptMappings : pair[1] # buffer}
     \* Step 7: "Issue the subsequent steps on the Device timeline of this.[[device]]."
-    \* Note: When mapping is null but pending_map was rejected, the code still issues step 7 to cancel the wgpu map; the model follows the code.
-    /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
-          DeviceMsg("unmap", "none", buffer, "buffer", "none", "none", "none",
-                    << IF bufferUpdate THEN "write" ELSE "none" >>))
+    \* Note: When mapping is null but pending_map was rejected, the code still issues step 7 to cancel the wgpu map; the model follows the code. When both are absent step 2 returns without a device-timeline message.
+    /\ \/ (/\ (MappingMode(buffer) # "none" \/ pending # "none")
+           /\ Len(DeviceQueue(device)) < QueueBound
+           /\ deviceTimelineQueues' = Enqueue(deviceTimelineQueues, device,
+                 DeviceMsg("unmap", "none", buffer, "buffer", "none", "none", "none",
+                           << IF bufferUpdate THEN "write" ELSE "none" >>)))
+       \/ (/\ MappingMode(buffer) = "none" /\ pending = "none"
+           /\ deviceTimelineQueues' = deviceTimelineQueues)
     /\ UNCHANGED <<calls, scriptObjects, scriptKinds, scriptDevices,
                    scriptDeviceAdapter, scriptTimelines, queueTimelineQueues,
                    backendVars, scopeVars, requestVars, lifecycleVars,
-                   violationVars>>
+                   violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-destroy>
 \* Content timeline steps:
@@ -629,7 +673,7 @@ BufferDestroyCall(buffer, timeline) ==
           DeviceMsg("destroyBuffer", "none", buffer, "buffer", "none", "none", "none", <<>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
                    contentTimelineQueues, backendVars, scopeVars, requestVars,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gputexture-destroy>
 \* Content timeline steps:
@@ -645,7 +689,7 @@ TextureDestroyCall(texture, timeline) ==
           DeviceMsg("destroyTexture", "none", texture, "texture", "none", "none", "none", <<>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
                    contentTimelineQueues, backendVars, scopeVars, requestVars,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueryset-destroy>
 \* Content timeline steps:
@@ -661,7 +705,7 @@ QuerySetDestroyCall(querySet, timeline) ==
           DeviceMsg("destroyQuerySet", "none", querySet, "querySet", "none", "none", "none", <<>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
                    contentTimelineQueues, backendVars, scopeVars, requestVars,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-destroy>
 \* Content timeline steps:
@@ -674,7 +718,7 @@ DeviceDestroyCall(device, timeline) ==
           DeviceMsg("destroyDevice", device, device, "device", "none", "none", "none", <<>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
                    contentTimelineQueues, backendVars, scopeVars, requestVars,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
 \* Content timeline steps:
@@ -691,7 +735,7 @@ PushErrorScopeCall(device, filter, timeline) ==
           DeviceMsg("pushErrorScope", device, "none", "none", "none", "none", "none", <<filter>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
                    contentTimelineQueues, backendVars, scopeVars, requestVars,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
 \* Content timeline steps:
@@ -709,7 +753,7 @@ QueueSubmitCall(queue, cbs, timeline) ==
                     "none", queue, cbs))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
                    contentTimelineQueues, backendVars, scopeVars, requestVars,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
 \* Content timeline steps:
@@ -727,7 +771,7 @@ QueueWriteBufferCall(queue, buffer, timeline) ==
                     "none", queue, <<>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
                    contentTimelineQueues, backendVars, scopeVars, requestVars,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
 \* Content timeline steps:
@@ -745,7 +789,7 @@ QueueWriteTextureCall(queue, texture, timeline) ==
                     "none", "none", queue, <<>>))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
                    contentTimelineQueues, backendVars, scopeVars, requestVars,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#promise-ordering>
 \* Content timeline steps:
@@ -759,11 +803,12 @@ Settle(p, timeline) ==
         fromCompleted == p \in completedRequests /\ ~hasMessage
         fromPendingMap ==
           p \notin completedRequests /\ ~hasMessage /\ PendingMapRequest(p)
+          /\ \A message \in Range(ContentQueue(timeline)) :
+                ~(message.type = "resolveRequest" /\ message.request = p)
     IN
     /\ p \in Called
     /\ CallTimeline(p) = timeline
     /\ p \notin Settled
-    /\ MaySettle(p)
     /\ (fromMessage \/ fromCompleted \/ fromPendingMap)
     /\ contentTimelineQueues' =
           IF fromMessage THEN Dequeue(contentTimelineQueues, timeline)
@@ -781,7 +826,7 @@ Settle(p, timeline) ==
                    scriptDeviceAdapter, scriptTimelines, scriptMappedViews,
                    deviceTimelineQueues, queueTimelineQueues, backendVars,
                    scopeVars, pendingDeviceTimelineEvents, lifecycleVars,
-                   violationVars>>
+                   violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#lose-the-device>
 \* Content timeline steps:
@@ -801,7 +846,7 @@ DeviceLostResolved(device, reason, timeline) ==
     /\ lostResolved' = lostResolved \cup {device}
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    queueTimelineQueues, backendVars, scopeVars, requestVars,
-                   usageScopes, usageScopeResults, violationVars>>
+                   usageScopes, usageScopeResults, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
 \* Content timeline steps:
@@ -821,7 +866,7 @@ UncapturedError(device, kind, timeline) ==
     /\ uncapturedPending' = ReplaceValue(uncapturedPending, device, Tail(pending))
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    queueTimelineQueues, backendVars, errorScopes, violationVars,
-                   requestVars, lifecycleVars>>
+                   requestVars, lifecycleVars, heldSubmits>>
 
 ---------------------------------------------------------------------------
 \* Device timeline: messages from content.
@@ -843,7 +888,7 @@ RequestAdapterDevice(request, adapter) ==
     /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \cup {request}
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
                    queueTimelineQueues, backendVars, scopeVars, completedRequests,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
 \* Device timeline steps:
@@ -868,7 +913,7 @@ RequestDeviceDevice(request, adapter, device, queue) ==
     /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \cup {request}
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
                    queueTimelineQueues, backendVars, scopeVars, completedRequests,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
 \* Device timeline steps:
@@ -877,6 +922,7 @@ OnSubmittedWorkDoneDevice(request, device) ==
         queueId == QueueOfDevice(device)
         timeline == CallTimeline(request)
     IN
+    /\ HeldSubmits(device) = <<>>
     /\ request \in Called /\ CallKind(request) = "workDone"
     /\ CallDevice(request) = device
     /\ DeviceQueue(device) # <<>>
@@ -891,14 +937,14 @@ OnSubmittedWorkDoneDevice(request, device) ==
             /\ Len(QueueTimeline(queueId)) < QueueBound
             /\ queueTimelineQueues' = Enqueue(queueTimelineQueues, queueId,
                   QueueJob("workDone", request, device, "none", "none", "none", queueId))
-            /\ UNCHANGED contentTimelineQueues
+            /\ UNCHANGED <<contentTimelineQueues, heldSubmits>>
        ELSE /\ Len(ContentQueue(timeline)) < QueueBound
             /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline,
                   ContentMsg("resolveRequest", request, "none", device, "none",
                              "none", "resolved"))
-            /\ UNCHANGED queueTimelineQueues
+            /\ UNCHANGED <<queueTimelineQueues, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, backendVars, scopeVars,
-                   requestVars, lifecycleVars, violationVars>>
+                   requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpushadermodule-getcompilationinfo>
 \* Device timeline steps:
@@ -919,14 +965,14 @@ GetCompilationInfoDevice(request, device, module) ==
     /\ IF device \notin lost
        THEN /\ request \notin pendingDeviceTimelineEvents
             /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \cup {request}
-            /\ UNCHANGED <<contentTimelineQueues, queueTimelineQueues>>
+            /\ UNCHANGED <<contentTimelineQueues, queueTimelineQueues, heldSubmits>>
        ELSE /\ Len(ContentQueue(timeline)) < QueueBound
             /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline,
                   ContentMsg("resolveRequest", request, "none", device, "none",
                              "none", "resolved"))
-            /\ UNCHANGED <<queueTimelineQueues, pendingDeviceTimelineEvents>>
+            /\ UNCHANGED <<queueTimelineQueues, pendingDeviceTimelineEvents, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, backendVars, scopeVars,
-                   completedRequests, lifecycleVars, violationVars>>
+                   completedRequests, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-unmap>
 \* Device timeline steps:
@@ -936,6 +982,7 @@ UnmapDevice(buffer) ==
         queueId == QueueOfDevice(device)
         bufferUpdate == message.args[1] = "write"
     IN
+    /\ HeldSubmits(device) = <<>>
     /\ ScriptKind(buffer) = "buffer"
     /\ device # "none"
     /\ DeviceQueue(device) # <<>>
@@ -953,14 +1000,14 @@ UnmapDevice(buffer) ==
             /\ queueTimelineQueues' = Enqueue(queueTimelineQueues, queueId,
                   QueueJob("unmapWrite", "none", device, buffer, "buffer",
                            "none", queueId))
-       ELSE UNCHANGED queueTimelineQueues
+       ELSE UNCHANGED <<queueTimelineQueues, heldSubmits>>
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
     \* Step 4: "Set this.[[internal state]] to \"available\"."
     /\ unavailable' = unavailable \ {buffer}
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
                    adapterVars, deviceVars, owners, kinds, invalid, lost,
                    dependencies, destroyed, commandBuffers, scopeVars,
-                   requestVars, lifecycleVars, violationVars>>
+                   requestVars, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
 \* Device timeline steps:
@@ -992,15 +1039,45 @@ Submit(device, cbs, errored) ==
           IF isLost /\ errored THEN lostViolations \cup {device} ELSE lostViolations
     /\ invalid' = IF isLost THEN invalid ELSE invalid \cup cbSet
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
-    /\ IF ~errored /\ ~isLost /\ Len(QueueTimeline(queueId)) < QueueBound
-       THEN queueTimelineQueues' = Enqueue(queueTimelineQueues, queueId,
+    \* Note: handle_submit validates the command buffers and holds them in
+    \* DeviceState.held; FlushDevice runs the Queue-timeline submit step when
+    \* flush_device calls wgpu::Queue::submit. The queue-timeline step is
+    \* deferred to the flush rather than issued in this device-timeline action.
+    /\ IF ~errored /\ ~isLost
+          /\ Len(QueueTimeline(queueId)) + Len(HeldSubmits(device)) < QueueBound
+       THEN heldSubmits' = Enqueue(heldSubmits, device,
               QueueJob("submit", "none", device, "none", "none", "none", queueId))
-       ELSE UNCHANGED queueTimelineQueues
-    /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
-                   adapterVars, deviceVars, owners, kinds, lost, dependencies,
-                   unavailable, destroyed, commandBuffers, scopeVars,
-                   requestVars, lifecycleVars, acceptedQueueState,
+       ELSE UNCHANGED heldSubmits
+    /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
+                   contentTimelineQueues, adapterVars, deviceVars, owners, kinds,
+                   lost, dependencies, unavailable, destroyed, commandBuffers,
+                   scopeVars, requestVars, lifecycleVars, acceptedQueueState,
                    stateViolations, scopeViolations>>
+
+\* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
+\* Queue timeline flush of held submits:
+\* Note: flush_device runs this from content's end-of-task DeviceTimeline::Flush
+\* or before an operation that needs prior queue work submitted. The held
+\* submits become Queue-timeline jobs here, not in Submit.
+FlushDevice(device) ==
+    LET queueId == QueueOfDevice(device)
+        held == HeldSubmits(device)
+    IN
+    /\ IsBackendDevice(device)
+    /\ queueId # "none"
+    /\ device \notin lost
+    /\ \/ (/\ held = <<>> /\ queueTimelineQueues' = queueTimelineQueues)
+       \/ (/\ held # <<>>
+           /\ Len(QueueTimeline(queueId)) + Len(held) <= QueueBound
+           /\ queueTimelineQueues' =
+                  ReplaceValue(queueTimelineQueues, queueId,
+                    QueueTimeline(queueId) \o held))
+    /\ heldSubmits' = ReplaceValue(heldSubmits, device, <<>>)
+    /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
+                   contentTimelineQueues, adapterVars, deviceVars, owners, kinds,
+                   invalid, lost, dependencies, unavailable, destroyed,
+                   commandBuffers, scopeVars, requestVars, lifecycleVars,
+                   violationVars>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
 \* Device timeline steps:
@@ -1008,6 +1085,7 @@ WriteBuffer(device, buffer, errored) ==
     LET message == HeadDevice(device)
         queueId == message.queue
     IN
+    /\ HeldSubmits(device) = <<>>
     /\ DeviceQueue(device) # <<>>
     /\ message.type = "writeBuffer"
     /\ message.device = device
@@ -1028,12 +1106,12 @@ WriteBuffer(device, buffer, errored) ==
        THEN queueTimelineQueues' = Enqueue(queueTimelineQueues, queueId,
               QueueJob("writeBuffer", "none", device, buffer, "buffer",
                        "none", queueId))
-       ELSE UNCHANGED queueTimelineQueues
+       ELSE UNCHANGED <<queueTimelineQueues, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
                    adapterVars, deviceVars, owners, kinds, invalid, lost,
                    dependencies, unavailable, destroyed, commandBuffers,
                    scopeVars, requestVars, lifecycleVars, acceptedDuplicate,
-                   acceptedUnusable, stateViolations, scopeViolations>>
+                   acceptedUnusable, stateViolations, scopeViolations, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
 \* Device timeline steps:
@@ -1041,6 +1119,7 @@ WriteTexture(device, texture, errored) ==
     LET message == HeadDevice(device)
         queueId == message.queue
     IN
+    /\ HeldSubmits(device) = <<>>
     /\ DeviceQueue(device) # <<>>
     /\ message.type = "writeTexture"
     /\ message.device = device
@@ -1061,12 +1140,12 @@ WriteTexture(device, texture, errored) ==
        THEN queueTimelineQueues' = Enqueue(queueTimelineQueues, queueId,
               QueueJob("writeTexture", "none", device, texture, "texture",
                        "none", queueId))
-       ELSE UNCHANGED queueTimelineQueues
+       ELSE UNCHANGED <<queueTimelineQueues, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
                    adapterVars, deviceVars, owners, kinds, invalid, lost,
                    dependencies, unavailable, destroyed, commandBuffers,
                    scopeVars, requestVars, lifecycleVars, acceptedDuplicate,
-                   acceptedUnusable, stateViolations, scopeViolations>>
+                   acceptedUnusable, stateViolations, scopeViolations, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
 \* Device timeline steps:
@@ -1077,6 +1156,7 @@ MapAsyncDevice(device, buffer, errored) ==
         timeline == CallTimeline(request)
         isLost == device \in lost
     IN
+    /\ HeldSubmits(device) = <<>>
     /\ DeviceQueue(device) # <<>>
     /\ message.type = "mapAsync"
     /\ message.device = device
@@ -1099,25 +1179,26 @@ MapAsyncDevice(device, buffer, errored) ==
             /\ Len(QueueTimeline(queueId)) < QueueBound
             /\ queueTimelineQueues' = Enqueue(queueTimelineQueues, queueId,
                   QueueJob("map", request, device, buffer, "buffer", "none", queueId))
-            /\ UNCHANGED contentTimelineQueues
-       ELSE /\ UNCHANGED queueTimelineQueues
+            /\ UNCHANGED <<contentTimelineQueues, heldSubmits>>
+       ELSE /\ UNCHANGED <<queueTimelineQueues, heldSubmits>>
             /\ IF request \notin completedRequests /\ request \notin Settled
                THEN /\ Len(ContentQueue(timeline)) < QueueBound
                     /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline,
                           ContentMsg("resolveRequest", request, "none", device, "none",
                                      "none", "rejected"))
-               ELSE UNCHANGED contentTimelineQueues
+               ELSE UNCHANGED <<contentTimelineQueues, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, adapterVars, deviceVars, owners,
                    kinds, invalid, lost, dependencies, unavailable, destroyed,
                    commandBuffers, scopeVars, requestVars, lifecycleVars,
                    acceptedDuplicate, acceptedUnusable, stateViolations,
-                   scopeViolations>>
+                   scopeViolations, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-pusherrorscope>
 \* Device timeline steps:
 PushErrorScope(device, filter) ==
     LET message == HeadDevice(device)
     IN
+    /\ HeldSubmits(device) = <<>>
     /\ DeviceQueue(device) # <<>>
     /\ message.type = "pushErrorScope"
     /\ message.device = device
@@ -1134,7 +1215,7 @@ PushErrorScope(device, filter) ==
             Append(StackOf(device), [filter |-> filter, errors |-> {}]))
     /\ UNCHANGED <<calls, settles, scriptVars, queueTimelineQueues,
                    contentTimelineQueues, backendVars, uncapturedPending,
-                   violationVars, requestVars, lifecycleVars>>
+                   violationVars, requestVars, lifecycleVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#invalidity>
 \* Device timeline steps:
@@ -1169,13 +1250,13 @@ Create(object, device, deps, errored, kind) ==
     /\ IF async
        THEN /\ message.request \notin pendingDeviceTimelineEvents
             /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \cup {message.request}
-            /\ UNCHANGED queueTimelineQueues
-       ELSE /\ UNCHANGED <<queueTimelineQueues, pendingDeviceTimelineEvents>>
+            /\ UNCHANGED <<queueTimelineQueues, heldSubmits>>
+       ELSE /\ UNCHANGED <<queueTimelineQueues, pendingDeviceTimelineEvents, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, contentTimelineQueues,
                    adapterVars, deviceVars, lost, unavailable, destroyed,
                    commandBuffers, scopeVars, acceptedDuplicate,
                    acceptedUnusable, acceptedQueueState, stateViolations,
-                   scopeViolations, completedRequests, lifecycleVars>>
+                   scopeViolations, completedRequests, lifecycleVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpucommandencoder-finish>
 \* Device timeline steps:
@@ -1209,7 +1290,7 @@ Finish(object, device, deps, errored, kind) ==
                    contentTimelineQueues, adapterVars, deviceVars, lost,
                    unavailable, destroyed, scopeVars, acceptedDuplicate,
                    acceptedUnusable, acceptedQueueState, stateViolations,
-                   scopeViolations, requestVars, lifecycleVars>>
+                   scopeViolations, requestVars, lifecycleVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-poperrorscope>
 \* Device timeline steps:
@@ -1231,6 +1312,7 @@ PopErrorScope(device, result, request) ==
           ELSE result \in top.errors
         timeline == CallTimeline(request)
     IN
+    /\ HeldSubmits(device) = <<>>
     /\ DeviceQueue(device) # <<>>
     /\ message.type = "popErrorScope"
     /\ message.request = request
@@ -1255,7 +1337,7 @@ PopErrorScope(device, result, request) ==
                    backendVars, uncapturedPending,
                    acceptedInvalid, acceptedDuplicate, acceptedUnusable,
                    acceptedQueueState, stateViolations, lostViolations,
-                   requestVars, lifecycleVars>>
+                   requestVars, lifecycleVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-destroy>
 \* Device timeline steps:
@@ -1287,7 +1369,7 @@ DestroyObject(object) ==
                    scopeVars, acceptedInvalid, acceptedDuplicate,
                    acceptedUnusable, acceptedQueueState, stateViolations,
                    scopeViolations, lostViolations, requestVars,
-                   lifecycleVars>>
+                   lifecycleVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
 \* Device timeline steps:
@@ -1313,7 +1395,7 @@ SetUnavailable(object) ==
                    commandBuffers, errorScopes, uncapturedPending,
                    acceptedInvalid, acceptedDuplicate, acceptedUnusable,
                    acceptedQueueState, stateViolations, scopeViolations,
-                   lostViolations, requestVars, lifecycleVars>>
+                   lostViolations, requestVars, lifecycleVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-unmap>
 \* Device timeline steps:
@@ -1328,7 +1410,7 @@ SetAvailable(object) ==
                    destroyed, commandBuffers, errorScopes, uncapturedPending,
                    acceptedInvalid, acceptedDuplicate, acceptedUnusable,
                    acceptedQueueState, stateViolations, scopeViolations,
-                   lostViolations, requestVars, lifecycleVars>>
+                   lostViolations, requestVars, lifecycleVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#lose-the-device>
 \* Device timeline steps:
@@ -1370,6 +1452,7 @@ LoseDevice(device, reason) ==
               ReplaceValue(queueTimelineQueues, queueId,
                 KeepUnfinishedJobs(QueueTimeline(queueId)))
        ELSE UNCHANGED queueTimelineQueues
+    /\ heldSubmits' = ReplaceValue(heldSubmits, device, <<>>)
     /\ UNCHANGED <<calls, settles, scriptVars, adapterVars, deviceVars, owners,
                    kinds, dependencies, unavailable, destroyed,
                    commandBuffers, scopeVars, acceptedInvalid,
@@ -1408,10 +1491,10 @@ AdapterReady(request, adapter, outcome) ==
        THEN /\ adapter \notin backendAdapters
             /\ backendAdapters' = backendAdapters \cup {adapter}
             /\ adapterState' = ReplaceValue(adapterState, adapter, "valid")
-       ELSE /\ UNCHANGED <<backendAdapters, adapterState>>
+       ELSE /\ UNCHANGED <<backendAdapters, adapterState, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    queueTimelineQueues, deviceVars, objectVars, scopeVars,
-                   completedRequests, lifecycleVars, violationVars>>
+                   completedRequests, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuadapter-requestdevice>
 \* Device timeline steps:
@@ -1449,11 +1532,11 @@ DeviceReady(request, device, queue, outcome) ==
             \* Step 3.5: "Set adapter.[[adapter]].[[state]] to"
             /\ adapterState' = ReplaceValue(adapterState, adapter, "consumed")
        ELSE /\ UNCHANGED <<backendDevices, backendQueues, backendDeviceAdapter,
-                          adapterState>>
+                          adapterState, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    queueTimelineQueues, backendAdapters, owners, kinds, invalid,
                    lost, dependencies, unavailable, destroyed, commandBuffers,
-                   scopeVars, completedRequests, lifecycleVars, violationVars>>
+                   scopeVars, completedRequests, lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
 \* Device timeline steps:
@@ -1489,7 +1572,7 @@ PipelineComplete(request, device, outcome) ==
     /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \ {request}
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    queueTimelineQueues, backendVars, scopeVars, completedRequests,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
 \* Device timeline steps:
@@ -1526,10 +1609,10 @@ MapComplete(request, device, buffer, outcome) ==
                   Enqueue(contentTimelineQueues, CallTimeline(request),
                     ContentMsg("resolveRequest", request, "none", device, "none",
                                "none", outcome))
-       ELSE UNCHANGED contentTimelineQueues
+       ELSE UNCHANGED <<contentTimelineQueues, heldSubmits>>
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    backendVars, scopeVars, lifecycleVars, violationVars,
-                   requestVars>>
+                   requestVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
 \* Device timeline steps:
@@ -1545,6 +1628,8 @@ WorkDoneComplete(request, device) ==
     /\ job.type = "workDone"
     /\ job.request = request
     /\ job.device = device
+    /\ job = Head(SelectSeq(QueueTimeline(queueId),
+          LAMBDA queued : queued.type \in {"map", "workDone"}))
     /\ device \notin lost
     /\ request \notin completedRequests
     /\ request \notin Settled
@@ -1558,7 +1643,7 @@ WorkDoneComplete(request, device) ==
             DropJob(QueueTimeline(queueId), "workDone", request))
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    backendVars, scopeVars, lifecycleVars, violationVars,
-                   requestVars>>
+                   requestVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpushadermodule-getcompilationinfo>
 \* Device timeline steps:
@@ -1582,7 +1667,7 @@ CompilationInfoComplete(request, device) ==
     /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \ {request}
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    queueTimelineQueues, backendVars, scopeVars, completedRequests,
-                   lifecycleVars, violationVars>>
+                   lifecycleVars, violationVars, heldSubmits>>
 
 ---------------------------------------------------------------------------
 \* Errors and error scopes.
@@ -1625,7 +1710,7 @@ DispatchError(device, kind, captured) ==
           IF isLost \/ current THEN uncapturedPending
           ELSE ReplaceValue(uncapturedPending, device, Append(PendingOf(device), kind))
     /\ IF isLost \/ current \/ timeline = "none"
-       THEN UNCHANGED contentTimelineQueues
+       THEN UNCHANGED <<contentTimelineQueues, heldSubmits>>
        ELSE /\ Len(ContentQueue(timeline)) < QueueBound
             /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline,
                   ContentMsg("uncapturedError", "none", "none", device, "none",
@@ -1634,7 +1719,7 @@ DispatchError(device, kind, captured) ==
                    queueTimelineQueues, backendVars,
                    acceptedInvalid, acceptedDuplicate, acceptedUnusable,
                    acceptedQueueState, stateViolations, requestVars,
-                   lifecycleVars>>
+                   lifecycleVars, heldSubmits>>
 
 ---------------------------------------------------------------------------
 \* Usage scopes: recorded per validation call from the graphics timeline.
@@ -1652,7 +1737,7 @@ UsageScopeEntry(scopeId, subresource, usage) ==
     /\ usageScopes' = ReplaceValue(usageScopes, key, Append(usages, usage))
     /\ UNCHANGED <<calls, settles, scriptVars, timelineVars, backendVars,
                    scopeVars, requestVars, lostResolved, usageScopeResults,
-                   violationVars>>
+                   violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#usage-scope-validation>
 \* Records one usage scope validation result.
@@ -1663,7 +1748,7 @@ UsageScopeResult(scopeId, outcome) ==
     /\ ~(\E result \in usageScopeResults : result[1] = scopeId)
     /\ usageScopeResults' = usageScopeResults \cup {<<scopeId, outcome>>}
     /\ UNCHANGED <<calls, settles, scriptVars, timelineVars, backendVars,
-                   scopeVars, requestVars, lostResolved, usageScopes, violationVars>>
+                   scopeVars, requestVars, lostResolved, usageScopes, violationVars, heldSubmits>>
 
 ---------------------------------------------------------------------------
 \* Stutters once every promise has settled and the bounded model has no queued timeline work.
@@ -1674,6 +1759,7 @@ Done ==
     /\ \A pair \in queueTimelineQueues :
           \A i \in 1..Len(pair[2]) :
               pair[2][i].type \in {"submit", "writeBuffer", "writeTexture", "unmapWrite"}
+    /\ \A pair \in heldSubmits : pair[2] = <<>>
     /\ \A pair \in uncapturedPending : pair[2] = <<>>
     /\ UNCHANGED vars
 
@@ -1722,7 +1808,7 @@ Next ==
     \/ \E q \in Objects, o \in Objects, t \in ContentTimelines :
           QueueWriteBufferCall(q, o, t) \/ QueueWriteTextureCall(q, o, t)
     \/ \E p \in Promises, t \in ContentTimelines :
-          MaySettle(p) /\ Settle(p, t)
+          Settle(p, t)
     \/ \E d \in Devices, reason \in {"destroyed", "unknown"},
          t \in ContentTimelines :
           DeviceLostResolved(d, reason, t)
@@ -1746,6 +1832,7 @@ Next ==
               /\ d \notin lost) => errored
           /\ errored => d \notin lost
           /\ Submit(d, cbs, errored)
+    \/ \E d \in Devices : FlushDevice(d)
     \/ \E d \in Devices, b \in Objects, errored \in BOOLEAN :
           /\ (Tainted(d, {b}) \/ ~BufferStateOk(d, b)) /\ d \notin lost => errored
           /\ errored => d \notin lost
@@ -1819,7 +1906,7 @@ Next ==
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Next)
-    /\ \A p \in Promises : WF_vars(MaySettle(p) /\ \E t \in ContentTimelines : Settle(p, t))
+    /\ \A p \in Promises : WF_vars(\E t \in ContentTimelines : Settle(p, t))
 
 \* Reduced action set for the promise-settlement liveness check.
 LivenessNext ==
@@ -1853,7 +1940,7 @@ LivenessNext ==
     \/ \E r \in Promises, d \in Devices, q \in Objects, t \in ContentTimelines :
           DeviceCreated(r, d, q, t)
     \/ \E p \in Promises, t \in ContentTimelines :
-          MaySettle(p) /\ Settle(p, t)
+          Settle(p, t)
     \/ \E r \in Promises, a \in Objects : RequestAdapterDevice(r, a)
     \/ \E r \in Promises, a \in Objects, d \in Devices, q \in Objects :
           RequestDeviceDevice(r, a, d, q)
@@ -1875,6 +1962,12 @@ LivenessNext ==
                            "computePipeline", "renderPipeline",
                            "renderBundle"} :
                Create(o, d, deps, errored, kind)
+    \/ \E o \in Objects, d \in Devices, deps \in SUBSET Objects,
+         errored \in BOOLEAN :
+          /\ o \notin deps
+          /\ Tainted(d, deps) /\ d \notin lost => errored
+          /\ errored => d \notin lost
+          /\ Finish(o, d, deps, errored, "commandBuffer")
     \/ \E d \in Devices, r \in Promises :
           LET stack == StackOf(d)
               isLost == d \in lost
@@ -1905,7 +1998,7 @@ LivenessNext ==
 LivenessSpec ==
     /\ Init /\ [][LivenessNext]_vars
     /\ WF_vars(LivenessNext)
-    /\ \A p \in Promises : WF_vars(MaySettle(p) /\ \E t \in ContentTimelines : Settle(p, t))
+    /\ \A p \in Promises : WF_vars(\E t \in ContentTimelines : Settle(p, t))
 
 ---------------------------------------------------------------------------
 \* Properties

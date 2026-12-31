@@ -51,11 +51,15 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
   objects (`owners`, `kinds`, `invalid`, `lost`, `destroyed`, `unavailable`,
   `dependencies`), calls into wgpu by appending a job to the target queue
   timeline queue, and appends the content-timeline steps issued by device loss
-  and device-lost listener completion. `AdapterReady`, `DeviceReady`,
-  `PipelineComplete`, and `CompilationInfoComplete` are Device timeline
-  continuations of the asynchronous wgpu calls started by device timeline
-  steps, tracked in `pendingDeviceTimelineEvents`; they are not queue timeline
-  steps.
+  and device-lost listener completion. `Submit` models `handle_submit`'s
+  validation and holding of command buffers in `heldSubmits`; the Queue
+  timeline submit job is added later by `FlushDevice`, when `flush_device`
+  calls `wgpu::Queue::submit` (from content's end-of-task
+  `DeviceTimeline::Flush` or before an operation that needs prior queue work
+  submitted). `AdapterReady`, `DeviceReady`, `PipelineComplete`, and
+  `CompilationInfoComplete` are Device timeline continuations of the
+  asynchronous wgpu calls started by device timeline steps, tracked in
+  `pendingDeviceTimelineEvents`; they are not queue timeline steps.
 - Queue timeline (wgpu): there is one queue timeline queue per GPUQueue
   (`queueTimelineQueues`). A completion removes its job and issues the
   resulting steps: resolution steps append a message to the owning global's
@@ -112,7 +116,7 @@ Content traces script calls and settlements (`MapAsyncCall`,
 `PushErrorScopeCall`, `QueueSubmitCall`, `QueueWriteBufferCall`,
 `QueueWriteTextureCall`, `Settle`, `UncapturedError` and
 `DeviceLostResolved`). Graphics traces device-timeline calls (`Create`,
-`Finish`, `Submit`, `WriteBuffer`, `WriteTexture`, `MapAsyncDevice`,
+`Finish`, `Submit`, `FlushDevice`, `WriteBuffer`, `WriteTexture`, `MapAsyncDevice`,
 `UnmapDevice`, `RequestAdapterDevice`, `RequestDeviceDevice`,
 `OnSubmittedWorkDoneDevice`, `GetCompilationInfoDevice`, `SetUnavailable`,
 `SetAvailable`, `DestroyObject`, `LoseDevice`, `DeviceLostResolved`,
@@ -121,7 +125,10 @@ asynchronous continuations
 (`AdapterReady`, `DeviceReady`, `PipelineComplete`, `CompilationInfoComplete`),
 resource usage scope validations (`UsageScopeEntry` and `UsageScopeResult`,
 emitted at compute dispatch, render pass end and render bundle finish), and
-queue-timeline completions (`MapComplete`, `WorkDoneComplete`). Every WebGPU
+queue-timeline completions (`MapComplete`, `WorkDoneComplete`). `Submit` is
+traced when graphics validates and holds the command buffers; `FlushDevice` is
+traced when `flush_device` hands held command buffers (including canvas blit
+submissions) to wgpu. Every WebGPU
 trace event carries the client's content timeline id as its last argument. The
 model comments map each action to the corresponding WebGPU algorithm steps,
 and each property quotes the spec prose or step it checks.

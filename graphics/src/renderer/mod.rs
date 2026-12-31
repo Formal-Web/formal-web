@@ -42,7 +42,6 @@ use vello::{
 use wgpu::{Texture, TextureViewDescriptor};
 
 use crate::ComposedScene;
-use crate::webgpu::WebGpuPollRequest;
 use verification::TLATracer;
 
 /// Trace the composition kind a frame implements, immediately before the
@@ -112,8 +111,8 @@ pub enum RenderError {
     Failed,
 }
 
-/// A request to the single GPU poll thread, which polls the shared graphics
-/// device and every WebGPU device. `D` is the surface backend's `RenderData`.
+/// A request to the compositor GPU poll thread, which polls the shared
+/// graphics device. `D` is the surface backend's `RenderData`.
 pub enum PollRequest<D> {
     /// Block until a renderer's device submission completes. The readback map
     /// callbacks (CPU path) fire on the poll thread and deliver the backend's
@@ -127,8 +126,6 @@ pub enum PollRequest<D> {
         /// Zero-copy path: delivered after the GPU work completes.
         done: Option<D>,
     },
-    /// Poll a WebGPU device and deliver its presentation completion.
-    WebGpu(WebGpuPollRequest),
 }
 
 /// The channels connecting the renderers to the GPU poll thread and the

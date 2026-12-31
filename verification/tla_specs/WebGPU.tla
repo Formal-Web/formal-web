@@ -148,12 +148,7 @@ MustPrecede(i, j) ==
     /\ calls[j].kind = "workDone"
     /\ calls[i].kind \in {"map", "workDone"}
 
-MaySettle(p) ==
-    \E j \in 1..Len(calls) :
-        /\ calls[j].promise = p
-        /\ p \notin Settled
-        /\ \A i \in 1..Len(calls) :
-              MustPrecede(i, j) => calls[i].promise \in Settled
+
 
 DeviceMsg(type, device, object, objectKind, request, adapter, queue, args) ==
     [type |-> type, device |-> device, object |-> object,
@@ -266,63 +261,67 @@ SubmitUnavailable(d, cbs) ==
         /\ pair[1] = cb
         /\ ~ResourceStateOk(d, pair[2])
 
-Init ==
-    \/ /\ Objects = {}
-       /\ calls = <<>> /\ settles = <<>>
-       /\ scriptObjects = {} /\ scriptKinds = {} /\ scriptDevices = {}
-       /\ scriptDeviceAdapter = {} /\ scriptTimelines = {}
-       /\ scriptPendingMaps = {} /\ scriptMappings = {}
-       /\ scriptMappedViews = {}
-       /\ deviceTimelineQueues = {} /\ queueTimelineQueues = {}
-       /\ contentTimelineQueues = {} /\ heldSubmits = {}
-       /\ backendAdapters = {} /\ adapterState = {}
-       /\ backendDevices = {} /\ backendQueues = {} /\ backendDeviceAdapter = {}
-       /\ owners = {} /\ kinds = {} /\ invalid = {} /\ lost = {}
-       /\ dependencies = {} /\ unavailable = {} /\ destroyed = {}
-       /\ commandBuffers = {}
-       /\ errorScopes = {} /\ uncapturedPending = {}
-       /\ completedRequests = {} /\ pendingDeviceTimelineEvents = {}
-       /\ lostResolved = {}
-       /\ usageScopes = {} /\ usageScopeResults = {}
-       /\ acceptedInvalid = {} /\ acceptedDuplicate = {}
-       /\ acceptedUnusable = {} /\ acceptedQueueState = {}
-       /\ stateViolations = {} /\ scopeViolations = {} /\ lostViolations = {}
-    \/ /\ Objects # {} /\ Devices # {} /\ Promises # {} /\ ContentTimelines # {}
-       /\ Cardinality(Objects) >= 2
-       /\ LET timeline == CHOOSE t \in ContentTimelines : TRUE
-              adapter == CHOOSE o \in Objects : TRUE
-              queue == CHOOSE o \in (Objects \ {adapter}) : TRUE
-              device == CHOOSE d \in Devices : TRUE
-          IN
-            /\ adapter # device /\ queue # device
-            /\ calls = <<>> /\ settles = <<>>
-            /\ scriptObjects = {adapter, device, queue}
-            /\ scriptKinds = {<<adapter, "adapter">>, <<device, "device">>,
-                              <<queue, "queue">>}
-            /\ scriptDevices = {<<device, device>>, <<queue, device>>}
-            /\ scriptDeviceAdapter = {<<device, adapter>>}
-            /\ scriptTimelines = {<<adapter, timeline>>, <<device, timeline>>,
-                                  <<queue, timeline>>}
-            /\ scriptPendingMaps = {} /\ scriptMappings = {}
-            /\ scriptMappedViews = {}
-            /\ deviceTimelineQueues = {} /\ queueTimelineQueues = {}
-            /\ contentTimelineQueues = {} /\ heldSubmits = {}
-            /\ backendAdapters = {adapter}
-            /\ adapterState = {<<adapter, "consumed">>}
-            /\ backendDevices = {device}
-            /\ backendQueues = {<<queue, device>>}
-            /\ backendDeviceAdapter = {<<device, adapter>>}
-            /\ owners = {} /\ kinds = {} /\ invalid = {} /\ lost = {}
-            /\ dependencies = {} /\ unavailable = {} /\ destroyed = {}
-            /\ commandBuffers = {}
-            /\ errorScopes = {} /\ uncapturedPending = {}
-            /\ completedRequests = {} /\ pendingDeviceTimelineEvents = {}
-            /\ lostResolved = {}
-            /\ usageScopes = {} /\ usageScopeResults = {}
-            /\ acceptedInvalid = {} /\ acceptedDuplicate = {}
-            /\ acceptedUnusable = {} /\ acceptedQueueState = {}
-            /\ stateViolations = {} /\ scopeViolations = {}
-            /\ lostViolations = {}
+EmptyInit ==
+    /\ calls = <<>> /\ settles = <<>>
+    /\ scriptObjects = {} /\ scriptKinds = {} /\ scriptDevices = {}
+    /\ scriptDeviceAdapter = {} /\ scriptTimelines = {}
+    /\ scriptPendingMaps = {} /\ scriptMappings = {}
+    /\ scriptMappedViews = {}
+    /\ deviceTimelineQueues = {} /\ queueTimelineQueues = {}
+    /\ contentTimelineQueues = {} /\ heldSubmits = {}
+    /\ backendAdapters = {} /\ adapterState = {}
+    /\ backendDevices = {} /\ backendQueues = {} /\ backendDeviceAdapter = {}
+    /\ owners = {} /\ kinds = {} /\ invalid = {} /\ lost = {}
+    /\ dependencies = {} /\ unavailable = {} /\ destroyed = {}
+    /\ commandBuffers = {}
+    /\ errorScopes = {} /\ uncapturedPending = {}
+    /\ completedRequests = {} /\ pendingDeviceTimelineEvents = {}
+    /\ lostResolved = {}
+    /\ usageScopes = {} /\ usageScopeResults = {}
+    /\ acceptedInvalid = {} /\ acceptedDuplicate = {}
+    /\ acceptedUnusable = {} /\ acceptedQueueState = {}
+    /\ stateViolations = {} /\ scopeViolations = {} /\ lostViolations = {}
+
+\* Precreated initial state for the safety configurations.
+PrecreatedInit ==
+    /\ Objects # {} /\ Devices # {} /\ Promises # {} /\ ContentTimelines # {}
+    /\ Cardinality(Objects) >= 2
+    /\ LET timeline == CHOOSE t \in ContentTimelines : TRUE
+           adapter == CHOOSE o \in Objects : TRUE
+           queue == CHOOSE o \in (Objects \ {adapter}) : TRUE
+           device == CHOOSE d \in Devices : TRUE
+       IN
+         /\ adapter # device /\ queue # device
+         /\ calls = <<>> /\ settles = <<>>
+         /\ scriptObjects = {adapter, device, queue}
+         /\ scriptKinds = {<<adapter, "adapter">>, <<device, "device">>,
+                           <<queue, "queue">>}
+         /\ scriptDevices = {<<device, device>>, <<queue, device>>}
+         /\ scriptDeviceAdapter = {<<device, adapter>>}
+         /\ scriptTimelines = {<<adapter, timeline>>, <<device, timeline>>,
+                               <<queue, timeline>>}
+         /\ scriptPendingMaps = {} /\ scriptMappings = {}
+         /\ scriptMappedViews = {}
+         /\ deviceTimelineQueues = {} /\ queueTimelineQueues = {}
+         /\ contentTimelineQueues = {} /\ heldSubmits = {}
+         /\ backendAdapters = {adapter}
+         /\ adapterState = {<<adapter, "consumed">>}
+         /\ backendDevices = {device}
+         /\ backendQueues = {<<queue, device>>}
+         /\ backendDeviceAdapter = {<<device, adapter>>}
+         /\ owners = {} /\ kinds = {} /\ invalid = {} /\ lost = {}
+         /\ dependencies = {} /\ unavailable = {} /\ destroyed = {}
+         /\ commandBuffers = {}
+         /\ errorScopes = {} /\ uncapturedPending = {}
+         /\ completedRequests = {} /\ pendingDeviceTimelineEvents = {}
+         /\ lostResolved = {}
+         /\ usageScopes = {} /\ usageScopeResults = {}
+         /\ acceptedInvalid = {} /\ acceptedDuplicate = {}
+         /\ acceptedUnusable = {} /\ acceptedQueueState = {}
+         /\ stateViolations = {} /\ scopeViolations = {}
+         /\ lostViolations = {}
+
+Init == EmptyInit \/ PrecreatedInit
 
 ---------------------------------------------------------------------------
 \* Content timeline: script calls and object creation.
@@ -529,7 +528,6 @@ ResolveObject(object, device, kind, timeline) ==
     /\ CallTimeline(message.request) = timeline
     /\ message.request \notin completedRequests
     /\ message.request \notin Settled
-    /\ MaySettle(message.request)
     /\ kind \in {"computePipeline", "renderPipeline"}
     /\ KindOf(object) = kind
     /\ OwnerMatches(device, object)
@@ -560,7 +558,6 @@ AdapterCreated(request, adapter, timeline) ==
     /\ CallTimeline(request) = timeline
     /\ request \notin completedRequests
     /\ request \notin Settled
-    /\ MaySettle(request)
     /\ adapter \in backendAdapters
     /\ ScriptKind(adapter) = "none"
     /\ contentTimelineQueues' = Dequeue(contentTimelineQueues, timeline)
@@ -591,7 +588,6 @@ DeviceCreated(request, device, queue, timeline) ==
     /\ CallTimeline(request) = timeline
     /\ request \notin completedRequests
     /\ request \notin Settled
-    /\ MaySettle(request)
     /\ device \in backendDevices
     /\ BackendQueueDevice(queue) = device
     /\ ScriptKind(adapter) = "adapter"
@@ -632,7 +628,6 @@ BufferUnmapCall(buffer, timeline) ==
     /\ ScriptTimelineOf(buffer) = timeline
     /\ device # "none"
     \* Step 1: "If this.[[pending_map]] is not null:"
-    /\ (pending = "none" \/ MaySettle(pending))
     /\ settles' = IF pending = "none" THEN settles ELSE Append(settles, pending)
     /\ scriptPendingMaps' = {pair \in scriptPendingMaps : pair[1] # buffer}
     /\ contentTimelineQueues' =
@@ -801,15 +796,14 @@ Settle(p, timeline) ==
           /\ head.request = p
         fromMessage == hasMessage /\ p \notin completedRequests
         fromCompleted == p \in completedRequests /\ ~hasMessage
-        fromPendingMap ==
-          p \notin completedRequests /\ ~hasMessage /\ PendingMapRequest(p)
-          /\ \A message \in Range(ContentQueue(timeline)) :
-                ~(message.type = "resolveRequest" /\ message.request = p)
     IN
     /\ p \in Called
     /\ CallTimeline(p) = timeline
     /\ p \notin Settled
-    /\ (fromMessage \/ fromCompleted \/ fromPendingMap)
+    \* Note: content settles a map only from a completion message; a
+    \* cancelled map is settled by BufferUnmapCall, which rejects the
+    \* pending map directly as unmap() step 1.1 does.
+    /\ (fromMessage \/ fromCompleted)
     /\ contentTimelineQueues' =
           IF fromMessage THEN Dequeue(contentTimelineQueues, timeline)
           ELSE contentTimelineQueues
@@ -1043,7 +1037,9 @@ Submit(device, cbs, errored) ==
     \* DeviceState.held; FlushDevice runs the Queue-timeline submit step when
     \* flush_device calls wgpu::Queue::submit. The queue-timeline step is
     \* deferred to the flush rather than issued in this device-timeline action.
-    /\ IF ~errored /\ ~isLost
+    \* Note: an empty commandBuffers list holds nothing because flush_device
+    \* returns early when nothing is held and the trace has no FlushDevice.
+    /\ IF ~errored /\ ~isLost /\ Len(cbs) > 0
           /\ Len(QueueTimeline(queueId)) + Len(HeldSubmits(device)) < QueueBound
        THEN heldSubmits' = Enqueue(heldSubmits, device,
               QueueJob("submit", "none", device, "none", "none", "none", queueId))
@@ -1066,18 +1062,45 @@ FlushDevice(device) ==
     /\ IsBackendDevice(device)
     /\ queueId # "none"
     /\ device \notin lost
-    /\ \/ (/\ held = <<>> /\ queueTimelineQueues' = queueTimelineQueues)
-       \/ (/\ held # <<>>
-           /\ Len(QueueTimeline(queueId)) + Len(held) <= QueueBound
-           /\ queueTimelineQueues' =
-                  ReplaceValue(queueTimelineQueues, queueId,
-                    QueueTimeline(queueId) \o held))
+    /\ held # <<>>
+    /\ Len(QueueTimeline(queueId)) + Len(held) <= QueueBound
+    /\ queueTimelineQueues' =
+          ReplaceValue(queueTimelineQueues, queueId,
+            QueueTimeline(queueId) \o held)
     /\ heldSubmits' = ReplaceValue(heldSubmits, device, <<>>)
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    contentTimelineQueues, adapterVars, deviceVars, owners, kinds,
                    invalid, lost, dependencies, unavailable, destroyed,
                    commandBuffers, scopeVars, requestVars, lifecycleVars,
                    violationVars>>
+
+\* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
+\* Queue timeline steps:
+\* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
+\* Queue timeline steps:
+\* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writetexture>
+\* Queue timeline steps:
+\* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-unmap>
+\* Queue timeline steps:
+\* Note: command execution itself stays inside wgpu and is not traced; this
+\* internal action removes the completed execution job at the head of the
+\* queue timeline so submits and writes do not fill the bounded queue forever.
+CompleteQueueJob(device) ==
+    LET queueId == QueueOfDevice(device)
+        queue == QueueTimeline(queueId)
+        job == Head(queue)
+    IN
+    /\ IsBackendDevice(device)
+    /\ device \notin lost
+    /\ queueId # "none"
+    /\ queue # <<>>
+    /\ job.type \in {"submit", "writeBuffer", "writeTexture", "unmapWrite"}
+    /\ queueTimelineQueues' = ReplaceValue(queueTimelineQueues, queueId, Tail(queue))
+    /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
+                   contentTimelineQueues, adapterVars, deviceVars, owners, kinds,
+                   invalid, lost, dependencies, unavailable, destroyed,
+                   commandBuffers, scopeVars, requestVars, lifecycleVars,
+                   violationVars, heldSubmits>>
 
 \* <https://www.w3.org/TR/webgpu/#dom-gpuqueue-writebuffer>
 \* Device timeline steps:
@@ -1594,16 +1617,20 @@ MapComplete(request, device, buffer, outcome) ==
     /\ device \notin lost
     /\ outcome \in {"mapped", "failed", "aborted"}
     \* Step 5: "When either of the following events occur..."
+    \* Note: an aborted completion follows unmap(), which rejected the pending
+    \* map before cancelling the backend request, so the map promise is already
+    \* settled. Mapped and failed completions settle it through their content
+    \* message.
     /\ IF outcome = "mapped" THEN
-           buffer \in unavailable /\ buffer \notin destroyed
+           /\ buffer \in unavailable /\ buffer \notin destroyed
+           /\ request \notin completedRequests /\ request \notin Settled
        ELSE IF outcome = "failed" THEN
-           buffer \notin unavailable /\ buffer \notin destroyed
+           /\ buffer \notin unavailable /\ buffer \notin destroyed
+           /\ request \notin completedRequests /\ request \notin Settled
        ELSE
-           TRUE
+           request \in Settled
     /\ queueTimelineQueues' = jobDropped
     /\ IF outcome \in {"mapped", "failed"}
-          /\ request \notin completedRequests
-          /\ request \notin Settled
        THEN /\ Len(ContentQueue(CallTimeline(request))) < QueueBound
             /\ contentTimelineQueues' =
                   Enqueue(contentTimelineQueues, CallTimeline(request),
@@ -1833,6 +1860,7 @@ Next ==
           /\ errored => d \notin lost
           /\ Submit(d, cbs, errored)
     \/ \E d \in Devices : FlushDevice(d)
+    \/ \E d \in Devices : CompleteQueueJob(d)
     \/ \E d \in Devices, b \in Objects, errored \in BOOLEAN :
           /\ (Tainted(d, {b}) \/ ~BufferStateOk(d, b)) /\ d \notin lost => errored
           /\ errored => d \notin lost
@@ -1904,7 +1932,7 @@ Next ==
     \/ Done
 
 Spec ==
-    /\ Init /\ [][Next]_vars
+    /\ PrecreatedInit /\ [][Next]_vars
     /\ WF_vars(Next)
     /\ \A p \in Promises : WF_vars(\E t \in ContentTimelines : Settle(p, t))
 
@@ -1996,9 +2024,121 @@ LivenessNext ==
     \/ Done
 
 LivenessSpec ==
-    /\ Init /\ [][LivenessNext]_vars
+    /\ PrecreatedInit /\ [][LivenessNext]_vars
     /\ WF_vars(LivenessNext)
     /\ \A p \in Promises : WF_vars(\E t \in ContentTimelines : Settle(p, t))
+
+\* Reduced action set for the empty-init adapter/device creation concern.
+DeviceInitNext ==
+    \/ \E p \in Promises, a \in Objects, t \in ContentTimelines :
+          RequestAdapterCall(p, a, t)
+    \/ \E p \in Promises, d \in Devices, a \in Objects, t \in ContentTimelines :
+          RequestDeviceCall(p, d, a, t)
+    \/ \E p \in Promises, t \in ContentTimelines : Settle(p, t)
+    \/ \E r \in Promises, o \in Objects, t \in ContentTimelines :
+          AdapterCreated(r, o, t)
+    \/ \E r \in Promises, d \in Devices, q \in Objects, t \in ContentTimelines :
+          DeviceCreated(r, d, q, t)
+    \/ \E r \in Promises, a \in Objects :
+          RequestAdapterDevice(r, a)
+    \/ \E r \in Promises, a \in Objects, d \in Devices, q \in Objects :
+          RequestDeviceDevice(r, a, d, q)
+    \/ \E r \in Promises, a \in Objects, outcome \in {"adapter", "null"} :
+          AdapterReady(r, a, outcome)
+    \/ \E r \in Promises, d \in Devices, q \in Objects,
+         outcome \in {"created", "operation-error"} :
+          DeviceReady(r, d, q, outcome)
+    \/ Done
+
+\* Reduced action set for the mapAsync/onSubmittedWorkDone ordering concern.
+MapWorkDoneNext ==
+    \/ \E o \in Objects, d \in Devices, t \in ContentTimelines :
+          CreateObject(o, d, "buffer", t)
+    \/ \E o \in Objects, d \in Devices :
+          Create(o, d, {}, FALSE, "buffer")
+    \/ \E p \in Promises, d \in Devices, b \in Objects, t \in ContentTimelines,
+         mode \in {"read", "write"} :
+          MapAsyncCall(p, d, b, mode, t)
+    \/ \E p \in Promises, d \in Devices, b \in Objects, t \in ContentTimelines :
+          MapAsyncRejectedCall(p, d, b, t)
+    \/ \E p \in Promises, d \in Devices, t \in ContentTimelines :
+          OnSubmittedWorkDoneCall(p, d, t)
+    \/ \E b \in Objects, t \in ContentTimelines :
+          BufferUnmapCall(b, t)
+    \/ \E p \in Promises, t \in ContentTimelines : Settle(p, t)
+    \/ \E d \in Devices, b \in Objects :
+          /\ ~Tainted(d, {b}) /\ BufferStateOk(d, b)
+          /\ MapAsyncDevice(d, b, FALSE)
+    \/ \E r \in Promises, d \in Devices : OnSubmittedWorkDoneDevice(r, d)
+    \/ \E o \in Objects :
+          UnmapDevice(o) \/ SetUnavailable(o) \/ SetAvailable(o)
+    \/ \E r \in Promises, d \in Devices, b \in Objects,
+         outcome \in {"mapped", "failed", "aborted"} :
+          MapComplete(r, d, b, outcome)
+    \/ \E r \in Promises, d \in Devices : WorkDoneComplete(r, d)
+    \/ Done
+
+\* Reduced liveness action set for mapAsync/onSubmittedWorkDone settlement.
+MapWorkDoneLivenessNext ==
+    \/ \E o \in Objects, d \in Devices, t \in ContentTimelines :
+          CreateObject(o, d, "buffer", t)
+    \/ \E o \in Objects, d \in Devices :
+          Create(o, d, {}, FALSE, "buffer")
+    \/ \E p \in Promises, d \in Devices, b \in Objects, t \in ContentTimelines,
+         mode \in {"read", "write"} :
+          MapAsyncCall(p, d, b, mode, t)
+    \/ \E p \in Promises, d \in Devices, t \in ContentTimelines :
+          OnSubmittedWorkDoneCall(p, d, t)
+    \/ \E p \in Promises, t \in ContentTimelines : Settle(p, t)
+    \/ \E d \in Devices, b \in Objects :
+          /\ ~Tainted(d, {b}) /\ BufferStateOk(d, b)
+          /\ MapAsyncDevice(d, b, FALSE)
+    \/ \E r \in Promises, d \in Devices : OnSubmittedWorkDoneDevice(r, d)
+    \/ \E r \in Promises, d \in Devices, b \in Objects :
+          MapComplete(r, d, b, "failed")
+    \/ \E r \in Promises, d \in Devices : WorkDoneComplete(r, d)
+    \/ Done
+
+MapWorkDoneLivenessSpec ==
+    /\ PrecreatedInit /\ [][MapWorkDoneLivenessNext]_vars
+    /\ WF_vars(MapWorkDoneLivenessNext)
+    /\ \A p \in Promises : WF_vars(\E t \in ContentTimelines : Settle(p, t))
+
+\* Queue-jobs config terminal state: all queues drained.
+QueueJobsDone ==
+    /\ \A pair \in deviceTimelineQueues : pair[2] = <<>>
+    /\ \A pair \in contentTimelineQueues : pair[2] = <<>>
+    /\ \A pair \in queueTimelineQueues : pair[2] = <<>>
+    /\ \A pair \in heldSubmits : pair[2] = <<>>
+    /\ UNCHANGED vars
+
+\* Reduced action set for queue submit/write job progress and empty submit.
+QueueJobsNext ==
+    \/ \E o \in Objects, d \in Devices, t \in ContentTimelines,
+         kind \in {"buffer", "texture", "commandBuffer"} :
+          CreateObject(o, d, kind, t)
+    \/ \E o \in Objects, d \in Devices, kind \in {"buffer", "texture"} :
+          Create(o, d, {}, FALSE, kind)
+    \/ \E o \in Objects, d \in Devices :
+          Finish(o, d, {}, FALSE, "commandBuffer")
+    \/ \E q \in Objects, t \in ContentTimelines, n \in 0..1 :
+         \E cbs \in [1..n -> Objects] : QueueSubmitCall(q, cbs, t)
+    \/ \E q \in Objects, o \in Objects, t \in ContentTimelines :
+          QueueWriteBufferCall(q, o, t) \/ QueueWriteTextureCall(q, o, t)
+    \/ \E d \in Devices, n \in 0..1 :
+         \E cbs \in [1..n -> Objects] :
+          /\ ~(Tainted(d, Range(cbs)) \/ ~IsUnique(cbs)
+               \/ SubmitUnavailable(d, cbs))
+          /\ Submit(d, cbs, FALSE)
+    \/ \E d \in Devices : FlushDevice(d)
+    \/ \E d \in Devices, b \in Objects :
+          /\ ~Tainted(d, {b}) /\ BufferStateOk(d, b)
+          /\ WriteBuffer(d, b, FALSE)
+    \/ \E d \in Devices, o \in Objects :
+          /\ ~Tainted(d, {o}) /\ TextureStateOk(d, o)
+          /\ WriteTexture(d, o, FALSE)
+    \/ \E d \in Devices : CompleteQueueJob(d)
+    \/ QueueJobsDone
 
 ---------------------------------------------------------------------------
 \* Properties

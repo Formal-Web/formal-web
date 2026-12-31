@@ -247,10 +247,14 @@ AllUncapturedErrorsDelivered ==
 \* <https://www.w3.org/TR/webgpu/#asynchrony>
 \* "WebGPU does not make any guarantees about the order in which these
 \* promises settle (resolve or reject), except for the following:"
-\* The traced run must include both promise-ordered call kinds, or
-\* WorkDoneInCallOrder and EarlierMapsSettleBeforeWorkDone are vacuous.
+\* The traced run must include a mapAsync call followed by an
+\* onSubmittedWorkDone call on the same device, or WorkDoneInCallOrder and
+\* EarlierMapsSettleBeforeWorkDone are vacuous.
 MapAndWorkDoneCallsTraced ==
     trace_index > Len(Trace) =>
-        /\ \E i \in 1..Len(calls) : calls[i].kind = "map"
-        /\ \E i \in 1..Len(calls) : calls[i].kind = "workDone"
+        \E i, j \in 1..Len(calls) :
+            /\ i < j
+            /\ calls[i].kind = "map"
+            /\ calls[j].kind = "workDone"
+            /\ calls[i].device = calls[j].device
 =============================================================================

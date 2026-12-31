@@ -27,7 +27,9 @@ use pipeline::{
     handle_create_shader_module, handle_get_bind_group_layout, handle_get_compilation_info,
     texture_view_format_compatible,
 };
-use presentation::{BlitPipelines, CanvasSurfaces, handle_present};
+#[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
+use presentation::CanvasSurfaces;
+use presentation::{BlitPipelines, handle_present};
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -895,7 +897,6 @@ struct ComputePipelineResource {
     immediate_size: u32,
 }
 
-#[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 struct AdapterResource {
     /// The backend adapter.
     adapter: wgpu::Adapter,

@@ -6,15 +6,22 @@ use crossbeam_channel::Sender;
 use ipc_messages::content::CanvasId;
 use ipc_messages::webgpu::{CanvasAlphaMode, CanvasPresentationData, ObjectId};
 use log::error;
+#[cfg(any(not(target_os = "macos"), feature = "cpu_readback"))]
+use wgpu::MapMode;
 
 #[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 use crate::iosurface::create_iosurface_texture_for_device;
 
+#[cfg(any(not(target_os = "macos"), feature = "cpu_readback"))]
+use super::send_poll_request;
 use super::{
-    BackendEvent, ContentTimeline, DevicePollDone, DeviceState, PresentationSurface, Resource,
-    WebGpuPresentationEvent, device_state, flush_device, send_poll_request_with_done,
+    BackendEvent, ContentTimeline, DeviceState, Resource, WebGpuPresentationEvent, device_state,
+    flush_device,
 };
+#[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
+use super::{DevicePollDone, PresentationSurface, send_poll_request_with_done};
 
+#[cfg(all(target_os = "macos", not(feature = "cpu_readback")))]
 pub(super) struct CanvasSurfaces {
     /// The backend device object id.
     device: ObjectId,

@@ -288,13 +288,15 @@ impl GpuComputePipeline {
             next_object,
             resolvers,
             ..
-        } = pending
+        } = &pending
         else {
             panic!(
                 "WebGPU createComputePipelineAsync reply for request {} matched a different pending variant",
                 request.0
             );
         };
+        let pipeline = *pipeline;
+        let device = *device;
         // Note: These are the content timeline steps issued by the subsequent Device timeline steps that step 3 of GPUDevice.createComputePipelineAsync listens for; the call-time content timeline steps ran in create_compute_pipeline_async.
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {
@@ -302,7 +304,13 @@ impl GpuComputePipeline {
                 let handle = with_global_scope(ec, |global_scope, _ec| {
                     Ok(global_scope.webgpu_object_handle(pipeline))
                 })?;
-                let domain = GpuComputePipeline::new(client, device, next_object, handle, label);
+                let domain = GpuComputePipeline::new(
+                    client,
+                    device,
+                    next_object.clone(),
+                    handle,
+                    label.clone(),
+                );
                 let object = create_interface_value::<Types, GpuComputePipeline>(domain, ec)?;
                 log_tla_event(
                     ec,
@@ -360,13 +368,15 @@ impl GpuRenderPipeline {
             next_object,
             resolvers,
             ..
-        } = pending
+        } = &pending
         else {
             panic!(
                 "WebGPU createRenderPipelineAsync reply for request {} matched a different pending variant",
                 request.0
             );
         };
+        let pipeline = *pipeline;
+        let device = *device;
         // Note: These are the content timeline steps issued by the subsequent Device timeline steps that step 3 of GPUDevice.createRenderPipelineAsync listens for; the call-time content timeline steps ran in create_render_pipeline_async.
         match result {
             ComputePipelineResult::Created | ComputePipelineResult::Lost => {
@@ -374,7 +384,13 @@ impl GpuRenderPipeline {
                 let handle = with_global_scope(ec, |global_scope, _ec| {
                     Ok(global_scope.webgpu_object_handle(pipeline))
                 })?;
-                let domain = GpuRenderPipeline::new(client, device, next_object, handle, label);
+                let domain = GpuRenderPipeline::new(
+                    client,
+                    device,
+                    next_object.clone(),
+                    handle,
+                    label.clone(),
+                );
                 let object = create_interface_value::<Types, GpuRenderPipeline>(domain, ec)?;
                 log_tla_event(
                     ec,

@@ -130,14 +130,15 @@ impl Gpu {
             next_request,
             resolvers,
             ..
-        } = pending
+        } = &pending
         else {
             panic!(
                 "WebGPU GPU.requestAdapter reply for request {} matched a different pending variant",
                 request.0
             );
         };
-        let gpu = Gpu::from_shared(client, next_object, next_request);
+        let adapter_id = *adapter_id;
+        let gpu = Gpu::from_shared(client, Rc::clone(next_object), Rc::clone(next_request));
         // Note: These are the "Content timeline steps" issued by step 4 (Device timeline) of GPU.requestAdapter; the initial content timeline steps ran in request_adapter.
         // Step 1: If adapter is not null:
         let value = if let Some(reply) = adapter {

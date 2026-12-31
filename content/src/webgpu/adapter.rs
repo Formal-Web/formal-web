@@ -537,7 +537,7 @@ impl GpuAdapter {
             consumed,
             resolvers,
             ..
-        } = pending
+        } = &pending
         else {
             panic!(
                 "WebGPU GPUAdapter.requestDevice reply for request {} matched a different pending variant",
@@ -559,12 +559,12 @@ impl GpuAdapter {
                     client,
                     device,
                     queue,
-                    next_object,
-                    next_request,
-                    adapter_reply,
+                    Rc::clone(next_object),
+                    Rc::clone(next_request),
+                    adapter_reply.clone(),
                     limits,
-                    features,
-                    label,
+                    *features,
+                    label.clone(),
                     handle,
                     ec,
                 )?;

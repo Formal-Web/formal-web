@@ -964,7 +964,7 @@ impl GpuDevice {
     ) -> Completion<(), Types> {
         let pending =
             global_scope.take_webgpu_pending_required(request, ec, "GPUDevice.popErrorScope");
-        let WebGpuPending::ErrorScope { resolvers, .. } = pending else {
+        let WebGpuPending::ErrorScope { resolvers, .. } = &pending else {
             panic!(
                 "WebGPU GPUDevice.popErrorScope reply for request {} matched a different pending variant",
                 request.0

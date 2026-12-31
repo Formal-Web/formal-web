@@ -202,7 +202,7 @@ impl GpuShaderModule {
             ec,
             "GPUShaderModule.getCompilationInfo",
         );
-        let WebGpuPending::CompilationInfo { resolvers, .. } = pending else {
+        let WebGpuPending::CompilationInfo { resolvers, .. } = &pending else {
             panic!(
                 "WebGPU GPUShaderModule.getCompilationInfo reply for request {} matched a different pending variant",
                 request.0

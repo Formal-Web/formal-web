@@ -551,7 +551,7 @@ fn reject_pending_map(
     })?;
     let WebGpuPending::Map {
         device, resolvers, ..
-    } = pending
+    } = &pending
     else {
         panic!(
             "WebGPU GPUBuffer unmap cancellation for request {} matched a different pending variant",
@@ -559,7 +559,7 @@ fn reject_pending_map(
         );
     };
     with_global_scope(ec, |global_scope, _ec| {
-        global_scope.cancel_webgpu_map(request, device);
+        global_scope.cancel_webgpu_map(request, *device);
         Ok(())
     })?;
     let reason = abort_error(ec);
@@ -589,20 +589,24 @@ impl GpuBuffer {
             return Ok(());
         };
         let WebGpuPending::Map {
-            request,
+            request: pending_request,
             mode_flags,
             offset,
             size,
             state,
             resolvers,
             ..
-        } = pending
+        } = &pending
         else {
             panic!(
                 "WebGPU GPUBuffer.mapAsync reply for request {} matched a different pending variant",
                 request.0
             );
         };
+        let request = *pending_request;
+        let mode_flags = *mode_flags;
+        let offset = *offset;
+        let size = *size;
         let current = { state.borrow().pending_map == Some(request) };
         assert!(
             current,

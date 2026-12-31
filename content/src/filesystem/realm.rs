@@ -240,18 +240,18 @@ impl FileSystemRealm {
         match result {
             Err(error) => {
                 let removed = self.objects.remove(position, ec);
-                let FileSystemScriptObject::Stream { consumer, .. } = removed else {
+                let FileSystemScriptObject::Stream { consumer, .. } = &removed else {
                     return None;
                 };
                 match consumer {
                     StreamConsumer::Readable(stream) => Some(StreamDelivery::Readable {
-                        stream,
+                        stream: stream.clone(),
                         event: StreamEvent::Error(error),
                     }),
                     StreamConsumer::BlobBytes { kind, resolvers } => {
                         Some(StreamDelivery::BlobBytes {
-                            kind,
-                            resolvers,
+                            kind: *kind,
+                            resolvers: resolvers.clone(),
                             result: Err(error),
                         })
                     }
@@ -261,10 +261,10 @@ impl FileSystemRealm {
                         operation,
                         type_,
                     } => Some(StreamDelivery::FileReader {
-                        reader,
-                        generation,
-                        operation,
-                        type_,
+                        reader: reader.clone(),
+                        generation: *generation,
+                        operation: operation.clone(),
+                        type_: type_.clone(),
                         result: Err(error),
                     }),
                 }
@@ -310,19 +310,19 @@ impl FileSystemRealm {
         let removed = self.objects.remove(position, ec);
         let FileSystemScriptObject::Stream {
             consumer, bytes, ..
-        } = removed
+        } = &removed
         else {
             return None;
         };
         match consumer {
             StreamConsumer::Readable(stream) => Some(StreamDelivery::Readable {
-                stream,
+                stream: stream.clone(),
                 event: StreamEvent::Close,
             }),
             StreamConsumer::BlobBytes { kind, resolvers } => Some(StreamDelivery::BlobBytes {
-                kind,
-                resolvers,
-                result: Ok(bytes),
+                kind: *kind,
+                resolvers: resolvers.clone(),
+                result: Ok(bytes.clone()),
             }),
             StreamConsumer::FileReader {
                 reader,
@@ -330,11 +330,11 @@ impl FileSystemRealm {
                 operation,
                 type_,
             } => Some(StreamDelivery::FileReader {
-                reader,
-                generation,
-                operation,
-                type_,
-                result: Ok(bytes),
+                reader: reader.clone(),
+                generation: *generation,
+                operation: operation.clone(),
+                type_: type_.clone(),
+                result: Ok(bytes.clone()),
             }),
         }
     }

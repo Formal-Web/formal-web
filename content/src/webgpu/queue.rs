@@ -155,7 +155,7 @@ impl GpuQueue {
     ) -> Completion<(), Types> {
         let pending =
             global_scope.take_webgpu_pending_required(request, ec, "GPUQueue.onSubmittedWorkDone");
-        let WebGpuPending::WorkDone { resolvers, .. } = pending else {
+        let WebGpuPending::WorkDone { resolvers, .. } = &pending else {
             panic!(
                 "WebGPU GPUQueue.onSubmittedWorkDone reply for request {} matched a different pending variant",
                 request.0

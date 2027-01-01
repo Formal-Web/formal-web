@@ -395,6 +395,18 @@ Device timeline; it is not a Queue timeline step. Each device-timeline handler
 and asynchronous continuation method carries its WebGPU spec anchor and the
 steps of the algorithm it implements.
 
+Each device-timeline handler validates and calls wgpu before returning:
+`queue.submit` with every command buffer of one script submit, `queue.write_buffer`,
+`queue.write_texture`, `buffer.unmap`, `map_async`, and
+`on_submitted_work_done`. Canvas presentation submits its own command buffer
+the same way. A handler that registers a map or work-done callback requests a
+poll on the WebGPU poll thread. `BufferResource.current_map` is the whole
+record of a map wait: the map callback issues the success or failure steps only
+while its request is still `current_map`, `lose_device` issues the failure
+steps for every buffer of the device with a `current_map` and clears it, and a
+cancelled map callback reports its aborted failure to content without emitting
+a trace event.
+
 Messages back to content use `WebGpuReply::GlobalTaskForDevice` for every
 operation on a `GPUDevice`: content runs
 <https://www.w3.org/TR/webgpu/#abstract-opdef-queue-a-global-task-for-gpudevice>

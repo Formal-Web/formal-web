@@ -49,6 +49,93 @@ async function promiseOrdering() {
   remapBuffer.unmap();
 }
 
+async function mapThenWorkDoneOrder() {
+  const device = await newDevice();
+  const buffer = mapWriteBuffer(device);
+  const order = [];
+  const mapPromise = buffer.mapAsync(GPUMapMode.WRITE).then(() => order.push("map"));
+  const workPromise = device.queue.onSubmittedWorkDone().then(() => order.push("workDone"));
+  await Promise.all([mapPromise, workPromise]);
+  if (order[0] !== "map") {
+    throw new Error(`mapAsync settled after onSubmittedWorkDone: ${order.join(",")}`);
+  }
+  buffer.unmap();
+}
+
+async function errorScopeDuringSubmit() {
+  const device = await newDevice();
+  const texture = device.createTexture({
+    size: [1, 2, 1],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.COPY_SRC,
+  });
+  const buffer = device.createBuffer({ size: 1024, usage: GPUBufferUsage.COPY_DST });
+  device.pushErrorScope("validation");
+  const encoder = device.createCommandEncoder();
+  encoder.copyTextureToBuffer(
+    { texture },
+    { buffer, layout: { offset: 0, bytesPerRow: 4 } },
+    [1, 2, 1],
+  );
+  device.queue.submit([encoder.finish()]);
+  const error = await device.popErrorScope();
+  if (error === null) {
+    throw new Error("popErrorScope reported no error for the invalid submit");
+  }
+}
+
+async function computeWhileCanvasTextureCurrent() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1;
+  canvas.height = 1;
+  document.body.appendChild(canvas);
+  const context = canvas.getContext("webgpu");
+  const canvasAdapter = await navigator.gpu.requestAdapter();
+  const canvasDevice = await canvasAdapter.requestDevice();
+  context.configure({
+    device: canvasDevice,
+    format: navigator.gpu.getPreferredCanvasFormat(),
+  });
+  context.getCurrentTexture();
+
+  const device = await newDevice();
+  const buffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST });
+  const encoder = device.createCommandEncoder();
+  encoder.clearBuffer(buffer, 0, 16);
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+}
+
+async function queueOperationOrder() {
+  const device = await newDevice();
+  const source = device.createBuffer({
+    size: 4,
+    usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+  });
+  const target = device.createBuffer({
+    size: 4,
+    usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+  });
+  const readback = device.createBuffer({
+    size: 4,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  device.queue.writeBuffer(source, 0, new Uint32Array([1]));
+  const encoderA = device.createCommandEncoder();
+  encoderA.copyBufferToBuffer(source, 0, target, 0, 4);
+  device.queue.submit([encoderA.finish()]);
+  device.queue.writeBuffer(target, 0, new Uint32Array([2]));
+  const encoderC = device.createCommandEncoder();
+  encoderC.copyBufferToBuffer(target, 0, readback, 0, 4);
+  device.queue.submit([encoderC.finish()]);
+  await readback.mapAsync(GPUMapMode.READ);
+  const value = new Uint32Array(readback.getMappedRange())[0];
+  readback.unmap();
+  if (value !== 2) {
+    throw new Error(`submit/writeBuffer/submit ran out of order: ${value}`);
+  }
+}
+
 async function resourceUsageScopes() {
   const device = await newDevice();
 
@@ -264,7 +351,7 @@ async function commandBufferSubmitRules() {
   duplicateEncoder.clearBuffer(target, 0, 16);
   const duplicate = duplicateEncoder.finish();
   device.queue.submit([duplicate, duplicate]);
-  // An empty commandBuffers list holds nothing and records no SubmitQueues.
+  // An empty commandBuffers list holds nothing and records no QueueSubmitSteps.
   device.queue.submit([]);
   await device.queue.onSubmittedWorkDone();
 }
@@ -407,11 +494,15 @@ async function contagiousInvalidity() {
 
 (async () => {
   await promiseOrdering();
+  await mapThenWorkDoneOrder();
   await asyncOperations();
   await resourceTiming();
   await commandBufferSubmitRules();
   await queueOperationValidation();
+  await queueOperationOrder();
+  await errorScopeDuringSubmit();
   await errorScopes();
+  await computeWhileCanvasTextureCurrent();
   await contagiousInvalidity();
   await resourceUsageScopes();
   await deviceLoss();

@@ -6307,12 +6307,6 @@ impl ContentProcess {
                 continue;
             };
             let ec = content_document.settings.ec();
-            if let Err(error) = crate::webgpu::submit_queues_if_needed(ec) {
-                error!(
-                    "WebGPU queue submission failed: {}",
-                    ec.to_rust_string(error).unwrap_or_default()
-                );
-            }
             if let Err(error) = crate::webgpu::drain_collected(ec) {
                 error!(
                     "WebGPU collected object drain failed: {}",

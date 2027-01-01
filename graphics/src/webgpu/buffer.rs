@@ -7,9 +7,9 @@ use wgpu::MapMode;
 use wgpu_types::BufferDescriptor;
 
 use super::{
-    BackendEvent, ContentTimeline, GpuErrorData, GpuErrorKind, PendingQueueStep, Resource,
-    device_state, dispatch_one_error, queue_device, run_device_operation, send_poll_request,
-    start_map_async, trace, trace_event,
+    BackendEvent, ContentTimeline, GpuErrorData, GpuErrorKind, Resource, device_state,
+    dispatch_one_error, queue_device, run_device_operation, send_poll_request, start_map_async,
+    trace, trace_event,
 };
 
 pub(super) struct BufferResource {
@@ -281,36 +281,20 @@ pub(super) fn handle_map_async(
             buffer_resource.mapped = false;
         }
         // Step 5: When either of the following events occur (whichever comes first), or if either has already occurred: The device timeline becomes informed of the completion of an unspecified queue timeline point after the completion of currently-enqueued operations that use this and no later than the completion of all currently-enqueued operations (regardless of whether they use this); this.[[device]] becomes lost. Then issue the subsequent steps on the device timeline of this.[[device]].
-        // Note: when queue work is batched, the map runs after submit_queues
-        // hands that batch to wgpu; the wgpu map callback then reports the
-        // completion through BackendEvent::Map to handle_map_callback.
-        let has_pending = !state.borrow().pending_queue_steps.is_empty();
-        if has_pending {
-            state
-                .borrow_mut()
-                .pending_queue_steps
-                .push(PendingQueueStep::Map {
-                    buffer: buffer_handle,
-                    buffer_id,
-                    request,
-                    mode_flags,
-                    offset,
-                    size,
-                });
-        } else {
-            start_map_async(
-                event_tx,
-                client.client,
-                device_id,
-                buffer_handle,
-                buffer_id,
-                request,
-                mode_flags,
-                offset,
-                size,
-            );
-            send_poll_request(&state, event_tx);
-        }
+        // Note: the wgpu map callback reports the completion through
+        // BackendEvent::Map to handle_map_callback.
+        start_map_async(
+            event_tx,
+            client.client,
+            device_id,
+            buffer_handle,
+            buffer_id,
+            request,
+            mode_flags,
+            offset,
+            size,
+        );
+        send_poll_request(&state, event_tx);
     });
     trace_event(
         client,
@@ -370,16 +354,9 @@ impl ContentTimeline {
         // Step 2.4: Issue the map success steps on the contentTimeline.
         // Note: the device-lost check already returned; a map cancelled by unmap() or a destroyed buffer reports an aborted failure to content instead of running the success steps.
         if current != Some(request) || destroyed {
-            trace_event(
-                self,
-                "MapComplete",
-                vec![
-                    trace::request_id(self.client, request),
-                    trace::trace_id(self.client, device_id),
-                    trace::trace_id(self.client, buffer_id),
-                    String::from("aborted"),
-                ],
-            );
+            // Note: a map cancelled by unmap() or destroy() reports an
+            // aborted failure so content drops its pending entry; the
+            // cancellation is traced by the unmap or destroy itself.
             self.queue_global_task_for_gpudevice(
                 device_id,
                 ContentTimelineSteps::Map {
@@ -473,6 +450,7 @@ impl ContentTimeline {
             None
         };
         if let Some(Resource::Buffer(buffer_resource)) = self.objects.get_mut(&buffer_id) {
+            buffer_resource.current_map = None;
             buffer_resource.mapped = true;
         }
         trace_event(
@@ -572,16 +550,17 @@ pub(super) fn handle_unmap(
                 }
             }
         }
-        let has_pending = !state.borrow().pending_queue_steps.is_empty();
-        if has_pending {
-            state
-                .borrow_mut()
-                .pending_queue_steps
-                .push(PendingQueueStep::Unmap {
-                    buffer: buffer_handle,
-                });
-        } else {
-            buffer_handle.unmap();
+        buffer_handle.unmap();
+        if data_shmem_key.is_some() && mapped && map_mode == Some(MapMode::Write) {
+            // Assumed execution point: wgpu does not show when the queue work runs.
+            trace_event(
+                client,
+                "QueueUnmapWriteSteps",
+                vec![
+                    trace::trace_id(client.client, device_id),
+                    trace::trace_id(client.client, buffer_id),
+                ],
+            );
         }
     }
     if let Some(Resource::Buffer(buffer_resource)) = client.objects.get_mut(&buffer_id) {
@@ -605,6 +584,7 @@ pub(super) fn handle_write_buffer(
         Some(Resource::Queue { device }) => *device,
         _ => return,
     };
+    let mut wrote_buffer = false;
     let errored = run_device_operation(client, device_id, |client| {
         let Some(state) = queue_device(client, queue_id) else {
             return;
@@ -682,24 +662,11 @@ pub(super) fn handle_write_buffer(
         }
         // Step 2: Issue the subsequent steps on the Queue timeline of this.
         // Step 1: Write contents into buffer starting at bufferOffset.
-        // Note: wgpu::Queue::write_buffer enqueues the write on the queue
-        // timeline once submit_queues runs the batch.
-        let has_pending = !state.borrow().pending_queue_steps.is_empty();
-        if has_pending {
-            state
-                .borrow_mut()
-                .pending_queue_steps
-                .push(PendingQueueStep::WriteBuffer {
-                    buffer: buffer_handle,
-                    offset,
-                    data: bytes[..data_len].to_vec(),
-                });
-        } else {
-            state
-                .borrow()
-                .queue
-                .write_buffer(&buffer_handle, offset, &bytes[..data_len]);
-        }
+        state
+            .borrow()
+            .queue
+            .write_buffer(&buffer_handle, offset, &bytes[..data_len]);
+        wrote_buffer = true;
     });
     trace_event(
         client,
@@ -710,4 +677,15 @@ pub(super) fn handle_write_buffer(
             trace::trace_id(client.client, buffer_id),
         ],
     );
+    if wrote_buffer && !errored {
+        // Assumed execution point: wgpu does not show when the queue work runs.
+        trace_event(
+            client,
+            "QueueWriteBufferSteps",
+            vec![
+                trace::trace_id(client.client, device_id),
+                trace::trace_id(client.client, buffer_id),
+            ],
+        );
+    }
 }

@@ -43,8 +43,9 @@ use ipc_messages::content::CanvasId;
 use ipc_messages::webgpu::{
     AdapterOptions, AdapterReply, CanvasAlphaMode, ClientId, CompilationMessageData, ComputeOp,
     ContentTimelineSteps, DeviceRequestError, DeviceTimeline, EncoderOp, ErrorFilter,
-    ErrorScopeResult, GpuErrorData, GpuErrorKind, ObjectId, RenderOp, RenderPassDescriptorData,
-    RenderPassTimestampWritesData, RequestId, VertexBufferLayoutData, WebGpuCommand, WebGpuReply,
+    ErrorScopeResult, GpuErrorData, GpuErrorKind, MapResult, ObjectId, RenderOp,
+    RenderPassDescriptorData, RenderPassTimestampWritesData, RequestId, VertexBufferLayoutData,
+    WebGpuCommand, WebGpuReply,
 };
 use log::{error, info};
 use usage::{Subresource, Usage, UsageScope};
@@ -128,6 +129,12 @@ enum TimelineEventOutcome {
     Completed(TimelineEventData),
     /// The device became lost before the event completed.
     DeviceLost,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimelineListenerKind {
+    WorkDone,
+    CompilationInfo,
 }
 
 /// Steps issued when a timeline event completes or the device is lost.
@@ -920,41 +927,7 @@ struct BackendErrorScope {
     errors: Vec<GpuErrorData>,
 }
 
-enum PendingQueueStep {
-    Submit(wgpu::CommandBuffer),
-    WriteBuffer {
-        buffer: wgpu::Buffer,
-        offset: u64,
-        data: Vec<u8>,
-    },
-    WriteTexture {
-        texture: wgpu::Texture,
-        mip_level: u32,
-        origin: wgpu::Origin3d,
-        aspect: wgpu::TextureAspect,
-        layout: wgpu::TexelCopyBufferLayout,
-        size: wgpu::Extent3d,
-        data: Vec<u8>,
-    },
-    Unmap {
-        buffer: wgpu::Buffer,
-    },
-    Map {
-        buffer: wgpu::Buffer,
-        buffer_id: ObjectId,
-        request: RequestId,
-        mode_flags: u32,
-        offset: u64,
-        size: u64,
-    },
-    WorkDone {
-        request: RequestId,
-    },
-}
-
 struct DeviceState {
-    /// The backend device object id.
-    device_id: ObjectId,
     /// The backend device.
     device: wgpu::Device,
     /// The backend queue.
@@ -967,11 +940,9 @@ struct DeviceState {
     internal_features: Features,
     /// The adapter's downlevel capabilities.
     downlevel_flags: DownlevelFlags,
-    /// Queue-timeline steps accumulated for the next SubmitQueues batch.
-    pending_queue_steps: Vec<PendingQueueStep>,
     /// The pending timeline-event listeners keyed by event request id, in
     /// registration order.
-    timeline_listeners: Vec<(RequestId, TimelineEventSteps)>,
+    timeline_listeners: Vec<(RequestId, TimelineListenerKind, TimelineEventSteps)>,
     /// The error scope stack.
     error_scopes: Vec<BackendErrorScope>,
     /// The uncaptured errors sent by the wgpu error callback.
@@ -985,12 +956,6 @@ struct DeviceState {
     blit: Option<BlitPipelines>,
     /// A non-empty zero-filled buffer bound when a vertex buffer slice is empty.
     empty_vertex_buffer: wgpu::Buffer,
-}
-
-impl Drop for DeviceState {
-    fn drop(&mut self) {
-        self.pending_queue_steps.clear();
-    }
 }
 
 fn run_webgpu_thread(
@@ -1572,7 +1537,7 @@ impl ContentTimeline {
             .borrow()
             .timeline_listeners
             .iter()
-            .any(|(listener_event, _)| *listener_event == event);
+            .any(|(listener_event, _, _)| *listener_event == event);
         if listener_pending {
             trace_event(
                 self,
@@ -1603,7 +1568,7 @@ impl ContentTimeline {
             .borrow()
             .timeline_listeners
             .iter()
-            .any(|(listener_event, _)| *listener_event == event);
+            .any(|(listener_event, _, _)| *listener_event == event);
         if listener_pending {
             trace_event(
                 self,
@@ -1622,6 +1587,7 @@ impl ContentTimeline {
 fn listen_for_timeline_event(
     state: &Rc<RefCell<DeviceState>>,
     event: RequestId,
+    kind: TimelineListenerKind,
     steps: TimelineEventSteps,
 ) {
     // To listen for timeline event event on device device, handled by steps on timeline timeline:
@@ -1634,7 +1600,7 @@ fn listen_for_timeline_event(
         steps(TimelineEventOutcome::DeviceLost);
         return;
     }
-    device_state.timeline_listeners.push((event, steps));
+    device_state.timeline_listeners.push((event, kind, steps));
 }
 
 /// Informs the device timeline that a pending timeline event completed with
@@ -1649,8 +1615,8 @@ fn complete_timeline_event(
         let position = device_state
             .timeline_listeners
             .iter()
-            .position(|(listener_event, _)| *listener_event == event);
-        position.map(|index| device_state.timeline_listeners.remove(index).1)
+            .position(|(listener_event, _, _)| *listener_event == event);
+        position.map(|index| device_state.timeline_listeners.remove(index).2)
     };
     if let Some(steps) = steps {
         steps(TimelineEventOutcome::Completed(data));
@@ -1808,12 +1774,6 @@ fn handle_call(
                         message: String::from("buffer map state is not unmapped"),
                     },
                 );
-            }
-        }
-        DeviceTimeline::SubmitQueues => submit_all_queues(client, event_tx),
-        DeviceTimeline::SubmitQueuesForQueue { queue } => {
-            if let Some(state) = queue_device(client, queue) {
-                submit_queues(client, &state, event_tx);
             }
         }
         DeviceTimeline::CreateTextureInitialisationSteps {
@@ -2209,14 +2169,12 @@ fn create_device_state(
         mapped_at_creation: false,
     });
     DeviceState {
-        device_id,
         device,
         queue,
         webgpu_limits,
         webgpu_features,
         internal_features,
         downlevel_flags,
-        pending_queue_steps: Vec::new(),
         timeline_listeners: Vec::new(),
         error_scopes: Vec::new(),
         uncaptured_errors_rx,
@@ -2828,6 +2786,7 @@ fn handle_write_texture(
         Some(Resource::Queue { device }) => *device,
         _ => return,
     };
+    let mut wrote_texture = false;
     let errored = run_device_operation(client, device_id, |client| {
         let Some(state) = queue_device(client, queue_id) else {
             return;
@@ -2900,35 +2859,18 @@ fn handle_write_texture(
         // Step 7: Let blockRows be (copySize.height ÷ blockHeight).
         // Step 8: Assert that dstBlockOriginX, dstBlockOriginY, blockColumns, and blockRows are integers.
         // Step 9: For each z in the range [0, copySize.depthOrArrayLayers − 1]: ... Set texel block ... to be an equivalent texel representation to the texel block described by dataBytes at offset blockOffset.
-        // Note: wgpu::Queue::write_texture performs these queue-timeline texel
-        // copies once submit_queues runs the batch.
-        let has_pending = !state.borrow().pending_queue_steps.is_empty();
-        if has_pending {
-            state
-                .borrow_mut()
-                .pending_queue_steps
-                .push(PendingQueueStep::WriteTexture {
-                    texture: texture.texture.clone(),
-                    mip_level: destination.mip_level,
-                    origin: destination.origin,
-                    aspect: destination.aspect,
-                    layout,
-                    size,
-                    data: bytes[..data_len].to_vec(),
-                });
-        } else {
-            state.borrow().queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture.texture,
-                    mip_level: destination.mip_level,
-                    origin: destination.origin,
-                    aspect: destination.aspect,
-                },
-                &bytes[..data_len],
-                layout,
-                size,
-            );
-        }
+        state.borrow().queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture.texture,
+                mip_level: destination.mip_level,
+                origin: destination.origin,
+                aspect: destination.aspect,
+            },
+            &bytes[..data_len],
+            layout,
+            size,
+        );
+        wrote_texture = true;
     });
     trace_event(
         client,
@@ -2939,6 +2881,17 @@ fn handle_write_texture(
             trace::trace_id(client.client, texture_id),
         ],
     );
+    if wrote_texture && !errored {
+        // Assumed execution point: wgpu does not show when the queue work runs.
+        trace_event(
+            client,
+            "QueueWriteTextureSteps",
+            vec![
+                trace::trace_id(client.client, device_id),
+                trace::trace_id(client.client, texture_id),
+            ],
+        );
+    }
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit>
@@ -2951,6 +2904,7 @@ fn handle_submit(client: &mut ContentTimeline, queue_id: ObjectId, command_buffe
         return;
     };
     let submit_dependencies = command_buffers.clone();
+    let mut submitted = false;
     let errored = run_device_operation(client, device_id, |client| {
         let Some(state) = device_state(client, device_id) else {
             return;
@@ -3024,13 +2978,10 @@ fn handle_submit(client: &mut ContentTimeline, queue_id: ObjectId, command_buffe
             }
         }
         // Step 3: Issue the subsequent steps on the Queue timeline of this:
-        // Note: the Queue-timeline steps are batched in pending_queue_steps and
-        // run by submit_queues.
-        let mut state_ref = state.borrow_mut();
-        for command_buffer in taken {
-            state_ref
-                .pending_queue_steps
-                .push(PendingQueueStep::Submit(command_buffer));
+        if !taken.is_empty() {
+            let queue = state.borrow().queue.clone();
+            queue.submit(taken);
+            submitted = true;
         }
     });
     let mut args = vec![
@@ -3043,122 +2994,13 @@ fn handle_submit(client: &mut ContentTimeline, queue_id: ObjectId, command_buffe
             .map(|id| trace::trace_id(client.client, *id)),
     );
     trace_event(client, "Submit", args);
-}
-
-/// Runs the batched Queue timeline steps in order, performing
-/// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-submit> step 3:
-/// "Issue the subsequent steps on the Queue timeline of this:".
-fn submit_queues(
-    client: &ContentTimeline,
-    state: &Rc<RefCell<DeviceState>>,
-    event_tx: &Sender<BackendEvent>,
-) {
-    let mut state_ref = state.borrow_mut();
-    if state_ref.lost {
-        state_ref.pending_queue_steps.clear();
-        return;
-    }
-    if state_ref.pending_queue_steps.is_empty() {
-        return;
-    }
-    let device_id = state_ref.device_id;
-    trace_event(
-        client,
-        "SubmitQueues",
-        vec![trace::trace_id(client.client, device_id)],
-    );
-    let steps = std::mem::take(&mut state_ref.pending_queue_steps);
-    let queue = state_ref.queue.clone();
-    let client_id = client.client;
-    let mut needs_poll = false;
-    let mut command_buffers = Vec::new();
-    for step in steps {
-        match step {
-            PendingQueueStep::Submit(command_buffer) => command_buffers.push(command_buffer),
-            PendingQueueStep::WriteBuffer {
-                buffer,
-                offset,
-                data,
-            } => {
-                if !command_buffers.is_empty() {
-                    queue.submit(command_buffers.drain(..));
-                }
-                queue.write_buffer(&buffer, offset, &data);
-            }
-            PendingQueueStep::WriteTexture {
-                texture,
-                mip_level,
-                origin,
-                aspect,
-                layout,
-                size,
-                data,
-            } => {
-                if !command_buffers.is_empty() {
-                    queue.submit(command_buffers.drain(..));
-                }
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level,
-                        origin,
-                        aspect,
-                    },
-                    &data,
-                    layout,
-                    size,
-                );
-            }
-            PendingQueueStep::Unmap { buffer } => {
-                if !command_buffers.is_empty() {
-                    queue.submit(command_buffers.drain(..));
-                }
-                buffer.unmap();
-            }
-            PendingQueueStep::Map {
-                buffer,
-                buffer_id,
-                request,
-                mode_flags,
-                offset,
-                size,
-            } => {
-                if !command_buffers.is_empty() {
-                    queue.submit(command_buffers.drain(..));
-                }
-                start_map_async(
-                    event_tx, client_id, device_id, buffer, buffer_id, request, mode_flags, offset,
-                    size,
-                );
-                needs_poll = true;
-            }
-            PendingQueueStep::WorkDone { request } => {
-                if !command_buffers.is_empty() {
-                    queue.submit(command_buffers.drain(..));
-                }
-                register_work_done_callback(event_tx, client_id, device_id, &queue, request);
-                needs_poll = true;
-            }
-        }
-    }
-    if !command_buffers.is_empty() {
-        queue.submit(command_buffers);
-    }
-    drop(state_ref);
-    if needs_poll {
-        send_poll_request(state, event_tx);
-    }
-}
-
-fn submit_all_queues(client: &ContentTimeline, event_tx: &Sender<BackendEvent>) {
-    let mut states = Vec::new();
-    for resource in client.objects.values() {
-        if let Resource::Device(state) = resource {
-            states.push(Rc::clone(state));
-        }
-    }
-    for state in states {
-        submit_queues(client, &state, event_tx);
+    if submitted && !errored {
+        // Assumed execution point: wgpu does not show when the queue work runs.
+        trace_event(
+            client,
+            "QueueSubmitSteps",
+            vec![trace::trace_id(client.client, device_id)],
+        );
     }
 }
 
@@ -3247,21 +3089,15 @@ fn handle_on_submitted_work_done(
     // event without waiting on the queue.
     let mut needs_poll = false;
     if !state.borrow().lost {
-        if state.borrow().pending_queue_steps.is_empty() {
-            let queue = state.borrow().queue.clone();
-            register_work_done_callback(event_tx, client_id, device_id, &queue, request);
-            needs_poll = true;
-        } else {
-            state
-                .borrow_mut()
-                .pending_queue_steps
-                .push(PendingQueueStep::WorkDone { request });
-        }
+        let queue = state.borrow().queue.clone();
+        register_work_done_callback(event_tx, client_id, device_id, &queue, request);
+        needs_poll = true;
     }
     // Step 2: Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline.
     listen_for_timeline_event(
         &state,
         request,
+        TimelineListenerKind::WorkDone,
         Box::new(move |outcome| {
             match outcome {
                 TimelineEventOutcome::Completed(TimelineEventData::WorkDone)
@@ -3423,7 +3259,6 @@ impl ContentTimeline {
                 return;
             }
             state.lost = true;
-            state.pending_queue_steps.clear();
             std::mem::take(&mut state.timeline_listeners)
         };
         let reason_name = match reason {
@@ -3449,9 +3284,50 @@ impl ContentTimeline {
             },
         );
         // Step 3: Complete any outstanding steps that are waiting until device becomes lost.
-        // Note: each pending timeline-event listener issues its steps with the
+        // Note: every buffer with a pending map issues the map failure steps,
+        // and every timeline-event listener issues its steps with the
         // device-lost outcome, in registration order.
-        for (_, listener) in listeners {
+        let mut pending_maps = Vec::new();
+        for (buffer_id, resource) in self.objects.iter_mut() {
+            if let Resource::Buffer(buffer_resource) = resource
+                && buffer_resource.device == device_id
+                && let Some(request) = buffer_resource.current_map
+            {
+                buffer_resource.current_map = None;
+                buffer_resource.mapped = false;
+                pending_maps.push((*buffer_id, request));
+            }
+        }
+        pending_maps.sort_by_key(|(_, request)| request.0);
+        for (buffer_id, request) in pending_maps {
+            trace_event(
+                self,
+                "MapCompleteOnLoss",
+                vec![
+                    trace::request_id(self.client, request),
+                    trace::trace_id(self.client, device_id),
+                    trace::trace_id(self.client, buffer_id),
+                ],
+            );
+            self.queue_global_task_for_gpudevice(
+                device_id,
+                ContentTimelineSteps::Map {
+                    request,
+                    result: MapResult::Failed { aborted: true },
+                },
+            );
+        }
+        for (event, kind, listener) in listeners {
+            if kind == TimelineListenerKind::WorkDone {
+                trace_event(
+                    self,
+                    "WorkDoneCompleteOnLoss",
+                    vec![
+                        trace::request_id(self.client, event),
+                        trace::trace_id(self.client, device_id),
+                    ],
+                );
+            }
             listener(TimelineEventOutcome::DeviceLost);
         }
     }

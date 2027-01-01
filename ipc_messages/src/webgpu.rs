@@ -958,11 +958,6 @@ pub enum DeviceTimeline {
         /// The bundle object id.
         bundle: ObjectId,
     },
-    SubmitQueues,
-    SubmitQueuesForQueue {
-        /// The `queue` field.
-        queue: ObjectId,
-    },
 }
 
 /// A command on the content-to-graphics WebGPU channel.

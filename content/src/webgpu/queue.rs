@@ -10,7 +10,7 @@ use wgpu_types::TexelCopyBufferLayout;
 
 use crate::html::GlobalScope;
 use crate::js::Types;
-use crate::js::platform_objects::{log_tla_event, with_global_scope};
+use crate::js::platform_objects::log_tla_event;
 use crate::webgpu::buffer::GpuBuffer;
 use crate::webgpu::colors_and_vectors::{
     GpuExtent3d, validate_gpuextent3d_shape, validate_gpuorigin3d_shape,
@@ -76,8 +76,6 @@ impl GpuQueue {
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
         // Step 1: Issue the subsequent steps on the Device timeline of this:
-        // Note: the command buffer ids travel to the backend, which batches
-        // them for the next SubmitQueues.
         let queue = self.handle.id();
         let ids: Vec<ObjectId> = command_buffers
             .iter()
@@ -94,11 +92,7 @@ impl GpuQueue {
                 queue,
                 command_buffers: ids,
             },
-        )?;
-        with_global_scope(ec, |global_scope, _ec| {
-            global_scope.set_webgpu_needs_submit_queues(true);
-            Ok(())
-        })
+        )
     }
 
     /// <https://www.w3.org/TR/webgpu/#dom-gpuqueue-onsubmittedworkdone>
@@ -123,14 +117,7 @@ impl GpuQueue {
                 trace_client(self.client),
             ],
         );
-        add_pending(
-            ec,
-            WebGpuPending::WorkDone {
-                request,
-                device: self.device,
-                resolvers,
-            },
-        )?;
+        add_pending(ec, WebGpuPending::WorkDone { request, resolvers })?;
         send_call(
             ec,
             self.client,

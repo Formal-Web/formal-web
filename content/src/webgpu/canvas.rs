@@ -413,23 +413,11 @@ pub(crate) fn take_presentations(
             if let Err(error) = graphics_sender.send(command) {
                 log::error!("failed to send WebGPU Present command: {error}");
             }
-            global_scope.set_webgpu_needs_submit_queues(false);
         }
         Ok(taken
             .into_iter()
             .map(|(document_id, canvas_id, presentation, _)| (document_id, canvas_id, presentation))
             .collect())
-    })
-}
-
-pub(crate) fn has_current_canvas_texture(
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<bool, Types> {
-    with_global_scope(ec, |global_scope, _ec| {
-        Ok(global_scope
-            .webgpu_canvas_states()
-            .into_iter()
-            .any(|state| state.borrow().current_texture.is_some()))
     })
 }
 

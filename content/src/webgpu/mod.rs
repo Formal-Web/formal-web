@@ -36,7 +36,6 @@ use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::webgpu::adapter::GpuAdapter;
 use crate::webgpu::buffer::GpuBuffer;
-use crate::webgpu::canvas::has_current_canvas_texture;
 use crate::webgpu::device::GpuDevice;
 use crate::webgpu::gpu::Gpu;
 use crate::webgpu::pending::WebGpuPending;
@@ -261,7 +260,7 @@ pub(crate) fn run_content_timeline_steps(
                 reason,
                 message,
             } => {
-                GpuDevice::resolve_lost_device(global_scope, device, reason, message, ec)?;
+                GpuDevice::resolve_lost_device(device, reason, message, ec)?;
             }
         }
         Ok(())
@@ -286,33 +285,6 @@ pub(crate) fn drain_collected(ec: &mut dyn ExecutionContext<Types>) -> Completio
         });
         if let Err(send_error) = graphics_sender.send(command) {
             log::error!("failed to release WebGPU objects: {send_error}");
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn submit_queues_if_needed(
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<(), Types> {
-    if has_current_canvas_texture(ec)? {
-        return Ok(());
-    }
-    with_global_scope(ec, |global_scope, _ec| {
-        if !global_scope.take_webgpu_needs_submit_queues() {
-            return Ok(());
-        }
-        let client = global_scope
-            .webgpu_client_id()
-            .expect("WebGPU queue submission requires a client id");
-        let graphics_sender = global_scope
-            .graphics_sender()
-            .expect("WebGPU queue submission requires a graphics sender");
-        let command = GraphicsCommand::WebGpu(WebGpuCommand::DeviceTimeline {
-            client,
-            steps: DeviceTimeline::SubmitQueues,
-        });
-        if let Err(send_error) = graphics_sender.send(command) {
-            log::error!("failed to submit WebGPU queues: {send_error}");
         }
         Ok(())
     })

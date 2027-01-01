@@ -1034,13 +1034,6 @@ impl DedicatedWorkerAgentState {
                 ec.to_rust_string(error).unwrap_or_default()
             );
         }
-        if let Err(error) = crate::webgpu::submit_queues_if_needed(ec) {
-            error!(
-                "worker {} WebGPU queue submission failed: {}",
-                self.worker_id,
-                ec.to_rust_string(error).unwrap_or_default()
-            );
-        }
         if let Err(error) = crate::webgpu::drain_collected(ec) {
             error!(
                 "worker {} WebGPU collected object drain failed: {}",

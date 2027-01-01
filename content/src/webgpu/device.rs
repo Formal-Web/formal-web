@@ -21,12 +21,10 @@ use crate::js::Types;
 use crate::js::platform_objects::{log_tla_event, with_global_scope};
 use crate::webgpu::adapter::{GpuAdapterInfo, GpuSupportedFeatures, GpuSupportedLimits};
 use crate::webgpu::bind_group::GpuBindGroup;
-use crate::webgpu::buffer::{BufferShared, GpuBuffer, MapState, unmap_shared};
+use crate::webgpu::buffer::{BufferShared, GpuBuffer, unmap_shared};
 use crate::webgpu::colors_and_vectors::validate_gpuextent3d_shape;
 use crate::webgpu::command_encoder::GpuCommandEncoder;
-use crate::webgpu::error::{
-    GpuDeviceLostInfo, GpuUncapturedErrorEvent, abort_error, create_gpu_error,
-};
+use crate::webgpu::error::{GpuDeviceLostInfo, GpuUncapturedErrorEvent, create_gpu_error};
 use crate::webgpu::handle::ObjectHandle;
 use crate::webgpu::object_base::GpuObjectBase;
 use crate::webgpu::pending::WebGpuPending;
@@ -909,14 +907,7 @@ impl GpuDevice {
                 trace_client(self.client),
             ],
         );
-        add_pending(
-            ec,
-            WebGpuPending::ErrorScope {
-                request,
-                device: self.device,
-                resolvers,
-            },
-        )?;
+        add_pending(ec, WebGpuPending::ErrorScope { request, resolvers })?;
         send_call(
             ec,
             self.client,
@@ -983,7 +974,6 @@ impl GpuDevice {
     /// <https://www.w3.org/TR/webgpu/#lose-the-device>
     /// Device timeline steps:
     pub(crate) fn resolve_lost_device(
-        global_scope: &GlobalScope,
         device: ObjectId,
         reason: DeviceLostReason,
         message: String,
@@ -1017,52 +1007,8 @@ impl GpuDevice {
         let lost_value = create_interface_value::<Types, GpuDeviceLostInfo>(lost_info, ec)?;
         resolvers.resolve(lost_value, ec)?;
         // Step 3: Complete any outstanding steps that are waiting until device becomes lost.
-        // Note: the other operations waiting on a timeline event complete in
-        // the graphics process through `listen_for_timeline_event`, which sends
-        // their content-timeline replies after this device-lost reply.
-        global_scope.clear_webgpu_cancelled_maps_for_device(device);
-        let pending = global_scope.take_webgpu_pending_for_device_matching(device, ec, |pending| {
-            matches!(pending, WebGpuPending::Map { .. })
-        });
-        for entry in &pending {
-            let WebGpuPending::Map {
-                state,
-                resolvers,
-                request,
-                ..
-            } = entry
-            else {
-                panic!("WebGPU device-loss pending filter selected a non-map entry");
-            };
-            let current = {
-                let state = state.borrow();
-                state.pending_map == Some(*request)
-            };
-            assert!(
-                current,
-                "WebGPU DeviceLost reply found a pending map request whose buffer already cancelled it"
-            );
-            {
-                let mut state = state.borrow_mut();
-                state.pending_map = None;
-                state.map_state = MapState::Unmapped;
-                state.mapping = None;
-            }
-            let client = state.borrow().client;
-            let resolvers = resolvers.clone();
-            log_tla_event(
-                ec,
-                "WebGPU",
-                "Settle",
-                vec![
-                    trace_id(client, request.0),
-                    String::from("rejected"),
-                    trace_client(client),
-                ],
-            );
-            let abort = abort_error(ec);
-            resolvers.reject(abort, ec)?;
-        }
+        // Note: the graphics process issues the failure and completion steps
+        // for those waits through `lose_device` and the timeline listeners.
         Ok(())
     }
 

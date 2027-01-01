@@ -481,7 +481,6 @@ impl GpuAdapter {
             ec,
             WebGpuPending::Device {
                 request,
-                device,
                 adapter_reply: self.reply.clone(),
                 features,
                 label: label.clone(),

@@ -24,9 +24,9 @@ use super::{
     BackendEvent, BindGroupLayoutResource, ComputePipelineResource, ContentTimeline, DeviceState,
     FuturePool, GpuErrorData, GpuErrorKind, PipelineLayoutResource, RenderPipelineResource,
     Resource, ResourceUse, SamplerResource, ShaderModuleResource, TextureViewResource,
-    TimelineEventData, TimelineEventOutcome, binding_entry_usage, describe_wgpu_error,
-    device_state, dispatch_one_error, drain_wgpu_errors, listen_for_timeline_event,
-    run_device_operation, texture_aspect_label, trace, trace_event,
+    TimelineEventData, TimelineEventOutcome, TimelineListenerKind, binding_entry_usage,
+    describe_wgpu_error, device_state, dispatch_one_error, drain_wgpu_errors,
+    listen_for_timeline_event, run_device_operation, texture_aspect_label, trace, trace_event,
 };
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpudevice-createbuffer>
@@ -206,6 +206,7 @@ pub(super) fn handle_get_compilation_info(
     listen_for_timeline_event(
         &state,
         request,
+        TimelineListenerKind::CompilationInfo,
         Box::new(move |outcome| {
             let messages = match outcome {
                 TimelineEventOutcome::Completed(TimelineEventData::CompilationInfo(messages)) => {

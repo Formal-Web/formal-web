@@ -462,10 +462,6 @@ pub struct GlobalScope {
     #[ignore_trace]
     webgpu_collected: Rc<RefCell<Vec<ObjectId>>>,
 
-    /// Whether batched queue steps await the end-of-task SubmitQueues.
-    #[ignore_trace]
-    webgpu_needs_submit_queues: Rc<Cell<bool>>,
-
     /// Weak references to the WebGPU canvas contexts of this realm.
     #[ignore_trace]
     webgpu_canvases: Rc<RefCell<Vec<std::rc::Weak<RefCell<GpuCanvasState>>>>>,
@@ -597,7 +593,6 @@ impl GlobalScope {
             webgpu_client_id: Rc::new(RefCell::new(None)),
             webgpu_reply_sender: Rc::new(RefCell::new(None)),
             webgpu_collected: Rc::new(RefCell::new(Vec::new())),
-            webgpu_needs_submit_queues: Rc::new(Cell::new(false)),
             webgpu_canvases: Rc::new(RefCell::new(Vec::new())),
             epoch_anchor: Rc::new(std::cell::Cell::new(None)),
             epoch_anchor_wall_ms: Rc::new(std::cell::Cell::new(None)),
@@ -2363,48 +2358,12 @@ impl GlobalScope {
         }
     }
 
-    pub(crate) fn clear_webgpu_cancelled_maps_for_device(&self, device: ObjectId) {
-        self.webgpu_cancelled_maps
-            .borrow_mut()
-            .retain(|(_, entry_device)| *entry_device != device);
-    }
-
-    pub(crate) fn take_webgpu_pending_for_device_matching(
-        &self,
-        device: ObjectId,
-        ec: &mut dyn ExecutionContext<Types>,
-        matches: impl Fn(&WebGpuPending) -> bool,
-    ) -> Vec<WebGpuPending> {
-        let mut taken = Vec::new();
-        loop {
-            let position = {
-                let pending = self.webgpu_pending.borrow(ec);
-                pending
-                    .iter()
-                    .position(|entry| entry.device_id() == Some(device) && matches(entry))
-            };
-            let Some(position) = position else {
-                break;
-            };
-            taken.push(self.webgpu_pending.remove(position, ec));
-        }
-        taken
-    }
-
     pub(crate) fn webgpu_object_handle(&self, id: ObjectId) -> ObjectHandle {
         ObjectHandle::new(id, Rc::clone(&self.webgpu_collected))
     }
 
     pub(crate) fn take_webgpu_collected(&self) -> Vec<ObjectId> {
         std::mem::take(&mut *self.webgpu_collected.borrow_mut())
-    }
-
-    pub(crate) fn set_webgpu_needs_submit_queues(&self, needs_submit_queues: bool) {
-        self.webgpu_needs_submit_queues.set(needs_submit_queues);
-    }
-
-    pub(crate) fn take_webgpu_needs_submit_queues(&self) -> bool {
-        self.webgpu_needs_submit_queues.replace(false)
     }
 
     pub(crate) fn register_webgpu_canvas(&self, state: &Rc<RefCell<GpuCanvasState>>) {

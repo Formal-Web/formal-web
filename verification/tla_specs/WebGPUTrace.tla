@@ -4,7 +4,8 @@ EXTENDS Naturals, Sequences, WebGPUTraceData
 VARIABLES calls, settles, scriptObjects, scriptKinds, scriptDevices,
           scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
           scriptMappings, scriptMappedViews,
-          deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues, pendingQueueSteps,
+          deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues,
+          queueLastJob, queueExecuted, lastBufferUse, waits, ran, mapSuccesses,
           backendAdapters, adapterState, backendDevices, backendQueues,
           backendDeviceAdapter, owners, kinds, invalid, lost, dependencies,
           unavailable, destroyed, commandBuffers, errorScopes,
@@ -16,7 +17,8 @@ VARIABLES calls, settles, scriptObjects, scriptKinds, scriptDevices,
 modelVars == <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
                scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
                scriptMappings, scriptMappedViews,
-               deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues, pendingQueueSteps,
+               deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues,
+               queueLastJob, queueExecuted, lastBufferUse, waits, ran, mapSuccesses,
                backendAdapters, adapterState, backendDevices, backendQueues,
                backendDeviceAdapter, owners, kinds, invalid, lost,
                dependencies, unavailable, destroyed, commandBuffers,
@@ -29,7 +31,8 @@ modelVars == <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
 vars == <<calls, settles, scriptObjects, scriptKinds, scriptDevices,
           scriptDeviceAdapter, scriptTimelines, scriptPendingMaps,
           scriptMappings, scriptMappedViews,
-          deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues, pendingQueueSteps,
+          deviceTimelineQueues, queueTimelineQueues, contentTimelineQueues,
+          queueLastJob, queueExecuted, lastBufferUse, waits, ran, mapSuccesses,
           backendAdapters, adapterState, backendDevices, backendQueues,
           backendDeviceAdapter, owners, kinds, invalid, lost, dependencies,
           unavailable, destroyed, commandBuffers, errorScopes,
@@ -123,7 +126,13 @@ Next ==
     \/ Step("GetCompilationInfoDevice") /\
           Base!GetCompilationInfoDevice(Arg(1), Arg(2), Arg(3))
     \/ Step("UnmapDevice") /\ Base!UnmapDevice(Arg(1))
-    \/ Step("SubmitQueues") /\ Base!SubmitQueues(Arg(1))
+    \/ Step("QueueSubmitSteps") /\ Base!QueueSubmitSteps(Arg(1))
+    \/ Step("QueueWriteBufferSteps") /\
+          Base!QueueWriteBufferSteps(Arg(1), Arg(2))
+    \/ Step("QueueWriteTextureSteps") /\
+          Base!QueueWriteTextureSteps(Arg(1), Arg(2))
+    \/ Step("QueueUnmapWriteSteps") /\
+          Base!QueueUnmapWriteSteps(Arg(1), Arg(2))
     \/ Step("Create") /\
           Base!Create(Arg(1), Arg(2), Deps(5), Arg(3) = "errored", Arg(4))
     \/ Step("Finish") /\
@@ -158,11 +167,15 @@ Next ==
     \/ Step("CompilationInfoComplete") /\
           Base!CompilationInfoComplete(Arg(1), Arg(2))
 
-    \* Queue timeline (wgpu) completions.
+    \* Queue timeline (wgpu) completions and device-loss wait completion.
     \/ Step("MapComplete") /\
           Base!MapComplete(Arg(1), Arg(2), Arg(3), Arg(4))
+    \/ Step("MapCompleteOnLoss") /\
+          Base!MapCompleteOnLoss(Arg(1), Arg(2), Arg(3))
     \/ Step("WorkDoneComplete") /\
           Base!WorkDoneComplete(Arg(1), Arg(2))
+    \/ Step("WorkDoneCompleteOnLoss") /\
+          Base!WorkDoneCompleteOnLoss(Arg(1), Arg(2))
 
     \* Resource usage scopes.
     \/ Step("UsageScopeEntry") /\
@@ -237,6 +250,10 @@ InvalidStaysInvalid == Base!InvalidStaysInvalid
 \* "Returned objects refer to internal objects which are manipulated on a
 \* device timeline."
 TypeOK == Base!TypeOK
+
+\* <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
+\* Step 5: "When either of the following events occur"
+MapDependencies == Base!MapDependencies
 
 \* <https://www.w3.org/TR/webgpu/#asynchrony>
 \* "WebGPU does not make any guarantees about the order in which these

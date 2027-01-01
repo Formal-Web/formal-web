@@ -1,8 +1,7 @@
 //! Trace events for `verification/tla_specs/WebGPU.tla`.
 //!
-//! `Submit` records the Device-timeline validation and batching of command
-//! buffers; `SubmitQueues` is traced from `submit_queues` when the batch runs
-//! on the Queue timeline.
+//! Device-timeline handlers trace the steps they run, and each wgpu call that
+//! enqueues queue work is followed by the Queue-timeline steps of that work.
 
 use ipc_messages::webgpu::{ClientId, ObjectId, RequestId};
 use verification::{TraceSender, log_event as send_log_event};

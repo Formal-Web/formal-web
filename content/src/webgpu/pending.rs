@@ -34,9 +34,6 @@ pub(crate) enum WebGpuPending {
         /// The request id awaiting the device reply.
         #[ignore_trace]
         request: RequestId,
-        /// The backend device object id.
-        #[ignore_trace]
-        device: ObjectId,
         /// The adapter's capabilities and identifying information.
         #[ignore_trace]
         adapter_reply: AdapterReply,
@@ -86,9 +83,6 @@ pub(crate) enum WebGpuPending {
         /// The request id awaiting the queue reply.
         #[ignore_trace]
         request: RequestId,
-        /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
-        #[ignore_trace]
-        device: ObjectId,
         /// The promise resolvers for the request.
         resolvers: PromiseResolvers<Types>,
     },
@@ -97,9 +91,6 @@ pub(crate) enum WebGpuPending {
         /// The request id awaiting the error-scope reply.
         #[ignore_trace]
         request: RequestId,
-        /// <https://www.w3.org/TR/webgpu/#dom-gpuobjectbase-device-slot>
-        #[ignore_trace]
-        device: ObjectId,
         /// The promise resolvers for the request.
         resolvers: PromiseResolvers<Types>,
     },
@@ -164,19 +155,6 @@ impl WebGpuPending {
             | Self::CompilationInfo { request, .. }
             | Self::ComputePipeline { request, .. }
             | Self::RenderPipeline { request, .. } => Some(*request),
-        }
-    }
-
-    pub(crate) fn device_id(&self) -> Option<ObjectId> {
-        match self {
-            Self::Adapter { .. } => None,
-            Self::Device { device, .. }
-            | Self::Map { device, .. }
-            | Self::WorkDone { device, .. }
-            | Self::ErrorScope { device, .. }
-            | Self::ComputePipeline { device, .. }
-            | Self::RenderPipeline { device, .. } => Some(*device),
-            Self::CompilationInfo { .. } => None,
         }
     }
 }

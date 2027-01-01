@@ -1182,18 +1182,6 @@ fn handle_incoming(
                 error!("[webgpu] device timeline steps for unregistered client {client:?}");
                 return;
             };
-            let mapped_at_creation_buffer = match &steps {
-                DeviceTimeline::CreateBufferInitialisationSteps {
-                    buffer, descriptor, ..
-                } if descriptor.mapped_at_creation => Some(*buffer),
-                _ => None,
-            };
-            let map_async_request = match &steps {
-                DeviceTimeline::MapAsyncValidationSteps {
-                    buffer, request, ..
-                } => Some((*buffer, *request)),
-                _ => None,
-            };
             content_timeline.dispatch_all_errors();
             content_timeline.error_generated.set(false);
             handle_call(
@@ -1208,31 +1196,6 @@ fn handle_incoming(
             content_timeline.dispatch_all_errors();
             content_timeline.current_operation_device.set(None);
             flush_pending_releases(content_timeline);
-            if let Some(buffer) = mapped_at_creation_buffer
-                && matches!(
-                    content_timeline.objects.get(&buffer),
-                    Some(Resource::Buffer(_))
-                )
-            {
-                trace_event(
-                    content_timeline,
-                    "SetUnavailable",
-                    vec![trace::trace_id(content_timeline.client, buffer)],
-                );
-            }
-            if let Some((buffer, request)) = map_async_request
-                && matches!(
-                    content_timeline.objects.get(&buffer),
-                    Some(Resource::Buffer(resource))
-                        if resource.current_map == Some(request)
-                )
-            {
-                trace_event(
-                    content_timeline,
-                    "SetUnavailable",
-                    vec![trace::trace_id(content_timeline.client, buffer)],
-                );
-            }
         }
     }
 }
@@ -1763,18 +1726,8 @@ fn handle_call(
         DeviceTimeline::DeviceDestroySubsequentSteps { device } => {
             handle_destroy_device(client, device)
         }
-        DeviceTimeline::MapAsyncEarlyRejectSteps { device } => {
-            if let Some(state) = device_state(client, device) {
-                dispatch_one_error(
-                    client,
-                    device,
-                    &state,
-                    GpuErrorData {
-                        kind: GpuErrorKind::Validation,
-                        message: String::from("buffer map state is not unmapped"),
-                    },
-                );
-            }
+        DeviceTimeline::MapAsyncEarlyReject { device } => {
+            handle_map_async_early_reject(client, device);
         }
         DeviceTimeline::CreateTextureInitialisationSteps {
             device,
@@ -3342,7 +3295,7 @@ impl ContentTimeline {
         for (device_id, state) in states {
             let errors = drain_wgpu_errors(&state);
             for error in errors {
-                dispatch_one_error(self, device_id, &state, describe_wgpu_error(error));
+                dispatch_error(self, device_id, &state, describe_wgpu_error(error), true);
             }
         }
     }
@@ -3421,40 +3374,104 @@ fn error_kind_matches_filter(kind: GpuErrorKind, filter: ErrorFilter) -> bool {
     )
 }
 
+/// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
+/// Device timeline early-reject steps:
+fn handle_map_async_early_reject(client: &mut ContentTimeline, device_id: ObjectId) {
+    let Some(state) = device_state(client, device_id) else {
+        return;
+    };
+    trace_event(
+        client,
+        "MapAsyncEarlyReject",
+        vec![trace::trace_id(client.client, device_id)],
+    );
+    // Step 1: Generate a validation error.
+    generate_validation_error(
+        client,
+        device_id,
+        &state,
+        String::from("buffer map state is not unmapped"),
+    );
+    // Step 2: Return.
+}
+
+/// <https://www.w3.org/TR/webgpu/#abstract-opdef-generate-a-validation-error>
+/// Device timeline steps:
+fn generate_validation_error(
+    client: &ContentTimeline,
+    device_id: ObjectId,
+    state: &Rc<RefCell<DeviceState>>,
+    message: String,
+) {
+    // Step 1: Let error be a new GPUValidationError with an appropriate error message.
+    let error = GpuErrorData {
+        kind: GpuErrorKind::Validation,
+        message,
+    };
+    // Step 2: Dispatch error error to device.
+    dispatch_error(client, device_id, state, error, false);
+}
+
 fn dispatch_one_error(
     client: &ContentTimeline,
     device_id: ObjectId,
     state: &Rc<RefCell<DeviceState>>,
     error: GpuErrorData,
 ) {
+    if error.kind == GpuErrorKind::Validation {
+        generate_validation_error(client, device_id, state, error.message);
+    } else {
+        dispatch_error(client, device_id, state, error, true);
+    }
+}
+
+/// <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
+/// Device timeline steps:
+fn dispatch_error(
+    client: &ContentTimeline,
+    device_id: ObjectId,
+    state: &Rc<RefCell<DeviceState>>,
+    error: GpuErrorData,
+    trace_dispatch: bool,
+) {
     if state.borrow().lost {
         return;
     }
     client.record_operation_error(device_id);
     let kind_name = gpu_error_kind_name(error.kind);
-    let captured = {
-        let mut state = state.borrow_mut();
-        let position = state
+    // Step 1: Let scope be the current error scope for error and device.
+    let scope_index = {
+        let state = state.borrow();
+        state
             .error_scopes
             .iter()
-            .rposition(|scope| error_kind_matches_filter(error.kind, scope.filter));
-        if let Some(position) = position {
-            state.error_scopes[position].errors.push(error.clone());
-            true
-        } else {
-            false
-        }
+            .rposition(|scope| error_kind_matches_filter(error.kind, scope.filter))
     };
-    trace_event(
-        client,
-        "DispatchError",
-        vec![
-            trace::trace_id(client.client, device_id),
-            String::from(kind_name),
-            String::from(if captured { "captured" } else { "uncaptured" }),
-        ],
-    );
+    // Step 2: If scope is not undefined:
+    let captured = if let Some(position) = scope_index {
+        // Step 2.1: Append error to scope.[[errors]].
+        state.borrow_mut().error_scopes[position]
+            .errors
+            .push(error.clone());
+        // Step 2.2: Return.
+        true
+    } else {
+        false
+    };
+    if trace_dispatch {
+        trace_event(
+            client,
+            "DispatchError",
+            vec![
+                trace::trace_id(client.client, device_id),
+                String::from(kind_name),
+                String::from(if captured { "captured" } else { "uncaptured" }),
+            ],
+        );
+    }
     if !captured {
+        // Otherwise, issue the following steps to the content timeline:
+        // Step 1: If the user agent chooses, queue a global task for GPUDevice device
         client.queue_global_task_for_gpudevice(
             device_id,
             ContentTimelineSteps::UncapturedError {

@@ -157,12 +157,14 @@ export function renderAlgorithmContainer($, $algorithm, links) {
         if (bullets.length) output += `\n${bullets.join("\n")}`;
       } else if (tag === "div" && $child.attr("data-timeline") !== undefined) {
         const timeline = $child.attr("data-timeline");
-        const $blockList = $child.children("ol").first();
-        if (!$blockList.length) return;
+        const $blockLists = $child.children("ol");
+        if (!$blockLists.length) return;
         mergeLinks(links, collectLinks($, $child));
         output += `\n${timelineLabel(timeline)} steps:`;
-        const steps = renderAlgorithmSteps($, $blockList, "", links);
-        if (steps.length) output += `\n${steps.join("\n")}`;
+        $blockLists.each((_listIndex, list) => {
+          const steps = renderAlgorithmSteps($, $(list), "", links);
+          if (steps.length) output += `\n${steps.join("\n")}`;
+        });
       }
     });
     flushInline();

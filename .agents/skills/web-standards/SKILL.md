@@ -69,7 +69,9 @@ numbers `3.14` fails verification.
 
 **Timeline-split algorithms name the block once, at the top.** WebGPU puts
 each timeline's steps in its own `div[data-timeline]` block, and each block's
-`<ol>` numbers from 1. State the block label the spec uses once at the top next
+`<ol>` numbers from 1. A block can hold more than one direct `<ol>` (for
+example `createBuffer` has separate validation and initialization lists);
+`lookup` renders every list and `verify` indexes each list's steps from 1. State the block label the spec uses once at the top next
 to the spec link (`/// Device timeline steps:` in Rust, `\* Content timeline
 steps:` in TLA+), and keep the step comments in the body unqualified
 (`// Step N: …`, `\* Step N: …`). `verify` matches an unqualified comment

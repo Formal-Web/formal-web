@@ -216,11 +216,8 @@ impl GpuBuffer {
         // Step 2: If this.mapState is not "unmapped":
         if self.state.borrow().map_state != MapState::Unmapped {
             // Step 2.1: Issue the early-reject steps on the Device timeline of this.[[device]].
-            send_call(
-                ec,
-                client,
-                DeviceTimeline::MapAsyncEarlyRejectSteps { device },
-            )?;
+            // Note: the content call event is recorded before sending the device
+            // call so the trace orders the content action before the device step.
             let request = RequestId(self.next_request.get());
             self.next_request.set(request.0 + 1);
             log_tla_event(
@@ -234,6 +231,7 @@ impl GpuBuffer {
                     trace_client(client),
                 ],
             );
+            send_call(ec, client, DeviceTimeline::MapAsyncEarlyReject { device })?;
             // Step 2.2: Return a promise rejected with OperationError.
             let reason = operation_error(ec);
             let promise = rejected_promise(reason, ec)?;

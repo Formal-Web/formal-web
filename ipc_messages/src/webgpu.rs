@@ -812,7 +812,7 @@ pub enum DeviceTimeline {
         /// The `device` field.
         device: ObjectId,
     },
-    MapAsyncEarlyRejectSteps {
+    MapAsyncEarlyReject {
         /// The backend device object id.
         device: ObjectId,
     },

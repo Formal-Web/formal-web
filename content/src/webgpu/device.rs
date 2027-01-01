@@ -1012,13 +1012,13 @@ impl GpuDevice {
         Ok(())
     }
 
-    /// <https://www.w3.org/TR/webgpu/#eventdef-gpudevice-uncapturederror>
+    /// <https://www.w3.org/TR/webgpu/#abstract-opdef-dispatch-error>
+    /// Content timeline steps:
     pub(crate) fn dispatch_uncaptured_error(
         &self,
         error: GpuErrorData,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
-        // When a GPUError is generated that is not observed by any GPU error scope, the user agent may fire an event named uncapturederror at a GPUDevice using GPUUncapturedErrorEvent.
         let kind = match error.kind {
             GpuErrorKind::Validation => "validation",
             GpuErrorKind::OutOfMemory => "out-of-memory",
@@ -1044,6 +1044,7 @@ impl GpuDevice {
             .with_object_any(&event_object)
             .and_then(|data| data.downcast_ref::<GpuUncapturedErrorEvent>().cloned())
             .ok_or_else(|| ec.new_type_error("uncapturederror event has no platform data"))?;
+        // Step 1.1: Fire a GPUUncapturedErrorEvent named "uncapturederror" on device, with an error of error.
         dispatch_with_target_override(ec, &self.event_target, &event.event, None)?;
         Ok(())
     }

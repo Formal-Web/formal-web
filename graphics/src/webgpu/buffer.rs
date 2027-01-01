@@ -150,7 +150,7 @@ pub(super) fn handle_destroy_buffer(client: &mut ContentTimeline, buffer_id: Obj
 }
 
 /// <https://www.w3.org/TR/webgpu/#dom-gpubuffer-mapasync>
-/// Device timeline steps:
+/// Device timeline validation steps:
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_map_async(
     event_tx: &Sender<BackendEvent>,
@@ -371,13 +371,6 @@ impl ContentTimeline {
                 buffer_resource.current_map = None;
                 buffer_resource.mapped = false;
             }
-            if !destroyed {
-                trace_event(
-                    self,
-                    "SetAvailable",
-                    vec![trace::trace_id(self.client, buffer_id)],
-                );
-            }
             trace_event(
                 self,
                 "MapComplete",
@@ -418,13 +411,6 @@ impl ContentTimeline {
                     {
                         buffer_resource.current_map = None;
                         buffer_resource.mapped = false;
-                    }
-                    if !destroyed {
-                        trace_event(
-                            self,
-                            "SetAvailable",
-                            vec![trace::trace_id(self.client, buffer_id)],
-                        );
                     }
                     trace_event(
                         self,

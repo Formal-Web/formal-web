@@ -71,6 +71,8 @@ Next ==
           Base!MapAsyncCall(Arg(1), Arg(2), Arg(3), Arg(4), TimelineArg)
     \/ Step("MapAsyncRejectedCall") /\
           Base!MapAsyncRejectedCall(Arg(1), Arg(2), Arg(3), TimelineArg)
+    \/ Step("MapAsyncEarlyReject") /\
+          Base!MapAsyncEarlyReject(Arg(1))
     \/ Step("GetMappedRangeCall") /\
           Base!GetMappedRangeCall(Arg(1), TimelineArg)
     \/ Step("OnSubmittedWorkDoneCall") /\
@@ -145,8 +147,6 @@ Next ==
           Base!WriteTexture(Arg(1), Arg(3), Arg(2) = "errored")
     \/ Step("MapAsyncDevice") /\
           Base!MapAsyncDevice(Arg(1), Arg(3), Arg(2) = "errored")
-    \/ Step("SetUnavailable") /\ Base!SetUnavailable(Arg(1))
-    \/ Step("SetAvailable") /\ Base!SetAvailable(Arg(1))
     \/ Step("DestroyObject") /\ Base!DestroyObject(Arg(1))
     \/ Step("PushErrorScope") /\ Base!PushErrorScope(Arg(1), Arg(2))
     \/ Step("PopErrorScope") /\ Base!PopErrorScope(Arg(1), Arg(2), Arg(3))
@@ -157,7 +157,7 @@ Next ==
     \/ Step("DeviceLostResolved") /\
           Base!DeviceLostResolved(Arg(1), Arg(2), TimelineArg)
 
-    \* Device timeline asynchronous continuations.
+    \* Device timeline asynchronous continuations and wait completions.
     \/ Step("AdapterReady") /\
           Base!AdapterReady(Arg(1), Arg(2), Arg(3))
     \/ Step("DeviceReady") /\
@@ -166,8 +166,6 @@ Next ==
           Base!PipelineComplete(Arg(1), Arg(2), Arg(3))
     \/ Step("CompilationInfoComplete") /\
           Base!CompilationInfoComplete(Arg(1), Arg(2))
-
-    \* Queue timeline (wgpu) completions and device-loss wait completion.
     \/ Step("MapComplete") /\
           Base!MapComplete(Arg(1), Arg(2), Arg(3), Arg(4))
     \/ Step("MapCompleteOnLoss") /\

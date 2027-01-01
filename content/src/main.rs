@@ -6219,13 +6219,20 @@ impl ContentProcess {
         let Some(content_document) = self.documents.get_mut(&document_id) else {
             return Ok(());
         };
+        let traversable_id = content_document.traversable_id;
         let ec = content_document.settings.ec();
-        crate::webgpu::run_content_timeline_steps(ec, steps).map_err(|error| {
+        let result = crate::webgpu::run_content_timeline_steps(ec, steps).map_err(|error| {
             format!(
                 "WebGPU content timeline steps failed: {}",
                 ec.to_rust_string(error).unwrap_or_default()
             )
-        })
+        });
+        // The steps resolve a WebGPU promise or fire a device event, so the
+        // script that follows can change the document and request animation
+        // frames outside any UA-driven command. Note a UI state update so the
+        // UA schedules the render.
+        self.note_ui_state_update(traversable_id);
+        result
     }
 
     fn queue_webgpu_reply(&mut self, reply: WebGpuReply) -> Result<(), String> {

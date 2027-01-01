@@ -71,6 +71,10 @@ jobs:
         run: cargo codspeed build --locked -m memory -p webview --bench frame_latency
       - name: Run benchmarks
         uses: CodSpeedHQ/action@v5
+        env:
+          # Keep CI benchmark output to errors; local runs can still opt into
+          # more detail with RUST_LOG.
+          RUST_LOG: error
         with:
           mode: walltime,memory
           run: |

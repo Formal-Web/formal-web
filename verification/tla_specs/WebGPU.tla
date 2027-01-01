@@ -1,5 +1,30 @@
 ------------------------------ MODULE WebGPU -------------------------------
-(* Models the WebGPU timelines and object lifecycle. *)
+(* Models the WebGPU timelines and object lifecycle.                       *)
+(*                                                                         *)
+(* Each definition links to the algorithm it models. "Step N" is the       *)
+(* numbering of that algorithm's list, nested steps as N.M. Quoted words   *)
+(* are fragments of the steps.                                             *)
+(*                                                                         *)
+(* QUEUE ASYNC POINTS                                                      *)
+(* The three timelines are separate queues. A step that issues work on     *)
+(* another timeline appends a message or job to that timeline's queue:     *)
+(*   contentTimelineQueues  content steps issued by a completion or error  *)
+(*   deviceTimelineQueues   Device steps issued by a content call          *)
+(*   queueTimelineQueues    Queue steps issued by a Device step            *)
+(*   pendingDeviceTimelineEvents  asynchronous wgpu calls whose listener   *)
+(*                          steps run on the Device timeline               *)
+(* Every enqueue quotes the spec step that issues those steps; the action  *)
+(* that consumes a queue head quotes the steps it runs. Settle consumes    *)
+(* a resolution message and runs the content timeline steps of the         *)
+(* algorithm that issued it.                                               *)
+(*                                                                         *)
+(* Note: wgpu performs the Queue timeline work itself, so the model treats *)
+(* the completion of a job as the Queue timeline steps of its owning       *)
+(* algorithm running at that point.                                        *)
+(*                                                                         *)
+(* Actions are named after the method or algorithm of WebGPU that they     *)
+(* model.                                                                  *)
+(***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS Promises, Devices, Objects, QueueBound, ContentTimelines
@@ -417,6 +442,9 @@ MapAsyncRejectedCall(p, device, buffer, timeline) ==
     /\ ScriptTimelineOf(device) = timeline
     /\ (MappingMode(buffer) # "none" \/ PendingMapFor(buffer) # "none")
     /\ calls' = Append(calls, CallRecord("map", p, device, "none", buffer, timeline))
+    \* Step 2.1: "Issue the early-reject steps on the Device timeline of this.[[device]]."
+    \* Note: the early-reject steps generate a validation error and return without
+    \* changing backend state, so no deviceTimelineQueues message is enqueued.
     \* Step 2.2: "Return a promise rejected with OperationError."
     /\ completedRequests' = completedRequests \cup {p}
     /\ settles' = Append(settles, p)
@@ -666,8 +694,12 @@ BufferUnmapCall(buffer, timeline) ==
     /\ ScriptTimelineOf(buffer) = timeline
     /\ device # "none"
     \* Step 1: "If this.[[pending_map]] is not null:"
+    \* Step 1.1: "Reject this.[[pending_map]] with an AbortError."
     /\ settles' = IF pending = "none" THEN settles ELSE Append(settles, pending)
+    \* Step 1.2: "Set this.[[pending_map]] to null."
     /\ scriptPendingMaps' = {pair \in scriptPendingMaps : pair[1] # buffer}
+    \* Note: a cancellation message already enqueued for the pending map is
+    \* dropped, because its content timeline steps see [[pending_map]] # p.
     /\ contentTimelineQueues' =
           IF pending = "none" THEN contentTimelineQueues
           ELSE ReplaceValue(contentTimelineQueues, CallTimeline(pending),
@@ -843,6 +875,9 @@ Settle(p, outcome, timeline) ==
     \* Note: content settles a map only from a completion message; a
     \* cancelled map is settled by BufferUnmapCall, which rejects the
     \* pending map directly as unmap() step 1.1 does.
+    \* Note: the message consumed here names the algorithm whose content
+    \* timeline resolution steps run (for example the map success steps issued
+    \* by MapComplete step 2.4, or the map failure steps issued by step 2.1).
     /\ (fromMessage \/ fromCompleted)
     /\ contentTimelineQueues' =
           IF fromMessage THEN Dequeue(contentTimelineQueues, timeline)
@@ -977,6 +1012,7 @@ OnSubmittedWorkDoneDevice(request, device) ==
             /\ EarlierWorkDoneEnded(request, device)
             /\ EarlierPendingMapWaits(request, device)
             /\ Len(ContentQueue(timeline)) < QueueBound
+            \* Step 1: "Resolve promise."
             /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline,
                   ContentMsg("resolveRequest", request, "none", device, "none",
                              "none", "resolved"))
@@ -1007,6 +1043,7 @@ GetCompilationInfoDevice(request, device, module) ==
             /\ UNCHANGED <<contentTimelineQueues, queueTimelineQueues, waitVars>>
        ELSE \* Step 2: "Listen for timeline event event on this.[[device]], handled by the subsequent steps on contentTimeline."
             /\ Len(ContentQueue(timeline)) < QueueBound
+            \* Step 4: "Resolve promise with info."
             /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline,
                   ContentMsg("resolveRequest", request, "none", device, "none",
                              "none", "resolved"))
@@ -1357,6 +1394,8 @@ PushErrorScope(device, filter) ==
                    violationVars, requestVars, lifecycleVars, waitVars>>
 
 \* <https://www.w3.org/TR/webgpu/#invalidity>
+\* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync>
+\* <https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync>
 \* Device timeline steps:
 Create(object, device, deps, errored, kind) ==
     LET message == HeadDevice(device)
@@ -1387,7 +1426,8 @@ Create(object, device, deps, errored, kind) ==
           IF device \in lost /\ errored THEN lostViolations \cup {object} ELSE lostViolations
     /\ deviceTimelineQueues' = Dequeue(deviceTimelineQueues, device)
     /\ IF async
-       THEN /\ message.request \notin pendingDeviceTimelineEvents
+       THEN \* Step 2: "Let event occur upon the (successful or unsuccessful) completion of pipeline creation for pipeline."
+            /\ message.request \notin pendingDeviceTimelineEvents
             /\ pendingDeviceTimelineEvents' = pendingDeviceTimelineEvents \cup {message.request}
             /\ UNCHANGED <<queueTimelineQueues, waitVars>>
        ELSE /\ UNCHANGED <<queueTimelineQueues, pendingDeviceTimelineEvents, waitVars>>
@@ -1598,9 +1638,11 @@ AdapterReady(request, adapter, outcome) ==
     LET timeline == CallTimeline(request)
         message ==
           IF outcome = "adapter"
-          THEN ContentMsg("createAdapter", request, adapter, "none", "none",
+          THEN \* Step 4: "Issue the resolution steps on contentTimeline."
+               ContentMsg("createAdapter", request, adapter, "none", "none",
                           "adapter", "resolved")
-          ELSE ContentMsg("resolveRequest", request, "none", "none", "none",
+          ELSE \* Step 1.2: "Let adapter be null, issue the resolution steps on contentTimeline, and return."
+               ContentMsg("resolveRequest", request, "none", "none", "none",
                           "adapter", "resolved")
     IN
     /\ request \in Called /\ CallKind(request) = "requestAdapter"
@@ -1631,9 +1673,11 @@ DeviceReady(request, device, queue, outcome) ==
         timeline == CallTimeline(request)
         message ==
           IF outcome = "created"
-          THEN ContentMsg("createDevice", request, device, device, queue,
+          THEN \* Step 5: "Resolve promise with gpuDevice."
+               ContentMsg("createDevice", request, device, device, queue,
                           "device", "resolved")
-          ELSE ContentMsg("resolveRequest", request, "none", device, "none",
+          ELSE \* Step 2.3: "Reject promise with an OperationError."
+               ContentMsg("resolveRequest", request, "none", device, "none",
                           "device", "rejected")
     IN
     /\ request \in Called /\ CallKind(request) = "requestDevice"
@@ -1680,9 +1724,12 @@ PipelineComplete(request, device, outcome) ==
         \* Step 3: "If pipeline is invalid and error is a validation error,"
         message ==
           IF outcome \in {"created", "lost"}
-          THEN ContentMsg("resolveObject", request, object, device, "none",
+          THEN \* Step 1.1: "Issue the following steps on contentTimeline:"
+               ContentMsg("resolveObject", request, object, device, "none",
                           kind, "resolved")
-          ELSE ContentMsg("resolveRequest", request, object, device, "none",
+          ELSE \* Step 2: "If pipeline is invalid and error is an internal error,"
+               \* Step 3: "If pipeline is invalid and error is a validation error,"
+               ContentMsg("resolveRequest", request, object, device, "none",
                           kind, "rejected")
     IN
     /\ request \in Called
@@ -1734,9 +1781,13 @@ MapComplete(request, device, buffer, outcome) ==
        THEN /\ Len(ContentQueue(timeline)) < QueueBound
             /\ contentTimelineQueues' =
                   Enqueue(contentTimelineQueues, timeline,
-                    ContentMsg("resolveRequest", request, "none", device, "none",
-                               "none",
-                               IF outcome = "mapped" THEN "resolved" ELSE "rejected"))
+                    IF outcome = "mapped"
+                    THEN \* Step 2.4: "Issue the map success steps on the contentTimeline."
+                         ContentMsg("resolveRequest", request, "none", device, "none",
+                                    "none", "resolved")
+                    ELSE \* Step 2.1: "Issue the map failure steps on contentTimeline."
+                         ContentMsg("resolveRequest", request, "none", device, "none",
+                                    "none", "rejected"))
        ELSE UNCHANGED contentTimelineQueues
     /\ UNCHANGED <<calls, settles, scriptVars, deviceTimelineQueues,
                    queueTimelineQueues, queueLastJob, queueExecuted,
@@ -1762,6 +1813,9 @@ MapCompleteOnLoss(request, device, buffer) ==
     /\ waits' = waits \ {wait}
     /\ IF request \notin completedRequests /\ request \notin Settled
        THEN /\ Len(ContentQueue(timeline)) < QueueBound
+            \* Step 1: "Set deviceLost to true if this.[[device]] is lost, and false otherwise."
+            \* Step 2: "If deviceLost:"
+            \* Step 2.1: "Issue the map failure steps on contentTimeline."
             /\ contentTimelineQueues' =
                   Enqueue(contentTimelineQueues, timeline,
                     ContentMsg("resolveRequest", request, "none", device, "none",
@@ -1795,6 +1849,7 @@ WorkDoneComplete(request, device) ==
     /\ Len(ContentQueue(timeline)) < QueueBound
     \* Step 2: "Listen for timeline event event"
     /\ waits' = waits \ {wait}
+    \* Step 1: "Resolve promise."
     /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline,
           ContentMsg("resolveRequest", request, "none", device, "none",
                      "none", "resolved"))
@@ -1823,6 +1878,7 @@ WorkDoneCompleteOnLoss(request, device) ==
     /\ waits' = waits \ {wait}
     /\ IF request \notin completedRequests /\ request \notin Settled
        THEN /\ Len(ContentQueue(timeline)) < QueueBound
+            \* Step 1: "Resolve promise."
             /\ contentTimelineQueues' =
                   Enqueue(contentTimelineQueues, timeline,
                     ContentMsg("resolveRequest", request, "none", device, "none",
@@ -1849,6 +1905,7 @@ CompilationInfoComplete(request, device) ==
     /\ request \notin Settled
     /\ Len(ContentQueue(timeline)) < QueueBound
     \* Step 2: "Listen for timeline event event"
+    \* Step 4: "Resolve promise with info."
     /\ contentTimelineQueues' = Enqueue(contentTimelineQueues, timeline,
           ContentMsg("resolveRequest", request, "none", device, "none",
                      "none", "resolved"))

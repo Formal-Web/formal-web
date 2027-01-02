@@ -377,6 +377,19 @@ name = "bek-sys"
 version = "0.1.0"
 
 [[package]]
+name = "benches"
+version = "0.1.0"
+dependencies = [
+ "codspeed",
+ "codspeed-criterion-compat",
+ "env_logger",
+ "log",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "webview",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7480,15 +7493,10 @@ name = "webview"
 version = "0.1.0"
 dependencies = [
  "blitz-traits",
- "codspeed",
- "codspeed-criterion-compat",
- "env_logger",
  "ipc-channel",
  "ipc_messages",
  "keyboard-types",
  "log",
- "objc2-core-foundation",
- "objc2-core-video",
  "postcard",
  "serde",
  "serde_json",
@@ -8237,7 +8245,6 @@ name = "wpt_runner"
 version = "0.1.0"
 dependencies = [
  "clap",
- "codspeed",
  "env_logger",
  "libc",
  "log",

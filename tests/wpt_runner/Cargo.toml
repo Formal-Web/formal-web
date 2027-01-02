@@ -22,10 +22,3 @@ path = "src/main.rs"
 [[bin]]
 name = "formal-web-cts"
 path = "src/bin/formal-web-cts.rs"
-
-[dev-dependencies]
-codspeed = "6.1"
-
-[[bench]]
-name = "wpt_run"
-harness = false

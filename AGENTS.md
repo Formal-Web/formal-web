@@ -541,9 +541,8 @@ embedder finds them by default.
 Formal-web supports three testing interfaces. See `automation/README.md`
 for detailed documentation.
 
-Benchmarking and its CodSpeed workflows are documented in `webview/README.md`
-("Frame latency benchmark") and `tests/wpt_runner/README.md` ("CodSpeed
-benchmark").
+Benchmarking and its CodSpeed workflows are documented in
+`benches/README.md`.
 
 # Naming Conventions
 
@@ -881,10 +880,9 @@ At the end of each task, run the following steps **in order**:
    use macOS with the default fast-path features (V8, IOSurface/AVFoundation,
    CoreVideo display link, CPU readback only where the platform requires it);
    `.github/workflows/codspeed.yml` runs both benchmarks in one `Benchmarks`
-   job on Ubuntu through a single CodSpeed action invocation with
-   `mode: walltime,memory`, using Boa, GStreamer, CPU readback and software
-   Vulkan; walltime runs the frame and WPT benchmarks and memory runs the
-   frame benchmark.  Run Boa locally with
+   job on Ubuntu, each benchmark and mode in its own CodSpeed action
+   invocation (frame walltime, frame memory, WPT walltime), using Boa,
+   GStreamer, CPU readback and software Vulkan.  Run Boa locally with
    `--no-default-features --features boa,media` when checking that backend.
    `CODSPEED_ENV=1` makes local `cargo codspeed run` write the raw walltime
    results and synthetic metrics to the CodSpeed results directory instead of
@@ -896,8 +894,8 @@ At the end of each task, run the following steps **in order**:
 
      ```bash
      rustup run 1.95.0 cargo build --release --locked -p content -p graphics -p net
-     rustup run 1.95.0 cargo codspeed build --locked -m walltime -p webview --bench frame_latency
-     CODSPEED_ENV=1 rustup run 1.95.0 cargo codspeed run -m walltime -p webview --bench frame_latency
+     rustup run 1.95.0 cargo codspeed build --locked -m walltime -p benches --bench frame_latency
+     CODSPEED_ENV=1 rustup run 1.95.0 cargo codspeed run -m walltime -p benches --bench frame_latency
      ```
 
      Review Criterion's change against the previous local run, the printed
@@ -914,8 +912,8 @@ At the end of each task, run the following steps **in order**:
 
      ```bash
      rustup run 1.95.0 cargo build --release --locked -p content -p graphics -p net -p embedder -p wpt_runner
-     rustup run 1.95.0 cargo codspeed build --locked -m walltime -p wpt_runner --bench wpt_run
-     CODSPEED_ENV=1 rustup run 1.95.0 cargo codspeed run -m walltime -p wpt_runner --bench wpt_run
+     rustup run 1.95.0 cargo codspeed build --locked -m walltime -p benches --bench wpt_run
+     CODSPEED_ENV=1 rustup run 1.95.0 cargo codspeed run -m walltime -p benches --bench wpt_run
      ```
 
      The benchmark reports time per executed test, so adding tests to the

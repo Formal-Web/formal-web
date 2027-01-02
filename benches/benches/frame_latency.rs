@@ -25,9 +25,7 @@ const MAX_RSS_GROWTH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RSS_PEAK_ABOVE_BASELINE_BYTES: u64 = 128 * 1024 * 1024;
 const DESCENDANT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-mod process_tree_memory;
-
-use process_tree_memory::ProcessTreeMemory;
+use benches::process_tree_memory::ProcessTreeMemory;
 
 #[derive(Clone, Copy)]
 struct BenchmarkSpec {
@@ -38,12 +36,12 @@ struct BenchmarkSpec {
 
 const BENCHMARKS: &[BenchmarkSpec] = &[
     BenchmarkSpec {
-        page: "benches/frame_latency.html",
+        page: "pages/frame_latency.html",
         bench_name: "60_frame_animation",
         metric_prefix: "frame_needed/60_frame_animation",
     },
     BenchmarkSpec {
-        page: "benches/frame_latency_webgpu.html",
+        page: "pages/frame_latency_webgpu.html",
         bench_name: "60_frame_animation_webgpu",
         metric_prefix: "frame_needed/60_frame_animation_webgpu",
     },

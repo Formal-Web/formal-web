@@ -45,6 +45,7 @@ resolver = "2"
 members = [
     ".",
     "automation",
+    "benches",
     "content",
     "graphics",
     "ipc",

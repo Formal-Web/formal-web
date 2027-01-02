@@ -365,12 +365,13 @@ process yet; the domain methods (`Window::name_value`, `opener_value`,
 `closed_value`, `close`) return placeholder values with `// Note:`
 annotations until that state is sent to the content process or forwarded.
 
-**6. Boa keeps node wrappers alive.**  The node-wrapper cache stores a weak
-reflector on V8, so a dropped wrapper is collected and its finalizer reports the
-node id; Boa's `JsTypesGcExt::Reflector` is a strong `JsObject`, so Boa never
-reports a collected wrapper.  A detached subtree therefore survives on Boa
-until document teardown unless no wrapper was ever created for a node in it.
-See `js_engine/src/boa/README.md`.
+**6. Node wrappers of attached nodes are collectable on V8.**  The node-wrapper
+cache stores a weak reflector, and nothing else keeps the wrapper of a node in
+the document alive, so a collection drops the event listeners and script
+properties of an element that script holds no reference to.  On Boa the cache
+also stores the wrapper itself, which keeps that state but means a detached
+subtree survives until document teardown unless no wrapper was ever created for
+a node in it.
 
 **7. Cross-origin co-located access has no end-to-end test.**  Agent clusters
 are keyed by site (scheme and registrable domain) and `is_platform_object_same_origin`

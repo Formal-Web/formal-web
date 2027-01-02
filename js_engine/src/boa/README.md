@@ -45,10 +45,11 @@ full spec algorithm, plus the one generic operation Boa cannot express:
   not supported).
 - `set_host_hooks` is a no-op (host hooks are set on the `ContextBuilder`).
 
-`JsTypesGcExt::Reflector` for Boa is a strong `JsObject` because Boa exposes
-no weak reflector here.  A cache built on it keeps its wrapper alive; the
-node-wrapper cache (`content/src/html/global_scope.rs`) is therefore weak on
-V8 and strong on Boa.
+`JsTypesGcExt::Reflector` for Boa is a `WeakJsObject`.  The `on_collect`
+callback of `create_reflector_with_finalizer` is stored in the wrapper's
+`TraceableBox` and runs when the collector drops it, so the wrapper must be a
+platform object.  It runs on drop rather than from a Boa finalizer because a
+finalizer also runs for an object that another finalizer resurrects.
 
 ## Platform data and realm construction
 

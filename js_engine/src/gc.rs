@@ -103,8 +103,7 @@ pub trait JsTypesGcExt: JsTypes + JsTypesWithRealm + Sized + 'static {
     ) -> Self::Reflector;
 
     /// Creates a reflector that invokes `on_collect` when the engine collects
-    /// the wrapper. Backends without weak reflectors return their strong
-    /// reflector and never invoke the callback.
+    /// the wrapper, which must be a platform object.
     fn create_reflector_with_finalizer(
         context: &mut dyn ExecutionContext<Self>,
         obj: &Self::JsObject,
@@ -1003,27 +1002,31 @@ mod boa_gc_impl {
     }
 
     impl JsTypesGcExt for BoaTypes {
-        type Reflector = boa_engine::object::JsObject;
+        type Reflector = boa_engine::object::WeakJsObject;
         type Context = crate::boa::BoaContext;
 
         fn create_reflector(
             _context: &mut dyn ExecutionContext<BoaTypes>,
             obj: &Self::JsObject,
         ) -> Self::Reflector {
-            obj.clone()
+            boa_engine::object::WeakJsObject::new(obj)
         }
         fn create_reflector_with_finalizer(
-            _context: &mut dyn ExecutionContext<BoaTypes>,
+            context: &mut dyn ExecutionContext<BoaTypes>,
             obj: &Self::JsObject,
-            _on_collect: Box<dyn FnOnce() + 'static>,
+            on_collect: Box<dyn FnOnce() + 'static>,
         ) -> Self::Reflector {
-            obj.clone()
+            obj.downcast_mut::<crate::boa::NativeDataWrapper>()
+                .expect("a reflector with a finalizer belongs to a platform object")
+                .0
+                .on_collect(on_collect);
+            Self::create_reflector(context, obj)
         }
         fn upgrade_reflector(
             _context: &mut dyn ExecutionContext<BoaTypes>,
             reflector: &Self::Reflector,
         ) -> Option<Self::JsObject> {
-            Some(reflector.clone())
+            reflector.upgrade()
         }
     }
 

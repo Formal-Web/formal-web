@@ -52,13 +52,8 @@ use crate::webidl::dom_exception::encoding_error_value;
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
 
-/// The weak back-link to a node's platform object.  V8 uses the engine's
-/// weak reflector so a dropped wrapper can be collected; Boa's reflector is a
-/// strong `JsObject` and stays traced (Boa has no exposed weak wrapper).
-#[cfg(v8_backend)]
+/// The weak back-link to a node's platform object.
 type NodeReflector = <Types as JsTypesGcExt>::Reflector;
-#[cfg(boa_backend)]
-type NodeReflector = JsObject;
 
 /// The shared (document_id, node_id) → CanvasId registry held by both
 /// GlobalScope and ContentProcess.
@@ -113,13 +108,13 @@ pub struct CachedNodeObject {
     pub node_id: NodeId,
 
     /// <https://webidl.spec.whatwg.org/#dfn-platform-object>
-    #[cfg(v8_backend)]
     #[ignore_trace]
     pub reflector: NodeReflector,
 
-    /// Boa's reflector is a strong `JsObject`, so it must stay traced.
+    /// Keeps the wrapper, and with it the node's event listeners and script
+    /// properties, alive on Boa.
     #[cfg(boa_backend)]
-    pub reflector: NodeReflector,
+    pub wrapper: JsObject,
 }
 
 /// A cached WindowProxy for a navigable, keyed by navigable id.  The cache
@@ -1304,7 +1299,12 @@ impl GlobalScope {
             Box::new(move || collected_node_ids.borrow_mut().push(node_id)),
         );
         let mut entries = self.node_objects.borrow_mut(ec);
-        let entry = CachedNodeObject { node_id, reflector };
+        let entry = CachedNodeObject {
+            node_id,
+            reflector,
+            #[cfg(boa_backend)]
+            wrapper: object,
+        };
         match entries.binary_search_by_key(&node_id, |entry| entry.node_id) {
             Ok(index) => entries[index] = entry,
             Err(index) => entries.insert(index, entry),

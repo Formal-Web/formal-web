@@ -2629,6 +2629,20 @@ pub struct TraceableBox {
     trace_fn: unsafe fn(&dyn std::any::Any, &mut boa_gc::Tracer),
     trace_non_roots_fn: unsafe fn(&dyn std::any::Any),
     finalize_fn: fn(&dyn std::any::Any),
+    on_collect: Vec<OnCollect>,
+}
+
+/// Runs its callback when dropped, which for platform data is when the
+/// collector sweeps the object. A finalizer would also run for an object that
+/// another finalizer resurrects.
+struct OnCollect(Option<Box<dyn FnOnce() + 'static>>);
+
+impl Drop for OnCollect {
+    fn drop(&mut self) {
+        if let Some(callback) = self.0.take() {
+            callback();
+        }
+    }
 }
 
 impl TraceableBox {
@@ -2672,6 +2686,7 @@ impl TraceableBox {
             trace_fn: trace_impl::<T>,
             trace_non_roots_fn: trace_non_roots_impl::<T>,
             finalize_fn: finalize_impl::<T>,
+            on_collect: Vec::new(),
         }
     }
 
@@ -2685,12 +2700,21 @@ impl TraceableBox {
             trace_fn: |_, _| {},
             trace_non_roots_fn: |_| {},
             finalize_fn: |_| {},
+            on_collect: Vec::new(),
         }
     }
 
     /// Replace the wrapped data (and its trace/finalize function pointers).
     pub(crate) fn replace<T: std::any::Any + crate::gc::Trace>(&mut self, data: T) {
+        let on_collect = std::mem::take(&mut self.on_collect);
         *self = TraceableBox::new(data);
+        self.on_collect = on_collect;
+    }
+
+    /// Run `callback` when the object that owns this box is collected. The
+    /// callback runs during the sweep, so it must not touch GC handles.
+    pub(crate) fn on_collect(&mut self, callback: Box<dyn FnOnce() + 'static>) {
+        self.on_collect.push(OnCollect(Some(callback)));
     }
 
     /// Downcast the inner data to a concrete type.
@@ -2880,6 +2904,8 @@ impl EcmascriptHost<BoaTypes> for BoaContext {
                 break;
             }
         }
+        // `SimpleJobExecutor` skips ClearKeptObjects when its queues are empty.
+        self.context.clear_kept_objects();
         Ok(())
     }
 

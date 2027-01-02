@@ -797,7 +797,6 @@ mod tests {
             .expect("the result converts to a string")
     }
 
-    #[cfg(v8_backend)]
     fn evaluate_to_bool(engine: &mut Engine, source: &str) -> bool {
         let value = evaluate(engine, source);
         TestTypes::value_as_bool(&value).expect("the result is a boolean")
@@ -872,7 +871,6 @@ mod tests {
         }
     }
 
-    #[cfg(v8_backend)]
     fn listener_targets_collected(engine: &mut Engine) -> (bool, bool) {
         evaluate(
             engine,
@@ -893,7 +891,6 @@ mod tests {
         )
     }
 
-    #[cfg(v8_backend)]
     #[test]
     fn gc_control_fresh_event_target_survives_collection() {
         let mut engine = setup();
@@ -902,7 +899,6 @@ mod tests {
         engine.gc();
     }
 
-    #[cfg(v8_backend)]
     #[test]
     fn gc_survives_add_event_listener_through_binding() {
         let mut engine = setup();
@@ -914,7 +910,6 @@ mod tests {
         engine.gc();
     }
 
-    #[cfg(v8_backend)]
     #[test]
     fn event_target_with_self_referencing_listener_is_collected() {
         env_logger::builder().is_test(true).try_init().ok();
@@ -929,7 +924,6 @@ mod tests {
         );
     }
 
-    #[cfg(v8_backend)]
     #[test]
     fn production_realm_listener_cycle_is_collected() {
         let mut settings = production_settings();
@@ -1538,6 +1532,49 @@ mod tests {
                 started.elapsed()
             );
         }
+    }
+
+    #[cfg(boa_backend)]
+    #[test]
+    fn boa_reflector_is_weak_and_reports_collection() {
+        let mut engine = setup();
+        let collected = std::rc::Rc::new(std::cell::Cell::new(0));
+        let reflector_of = |engine: &mut Engine, object: &JsObject| {
+            let collected = std::rc::Rc::clone(&collected);
+            <TestTypes as js_engine::JsTypesGcExt>::create_reflector_with_finalizer(
+                engine,
+                object,
+                Box::new(move || collected.set(collected.get() + 1)),
+            )
+        };
+        let held = create_widget(TestWidget::new(), &mut engine);
+        let held_reflector = reflector_of(&mut engine, &held);
+        let dropped_reflector = {
+            let object = create_widget(TestWidget::new(), &mut engine);
+            reflector_of(&mut engine, &object)
+        };
+
+        engine.gc();
+        assert!(
+            <TestTypes as js_engine::JsTypesGcExt>::upgrade_reflector(&mut engine, &held_reflector)
+                .is_some()
+        );
+        assert!(
+            <TestTypes as js_engine::JsTypesGcExt>::upgrade_reflector(
+                &mut engine,
+                &dropped_reflector
+            )
+            .is_none()
+        );
+        assert_eq!(collected.get(), 1);
+
+        drop(held);
+        engine.gc();
+        assert!(
+            <TestTypes as js_engine::JsTypesGcExt>::upgrade_reflector(&mut engine, &held_reflector)
+                .is_none()
+        );
+        assert_eq!(collected.get(), 2);
     }
 
     #[cfg(v8_backend)]

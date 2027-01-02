@@ -23,7 +23,7 @@
 //! | Feature | Engine | Default |
 //! |---|---|---|
 //! | `boa` | Boa (git dep) | **default** |
-//! | `v8` | V8 (macOS arm64) | opt-in |
+//! | `v8` | V8 (macOS, Linux and Windows on x86_64 and aarch64) | opt-in |
 //!
 //! At most one engine feature can be active.
 

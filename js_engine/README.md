@@ -44,7 +44,7 @@ root either way).
 
 | Flag | Engine | Default |
 |---|---|---|
-| `v8` | V8 150.1.0 through `rusty_v8` (macOS arm64) | **default** |
+| `v8` | V8 150.1.0 through `rusty_v8` (macOS, Linux and Windows on x86_64 and aarch64) | **default** |
 | `boa` | Boa (git dep) | opt-in |
 
 Exactly one engine feature must be active. The `wasm` feature (the

@@ -353,7 +353,7 @@ shared dependency resolution and incremental compilation.
 
 | Flag | Effect | Default |
 |---|---|---|
-| `v8` | V8 backend via `rusty_v8` (macOS arm64, runs WPT) | **yes** |
+| `v8` | V8 backend via `rusty_v8` (macOS, Linux and Windows on x86_64 and aarch64; runs WPT) | **yes** |
 | `boa` | Boa JS engine backend (opt-in; hosts the `wasm` feature) | no |
 | `wasm` | Wasmtime-based WebAssembly implementation (opt-in, Boa only) | no |
 | `media` | Video/audio playback support | yes |

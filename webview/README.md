@@ -76,9 +76,9 @@ cargo build --release --locked -p content -p graphics -p net
 cargo bench -p webview --bench frame_latency
 ```
 
-On Linux, content is built with the Boa backend because the V8 backend build
-is limited to aarch64-apple-darwin, and the graphics process uses the
-cross-platform CPU readback path, GStreamer and software Vulkan (lavapipe):
+On Linux, the CodSpeed job builds content with the Boa backend, and the
+graphics process uses the cross-platform CPU readback path, GStreamer and
+software Vulkan (lavapipe):
 
 ```bash
 cargo build --release --locked --no-default-features --features boa,media -p content

@@ -1,6 +1,8 @@
 # V8 backend (`js_engine/src/v8`)
 
-The default engine: `rusty_v8` 150.1.0, macOS arm64 only. The backend
+The default engine: `rusty_v8` 150.1.0, on x86_64 and aarch64 macOS, Linux
+(glibc) and Windows (MSVC), the desktop targets `rusty_v8` publishes prebuilt
+archives for. The backend
 integrates with cppgc (the unified heap) so platform objects, their `GcCell`
 fields, and JS edges are collected in one pass.
 
@@ -152,8 +154,9 @@ rustup run 1.95.0 cargo run --release -- wpt
 rustup run 1.95.0 cargo test -p content generic_js_test
 ```
 
-The first build downloads the pinned V8 150.1.0 archive. Set
-`RUSTY_V8_ARCHIVE=/absolute/path/to/librusty_v8_release_aarch64-apple-darwin.a.gz`
+The first build downloads the pinned V8 150.1.0 archive for the target. Set
+`RUSTY_V8_ARCHIVE=/absolute/path/to/librusty_v8_release_<target>.a.gz`
+(`rusty_v8_release_<target>.lib.gz` on Windows)
 to use a local archive, or set `RUSTY_V8_MIRROR` to an alternate releases base
 URL. Cargo also caches downloaded archives under `.cargo/.rusty_v8` in the
 Cargo home directory.

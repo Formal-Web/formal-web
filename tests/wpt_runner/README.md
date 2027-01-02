@@ -38,8 +38,7 @@ target/release/formal-web-wpt dom/nodes/Element-hasAttribute.html
 test to CodSpeed. Dividing by the executed test count keeps the benchmark's
 baseline comparable when tests are added to the default selection. Build the
 runner, embedder, and helper processes first; the benchmark launches them from
-`target/release`. On Linux use the Boa backend for content and build the
-embedder, because the V8 backend build is limited to aarch64-apple-darwin. It
+`target/release`. The Linux CodSpeed job uses the Boa backend for content. It
 fails when the runner exits non-zero, so unexpected WPT results fail the job.
 Passing tests are not printed; a failing run prints the failure lines and
 messages only.

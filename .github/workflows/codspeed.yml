@@ -16,9 +16,9 @@ permissions:
 # CODSPEED_RUNNER_MODE set: walltime runs the frame and WPT benchmarks, memory
 # runs the frame benchmark under the eBPF memory instrument.
 #
-# CI runs the cross-platform path on Linux: Boa (the V8 backend build is
-# limited to aarch64-apple-darwin), CPU readback, GStreamer, software Vulkan
-# (lavapipe), the timer frame pacer, and Xvfb for the winit event loop.
+# CI runs the cross-platform path on Linux: Boa, CPU readback, GStreamer,
+# software Vulkan (lavapipe), the timer frame pacer, and Xvfb for the winit
+# event loop.
 # Local end-of-task runs use the macOS fast path (V8, IOSurface, AVFoundation,
 # CoreVideo display link). Keep the job on the same macro runner label so
 # CodSpeed compares each benchmark against the same machine over time.

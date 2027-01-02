@@ -641,9 +641,10 @@ impl FrameRun {
             self.provider.frame_needed(self.id, Some(tick.deadline)),
             "frame_needed",
         );
-        let (frame, stale_before) = next_cycle_frame(&self.events, start);
+        let (mut frame, stale_before) = next_cycle_frame(&self.events, start);
         self.stale_frames += stale_before;
-        if frame.kind != CompositionKind::ContentUpdate {
+        let missed_deadline = frame.kind != CompositionKind::ContentUpdate;
+        if missed_deadline {
             self.deadline_frames += 1;
             println!(
                 "[bench] deadline composition at sample {}",
@@ -655,7 +656,7 @@ impl FrameRun {
             self.stale_frames += drain_frames(&self.events);
             self.pacer.resync();
             self.missed_ticks += self.pacer.take_missed();
-            return Duration::ZERO;
+            frame = late;
         }
         let latency = frame.received_at.duration_since(start);
         if !frame.animating {
@@ -677,6 +678,9 @@ impl FrameRun {
             self.over_budget += 1;
         }
         self.samples.push(latency);
+        if missed_deadline {
+            return latency;
+        }
         self.pacer.drain_stale(frame.received_at);
         self.missed_ticks += self.pacer.take_missed();
         self.stale_frames += drain_frames(&self.events);

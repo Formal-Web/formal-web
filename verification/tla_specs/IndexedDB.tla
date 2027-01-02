@@ -1984,8 +1984,21 @@ EventLoopStep ==
        \/ \E tx \in TransactionIds : CleanupATransaction(tx)
     /\ UNCHANGED << parallelState, transactionCount >>
 
+Done ==
+    /\ parallelQueue = <<>>
+    /\ \A env \in Environments :
+          taskQueues[env] = <<>> /\ dispatchingTasks[env] = Idle
+    /\ \A p \in PromiseIds :
+          promises[p].state \in {"none", "fulfilled", "rejected"}
+    /\ \A tx \in TransactionIds :
+          /\ ~transactions[tx].used \/ IsFinished(tx)
+          /\ idbTransactions[tx].state \in {"none", "finished"}
+    /\ \A open \in OpenRequestIds :
+          ~openRequests[open].used \/ openRequests[open].step = "done"
+    /\ UNCHANGED vars
+
 Next ==
-    /\ ScriptStep \/ ParallelStep \/ EventLoopStep
+    /\ (ScriptStep \/ ParallelStep \/ EventLoopStep \/ Done)
     /\ UNCHANGED storageKeyOf
 
 FairParallelStep(action) ==
@@ -2056,6 +2069,7 @@ LivenessNext ==
               \/ FairEventLoopTask(ReturnFromHandler(env))
        \/ \E tx \in TransactionIds :
               CleanupATransaction(tx) /\ UNCHANGED storageKeyOf
+       \/ Done
     /\ UNCHANGED storageKeyOf
 
 LivenessSpec == Init /\ [][LivenessNext]_vars /\ Fairness

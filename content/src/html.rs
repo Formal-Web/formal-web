@@ -39,6 +39,7 @@ pub(crate) mod images_processing_model;
 mod location;
 pub(crate) mod message_event;
 pub(crate) mod messageport;
+pub(crate) mod module_script;
 mod navigator;
 pub(crate) use navigator::Navigator;
 pub(crate) mod page_transition_event;
@@ -64,7 +65,10 @@ pub use canvas::CanvasRenderingContext2D;
 pub use canvas::HTMLCanvasElement;
 pub use canvas::OffscreenCanvas;
 pub use canvas::OffscreenCanvasRenderingContext2D;
-pub(crate) use canvas::{OffscreenCanvasContextMode, RenderingContext2D};
+pub(crate) use canvas::{
+    CanvasContext, OffscreenCanvasContext, OffscreenCanvasContextMode, RenderingContext2D,
+    canvas_dimensions_from_element,
+};
 pub(crate) use dom_string_list::DOMStringList;
 pub use environment_settings_object::EnvironmentSettingsObject;
 pub use global_scope::GlobalScope;

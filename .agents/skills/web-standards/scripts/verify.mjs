@@ -5,11 +5,11 @@ import { getDoc } from "./cache.mjs";
 import { findParentSectionEl, findRenderableContainer } from "./render.mjs";
 
 const DOC_ANCHOR_PATTERN = /^\s*\/\/\/\s*<((?:https?):\/\/[^>\s]+)>/;
-const STEP_PATTERN = /^\s*\/\/\s*Step\s+([0-9]+(?:\.[0-9]+)*):\s*(.*)$/;
+const STEP_PATTERN = /^\s*\/\/\s*Step\s+([0-9]+(?:\.[0-9]+)*)(?:\s*\(([^)]+)\))?:\s*(.*)$/;
 // A step comment quoting a step of another algorithm names that algorithm
 // with its anchor URL: `// Step 3 of <https://…#anchor>: …`.
 const FOREIGN_STEP_PATTERN =
-  /^\s*\/\/\s*Step\s+([0-9]+(?:\.[0-9]+)*)\s+of\s+<((?:https?):\/\/[^>\s]+)>:\s*(.*)$/;
+  /^\s*\/\/\s*Step\s+([0-9]+(?:\.[0-9]+)*)(?:\s*\(([^)]+)\))?\s+of\s+<((?:https?):\/\/[^>\s]+)>:\s*(.*)$/;
 const COMMENT_PATTERN = /^\s*\/\/\s?(.*)$/;
 const DECLARATION_PATTERN =
   /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(fn|struct|enum|trait|impl|union|type|const|static)\b/;
@@ -21,7 +21,8 @@ const FIELD_PATTERN = /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\
 // or an attribute described by what it must return.
 const PROSE_BEHAVIOR_PATTERN =
   /(?:getter|setter|method) steps are|\bmust return\b|\bmust reflect\b|\bon getting\b|\bon setting\b|\bwhen invoked\b|^to\s/i;
-const STEP_COMMENT_PATTERN = /^Step\s+[0-9]+(?:\.[0-9]+)*(?:\s+of\s+<[^>]+>)?:/;
+const STEP_COMMENT_PATTERN =
+  /^Step\s+[0-9]+(?:\.[0-9]+)*(?:\s*\([^)]+\))?(?:\s+of\s+<[^>]+>)?:/;
 
 const SKIP_DIRECTORIES = new Set([
   "target",
@@ -432,12 +433,13 @@ function parseAnchors(file, source) {
 
     const foreignStepMatch = FOREIGN_STEP_PATTERN.exec(line);
     if (foreignStepMatch) {
-      const collected = collectStepText(lines, index, foreignStepMatch[3]);
+      const collected = collectStepText(lines, index, foreignStepMatch[4]);
       foreignSteps.push({
         file,
         line: index + 1,
-        url: foreignStepMatch[2],
+        url: foreignStepMatch[3],
         number: foreignStepMatch[1],
+        timeline: normalizeTimeline(foreignStepMatch[2]),
         text: collected.text,
       });
       index = collected.lastIndex;
@@ -446,10 +448,11 @@ function parseAnchors(file, source) {
 
     const stepMatch = STEP_PATTERN.exec(line);
     if (stepMatch && currentRecord) {
-      const collected = collectStepText(lines, index, stepMatch[2]);
+      const collected = collectStepText(lines, index, stepMatch[3]);
       currentRecord.steps.push({
         line: index + 1,
         number: stepMatch[1],
+        timeline: normalizeTimeline(stepMatch[2]),
         text: collected.text,
       });
       index = collected.lastIndex;
@@ -650,16 +653,28 @@ function stepTextMatches(comment, renderedStep) {
   return firstWords(quoted, 6) === firstWords(renderedStep, 6);
 }
 
-function addStepText(map, number, text) {
-  const variants = map.get(number);
-  if (variants === undefined) {
-    map.set(number, [text]);
-  } else if (!variants.includes(text)) {
-    variants.push(text);
+/** Normalize a timeline label ("device", "Device timeline") to "device timeline". */
+function normalizeTimeline(value) {
+  if (!value) return null;
+  const timeline = value.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!timeline) return null;
+  return timeline.endsWith(" timeline") ? timeline : `${timeline} timeline`;
+}
+
+function addStepText(map, number, text, timeline) {
+  const keys = [number];
+  if (timeline) keys.push(`${timeline}|${number}`);
+  for (const key of keys) {
+    const variants = map.get(key);
+    if (variants === undefined) {
+      map.set(key, [text]);
+    } else if (!variants.includes(text)) {
+      variants.push(text);
+    }
   }
 }
 
-function collectAlgorithmSteps($, $orderedList, parentNumber, map) {
+function collectAlgorithmSteps($, $orderedList, parentNumber, map, timeline = null) {
   $orderedList.children("li").each((index, listItem) => {
     const $listItem = $(listItem);
     const fullNumber = parentNumber
@@ -670,7 +685,7 @@ function collectAlgorithmSteps($, $orderedList, parentNumber, map) {
     $clone.find("ol").remove();
     $clone.find("dl").remove();
     $clone.find("div.dfn-panel").remove();
-    addStepText(map, fullNumber, $clone.text().trim());
+    addStepText(map, fullNumber, $clone.text().trim(), timeline);
 
     // Some generated specs (bikeshed) keep nested numbering as literal text
     // in separate paragraphs of the same list item, e.g. "2.1 Run ...".
@@ -678,7 +693,7 @@ function collectAlgorithmSteps($, $orderedList, parentNumber, map) {
       const paragraphText = $(paragraph).text().trim();
       const embedded = /^(\d+(?:\.\d+)+)\.?\s+([\s\S]*)$/.exec(paragraphText);
       if (embedded) {
-        addStepText(map, embedded[1], embedded[2]);
+        addStepText(map, embedded[1], embedded[2], timeline);
       }
     });
 
@@ -686,7 +701,14 @@ function collectAlgorithmSteps($, $orderedList, parentNumber, map) {
       .find("ol")
       .filter((_, nested) => $(nested).parent().closest("ol").is($orderedList));
     if ($nestedList.length) {
-      collectAlgorithmSteps($, $nestedList, fullNumber, map);
+      // A nested <div data-timeline> block switches the timeline of its
+      // steps while keeping their full dotted number (WebGPU's "Issue the
+      // following steps on contentTimeline" branches).
+      const $nestedTimeline = $nestedList.closest("div[data-timeline]");
+      const nestedTimeline = $nestedTimeline.length
+        ? normalizeTimeline($nestedTimeline.attr("data-timeline"))
+        : timeline;
+      collectAlgorithmSteps($, $nestedList, fullNumber, map, nestedTimeline);
     }
   });
 }
@@ -697,9 +719,25 @@ function collectFromAlgorithmContainer($, $algorithm, map) {
     collectAlgorithmSteps($, $algorithm, "", map);
     return;
   }
+  // WebGPU splits an algorithm's steps across timeline blocks, each with its
+  // own <ol> whose numbering restarts at 1.  Key those steps by their
+  // timeline so a `// Step N (Device timeline):` comment checks the right
+  // list, and keep the plain key for unqualified comments.
+  const $timelineBlocks = $algorithm.children("div[data-timeline]");
+  if ($timelineBlocks.length) {
+    $timelineBlocks.each((_index, block) => {
+      const $block = $(block);
+      const timeline = normalizeTimeline($block.attr("data-timeline"));
+      $block.children("ol").each((_listIndex, list) => {
+        collectAlgorithmSteps($, $(list), "", map, timeline);
+      });
+    });
+    return;
+  }
+  const ownTimeline = normalizeTimeline($algorithm.attr("data-timeline"));
   const $orderedList = $algorithm.children("ol").first();
   if ($orderedList.length) {
-    collectAlgorithmSteps($, $orderedList, "", map);
+    collectAlgorithmSteps($, $orderedList, "", map, ownTimeline);
   }
 }
 
@@ -781,6 +819,21 @@ function collectStepsForAnchor($, anchor) {
     return map;
   }
 
+  // Bikeshed definition-list layout (WebGPU): the method's <dfn> sits in the
+  // <dt> and its algorithm container in the sibling <dd>.
+  const $definitionItem = $element.closest("dt, dd");
+  if ($definitionItem.length) {
+    const $definition =
+      ($definitionItem.prop("tagName") || "").toLowerCase() === "dt"
+        ? $definitionItem.next("dd")
+        : $definitionItem;
+    const $algorithm = $definition.find("div[data-algorithm]").first();
+    if ($algorithm.length) {
+      collectFromAlgorithmContainer($, $algorithm, map);
+      return map;
+    }
+  }
+
   // A dfn defined in prose (an IDL attribute or method, a concept): its
   // steps are the list inside the same definition item, or the list that
   // follows the paragraph defining it.  Never fall back to the whole section:
@@ -856,6 +909,12 @@ function proseDefinitionForRecord($, record) {
 function definitionBlockFor($, $element) {
   const $item = $element.closest("dd, dt");
   let $block = $item.length ? $item : $element.closest("p");
+  if (!$block.length) {
+    // A prose algorithm can sit directly in its algorithm container with no
+    // wrapping <p> (WebGPU's "To listen for timeline event ...").
+    const $algorithm = $element.closest("div[data-algorithm]");
+    if ($algorithm.length) $block = $algorithm;
+  }
   if (!$block.length) return null;
   if (($block.prop("tagName") || "").toLowerCase() === "dt") {
     const $definition = $block.next("dd");
@@ -1000,9 +1059,14 @@ function compareStep($, anchor, step) {
   // An anchor defined in prose (an IDL attribute or method, a concept) has
   // no numbered algorithm, so only the anchor itself is checked.
   if (stepMap.size === 0) return null;
-  const variants = stepMap.get(step.number);
+  const timeline = normalizeTimeline(step.timeline);
+  const variants = stepMap.get(timeline ? `${timeline}|${step.number}` : step.number);
   if (variants === undefined) {
-    return { message: `step ${step.number} not found in the spec algorithm` };
+    return {
+      message: timeline
+        ? `step ${step.number} not found in the ${timeline} steps`
+        : `step ${step.number} not found in the spec algorithm`,
+    };
   }
   if (!variants.some((rendered) => stepTextMatches(step.text, rendered))) {
     return {

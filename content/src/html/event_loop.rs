@@ -12,6 +12,7 @@ use ipc_messages::content::{
 };
 use ipc_messages::indexeddb::IdbTask;
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
+use ipc_messages::webgpu::{ClientId, ContentTimelineSteps, ObjectId};
 use log::error;
 
 use crate::html::spin_the_event_loop::Spin;
@@ -173,6 +174,20 @@ pub(crate) enum Task {
     RunFileReader {
         document_id: DocumentId,
         task: FileReaderTask,
+    },
+
+    /// A WebGPU content-timeline task: run the graphics process's content
+    /// timeline steps in the realm that owns the device or content timeline.
+    /// <https://www.w3.org/TR/webgpu/#abstract-opdef-queue-a-global-task-for-gpudevice>
+    RunWebGpuContentTimeline {
+        /// The WebGPU client whose global object runs the steps.
+        client: ClientId,
+        /// The device the task was queued for, when an operation on a
+        /// GPUDevice issued the steps; None for the content timeline captured
+        /// by GPU.requestAdapter or GPUAdapter.requestDevice.
+        device: Option<ObjectId>,
+        /// The content timeline steps the task runs.
+        steps: ContentTimelineSteps,
     },
 }
 

@@ -11,9 +11,11 @@ pub use ipc_messages::origin::Origin;
 use url_crate::Url;
 
 use crate::html::event_loop::EventLoopTaskSources;
+use crate::html::module_script::resolve_a_module_specifier;
 use crate::html::{SandboxingFlagSet, TimerHandler, Window};
 use crate::indexeddb::cleanup_indexed_db_transactions;
 use crate::js::bindings::dom::document::create_document_platform_object;
+use crate::js::bindings::hr_time::install_performance_object;
 use crate::js::build_context::{build_context, build_realm};
 use crate::js::platform_objects::{with_global_scope, with_worker_global_scope};
 use crate::js::{
@@ -119,6 +121,50 @@ fn is_secure_context(origin: &Origin, url: &Url) -> bool {
     }
 }
 
+/// One dynamic `import()` request handed from the engine's
+/// [HostLoadImportedModule](https://html.spec.whatwg.org/#hostloadimportedmodule)
+/// hook to the content task loop.
+///
+/// The engine holds the promise's resolve and reject functions under `id`; the
+/// content loop later resolves it with the module namespace object or rejects
+/// it through
+/// [FinishLoadingImportedModule](https://tc39.es/ecma262/#sec-FinishLoadingImportedModule).
+pub(crate) struct DynamicImportRequest {
+    /// Identifies the pending promise created for the dynamic import call.
+    pub(crate) id: u64,
+    /// The referring script's base URL (or the current settings object's API
+    /// base URL when there is no referring script), used by resolve a module
+    /// specifier.
+    pub(crate) referrer_base_url: String,
+    /// The `moduleRequest.[[Specifier]]` of the HostLoadImportedModule call.
+    pub(crate) specifier: String,
+}
+
+/// Install the HTML host hooks the engine calls for module resolution:
+/// `resolve_module_specifier` runs
+/// [resolve a module specifier](https://html.spec.whatwg.org/#resolve-a-module-specifier)
+/// for static imports, and `import_module_dynamically` captures a dynamic
+/// `import()` HostLoadImportedModule invocation for the content task loop.
+fn install_module_host_hooks(
+    engine: &mut Engine,
+    dynamic_import_requests: Rc<RefCell<Vec<DynamicImportRequest>>>,
+) {
+    let mut hooks = js_engine::HostHooks::empty();
+    hooks.resolve_module_specifier = Some(Rc::new(|referrer_base_url, specifier| {
+        resolve_a_module_specifier(referrer_base_url, specifier)
+    }));
+    hooks.import_module_dynamically = Some(Rc::new(move |id, referrer_base_url, specifier| {
+        dynamic_import_requests
+            .borrow_mut()
+            .push(DynamicImportRequest {
+                id,
+                referrer_base_url: referrer_base_url.to_owned(),
+                specifier: specifier.to_owned(),
+            });
+    }));
+    js_engine::JsEngine::set_host_hooks(engine, hooks);
+}
+
 /// <https://html.spec.whatwg.org/#environment-settings-object>
 pub struct EnvironmentSettingsObject {
     /// <https://html.spec.whatwg.org/#realm-execution-context>
@@ -141,6 +187,10 @@ pub struct EnvironmentSettingsObject {
 
     /// <https://html.spec.whatwg.org/#concept-settings-object-time-origin>
     pub time_origin: Instant,
+
+    /// Dynamic `import()` requests the engine's host hook captured for the
+    /// content task loop.
+    dynamic_import_requests: Rc<RefCell<Vec<DynamicImportRequest>>>,
 }
 
 impl EnvironmentSettingsObject {
@@ -165,6 +215,8 @@ impl EnvironmentSettingsObject {
             Some(parent) => build_realm(parent, Rc::clone(&document), secure_context)?,
             None => build_context(Rc::clone(&document), secure_context)?,
         };
+        let dynamic_import_requests = Rc::new(RefCell::new(Vec::new()));
+        install_module_host_hooks(&mut engine, Rc::clone(&dynamic_import_requests));
 
         // Connect the new realm's GlobalScope to the content process through
         // the EC trait's realm_global_object + with_object_any.
@@ -255,6 +307,13 @@ impl EnvironmentSettingsObject {
                     .unwrap_or_else(|_| "failed to register self property".to_string())
             })?;
 
+        let time_origin = Instant::now();
+        install_performance_object(&mut engine, time_origin).map_err(|error| {
+            engine
+                .to_rust_string(error)
+                .unwrap_or_else(|_| "failed to install performance".to_string())
+        })?;
+
         Ok(Self {
             realm_execution_context: engine,
             document,
@@ -262,7 +321,8 @@ impl EnvironmentSettingsObject {
             active_sandboxing_flag_set,
             creation_url,
             referrer_policy: ReferrerPolicy::NoReferrerWhenDowngrade,
-            time_origin: Instant::now(),
+            time_origin,
+            dynamic_import_requests,
         })
     }
 
@@ -291,6 +351,8 @@ impl EnvironmentSettingsObject {
         let secure_context = is_secure_context(&origin, &creation_url);
         let mut engine =
             build_worker_realm(Rc::clone(&document), name, worker_type, secure_context)?;
+        let dynamic_import_requests = Rc::new(RefCell::new(Vec::new()));
+        install_module_host_hooks(&mut engine, Rc::clone(&dynamic_import_requests));
 
         // Connect the new realm's GlobalScope to the content process through
         // the EC trait's realm_global_object + with_object_any.
@@ -365,6 +427,13 @@ impl EnvironmentSettingsObject {
                 .unwrap_or_else(|_| "failed to set worker origin".to_string())
         })?;
 
+        let time_origin = Instant::now();
+        install_performance_object(&mut engine, time_origin).map_err(|error| {
+            engine
+                .to_rust_string(error)
+                .unwrap_or_else(|_| "failed to install performance".to_string())
+        })?;
+
         Ok((
             Self {
                 realm_execution_context: engine,
@@ -373,7 +442,8 @@ impl EnvironmentSettingsObject {
                 active_sandboxing_flag_set: SandboxingFlagSet::default(),
                 creation_url,
                 referrer_policy: ReferrerPolicy::NoReferrerWhenDowngrade,
-                time_origin: Instant::now(),
+                time_origin,
+                dynamic_import_requests,
             },
             worker_global_scope,
         ))
@@ -382,6 +452,10 @@ impl EnvironmentSettingsObject {
     /// Access the execution context for generic ECMA-262 operations.
     pub fn ec(&mut self) -> &mut dyn ExecutionContext<crate::js::Types> {
         &mut self.realm_execution_context
+    }
+
+    pub(crate) fn take_dynamic_import_requests(&mut self) -> Vec<DynamicImportRequest> {
+        std::mem::take(&mut *self.dynamic_import_requests.borrow_mut())
     }
 
     /// <https://html.spec.whatwg.org/#initialise-the-document-object> — step 6 continuation

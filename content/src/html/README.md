@@ -449,10 +449,6 @@ Known gaps:
   shared-worker, module-worker, and worker tests that additionally need an
   unrelated unexposed feature (Blob, URL, fetch/XHR, canvas, SharedArrayBuffer,
   iframe/session-history navigation, redirects).
-- **The worker realm does not expose `performance`.**  The
-  WindowOrWorkerGlobalScope `performance` member is missing on worker
-  globals, so `self.performance.now` is undefined (`WorkerPerformanceNow.html`
-  is disabled for it).
 - **`terminate()` does not promptly stop delivery of already-queued
   messages.**  Messages queued on the worker's outside port are still
   dispatched after `terminate()` returns, so the timing-sensitive

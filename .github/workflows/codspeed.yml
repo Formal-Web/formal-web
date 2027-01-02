@@ -12,9 +12,8 @@ permissions:
 
 # One job runs every benchmark on the CodSpeed macro runner so walltime
 # comparisons use the same machine over time and the shared helper processes
-# are built once. The action runs the run command once per listed mode with
-# CODSPEED_RUNNER_MODE set: walltime runs the frame and WPT benchmarks, memory
-# runs the frame benchmark under the eBPF memory instrument.
+# are built once. Each benchmark and mode runs through its own CodSpeed action
+# so a failure in one does not hide the others.
 #
 # CI runs the cross-platform path on Linux: Boa (the V8 backend build is
 # limited to aarch64-apple-darwin), CPU readback, GStreamer, software Vulkan
@@ -27,6 +26,10 @@ jobs:
     name: Benchmarks
     runs-on: codspeed-macro-x64-ryzen-9950x-ubuntu-24-04
     timeout-minutes: 90
+    env:
+      # Keep CI benchmark output to errors; local runs can still opt into
+      # more detail with RUST_LOG.
+      RUST_LOG: error
     steps:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain
@@ -65,17 +68,22 @@ jobs:
           sleep 1
       - name: Build walltime benchmarks
         # cargo codspeed build only compiles and stages the benchmark binaries;
-        # the action below runs them.
-        run: cargo codspeed build --locked -m walltime -p webview --bench frame_latency -p wpt_runner --bench wpt_run
+        # the actions below run them.
+        run: cargo codspeed build --locked -m walltime -p benches --bench frame_latency --bench wpt_run
       - name: Build memory benchmark
-        run: cargo codspeed build --locked -m memory -p webview --bench frame_latency
-      - name: Run benchmarks
+        run: cargo codspeed build --locked -m memory -p benches --bench frame_latency
+      - name: Run frame latency benchmark (walltime)
         uses: CodSpeedHQ/action@v5
         with:
-          mode: walltime,memory
-          run: |
-            if [ "$CODSPEED_RUNNER_MODE" = "memory" ]; then
-              cargo codspeed run -m "$CODSPEED_RUNNER_MODE" -p webview --bench frame_latency
-            else
-              cargo codspeed run -m "$CODSPEED_RUNNER_MODE" -p webview --bench frame_latency -p wpt_runner --bench wpt_run
-            fi
+          mode: walltime
+          run: cargo codspeed run -m walltime -p benches --bench frame_latency
+      - name: Run frame latency benchmark (memory)
+        uses: CodSpeedHQ/action@v5
+        with:
+          mode: memory
+          run: cargo codspeed run -m memory -p benches --bench frame_latency
+      - name: Run WPT benchmark (walltime)
+        uses: CodSpeedHQ/action@v5
+        with:
+          mode: walltime
+          run: cargo codspeed run -m walltime -p benches --bench wpt_run

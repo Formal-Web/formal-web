@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 
 use codspeed::walltime_results::WalltimeBenchmark;
 
-mod process_tree_memory;
-
-use process_tree_memory::ProcessTreeMemory;
+use benches::process_tree_memory::ProcessTreeMemory;
 
 const SCOPE: &str = "wpt";
 const BENCHMARK_NAME: &str = "default_selection_per_test";
@@ -202,9 +200,8 @@ fn mib(bytes: u64) -> f64 {
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .expect("wpt_runner crate should live under tests/")
+        .expect("benches crate should live at the repository root")
 }
 
 fn main() {

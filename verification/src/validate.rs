@@ -1953,7 +1953,7 @@ fn parse_tlc_diameter(output: &str) -> Option<usize> {
 }
 
 fn tlc_accepts_full_trace(trace_length: usize, diameter: Option<usize>) -> bool {
-    matches!(diameter, Some(value) if value == trace_length || value == trace_length + 1)
+    diameter == Some(trace_length + 1)
 }
 
 fn extract_last_usize(line: &str) -> Option<usize> {
@@ -2253,5 +2253,18 @@ fn remove_dir_all_if_exists(path: &Path) -> Result<(), String> {
             "failed to remove directory {}: {error}",
             path.display()
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tlc_accepts_full_trace;
+
+    #[test]
+    fn full_trace_requires_one_state_beyond_all_events() {
+        assert!(tlc_accepts_full_trace(3, Some(4)));
+        assert!(!tlc_accepts_full_trace(3, Some(3)));
+        assert!(!tlc_accepts_full_trace(3, Some(2)));
+        assert!(!tlc_accepts_full_trace(3, None));
     }
 }

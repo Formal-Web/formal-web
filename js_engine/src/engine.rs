@@ -411,6 +411,23 @@ pub trait ExecutionContext<T: JsTypes + JsTypesWithRealm>: EcmascriptHost<T> {
     /// <https://tc39.es/ecma262/#sec-enqueuejob>
     fn enqueue_job_with_realm(&mut self, realm: T::Realm, job: RealmJob<T>);
 
+    /// Queue a function on the engine's ECMAScript microtask queue so it
+    /// interleaves in FIFO order with promise reaction jobs.
+    /// <https://html.spec.whatwg.org/#queue-a-microtask>
+    fn enqueue_microtask_function(&mut self, realm: T::Realm, function: T::Function) {
+        let mut pending = Some(function);
+        self.enqueue_job_with_realm(
+            realm,
+            Box::new(move |ec| {
+                if let Some(function) = pending.take() {
+                    let object = T::object_from_function(function);
+                    let undefined = ec.value_undefined();
+                    let _ = ec.call(&object, &undefined, &[]);
+                }
+            }),
+        );
+    }
+
     /// <https://tc39.es/ecma262/#sec-runjobs>
     fn run_jobs(&mut self);
 
@@ -466,6 +483,22 @@ pub trait ExecutionContext<T: JsTypes + JsTypesWithRealm>: EcmascriptHost<T> {
         array_buffer: T::ArrayBuffer,
         key: Option<T::JsValue>,
     ) -> Completion<(), T>;
+
+    /// Whether the backend can attach a detachment key to an ArrayBuffer so
+    /// that script cannot transfer it out of the realm.
+    fn array_buffer_detach_key_supported(&self) -> bool {
+        false
+    }
+
+    /// Set the [[ArrayBufferDetachKey]] of an ArrayBuffer. Backends that do
+    /// not support a detach key leave it undefined.
+    fn set_array_buffer_detach_key(
+        &mut self,
+        _array_buffer: &T::ArrayBuffer,
+        _key: T::JsValue,
+    ) -> Completion<(), T> {
+        Ok(())
+    }
 
     /// <https://tc39.es/ecma262/#sec-getvaluefrombuffer>
     fn get_value_from_buffer(
@@ -1057,6 +1090,42 @@ pub trait JsEngine<T: JsTypes> {
     where
         T: JsTypesWithRealm;
 
+    /// <https://html.spec.whatwg.org/#creating-a-javascript-module-script>
+    fn compile_module(
+        &mut self,
+        key: &str,
+        base_url: &str,
+        source: &str,
+        realm: &T::Realm,
+    ) -> Completion<Vec<String>, T>
+    where
+        T: JsTypesWithRealm;
+
+    /// <https://tc39.es/ecma262/#sec-evaluatemodule>
+    fn evaluate_compiled_module(&mut self, key: &str, realm: &T::Realm) -> Completion<(), T>
+    where
+        T: JsTypesWithRealm;
+
+    /// <https://html.spec.whatwg.org/#finishloadingimportedmodule>
+    fn complete_dynamic_import(
+        &mut self,
+        id: u64,
+        module_key: &str,
+        realm: &T::Realm,
+    ) -> Completion<(), T>
+    where
+        T: JsTypesWithRealm;
+
+    /// <https://html.spec.whatwg.org/#finishloadingimportedmodule>
+    fn reject_dynamic_import(
+        &mut self,
+        id: u64,
+        message: &str,
+        realm: &T::Realm,
+    ) -> Completion<(), T>
+    where
+        T: JsTypesWithRealm;
+
     // ────────────────────────────────────────────────────────────────────────
     // §25.1 ArrayBuffer Abstract Operations — creation
     // ────────────────────────────────────────────────────────────────────────
@@ -1075,6 +1144,20 @@ pub trait JsEngine<T: JsTypes> {
         array_buffer: T::ArrayBuffer,
         key: Option<T::JsValue>,
     ) -> Completion<(), T>;
+
+    /// Whether the backend can attach a detachment key to an ArrayBuffer.
+    fn array_buffer_detach_key_supported(&self) -> bool {
+        false
+    }
+
+    /// Set the [[ArrayBufferDetachKey]] of an ArrayBuffer.
+    fn set_array_buffer_detach_key(
+        &mut self,
+        _array_buffer: &T::ArrayBuffer,
+        _key: T::JsValue,
+    ) -> Completion<(), T> {
+        Ok(())
+    }
 
     /// <https://tc39.es/ecma262/#sec-clonearraybuffer>
     fn clone_array_buffer(
@@ -1117,6 +1200,8 @@ pub type PromiseRejectionTrackerHook<T> =
 pub type EnqueuePromiseJobHook<T> =
     Rc<dyn Fn(Box<dyn FnOnce()>, Option<<T as JsTypesWithRealm>::Realm>)>;
 pub type LoadImportedModuleHook<T> = Rc<dyn Fn(ModuleRequest<T>, PromiseCapability<T>)>;
+pub type ResolveModuleSpecifierHook = Rc<dyn Fn(&str, &str) -> Option<String>>;
+pub type ImportModuleDynamicallyHook = Rc<dyn Fn(u64, &str, &str)>;
 
 /// <https://html.spec.whatwg.org/#javascript-specification-host-hooks>
 pub struct HostHooks<T: JsTypesWithRealm> {
@@ -1131,6 +1216,15 @@ pub struct HostHooks<T: JsTypesWithRealm> {
 
     /// <https://html.spec.whatwg.org/#hostloadimportedmodule>
     pub load_imported_module: Option<LoadImportedModuleHook<T>>,
+
+    /// Callback that runs resolve a module specifier for a static import's
+    /// referrer and specifier, called from HostLoadImportedModule step 8.
+    pub resolve_module_specifier: Option<ResolveModuleSpecifierHook>,
+
+    /// Callback that queues a HostLoadImportedModule invocation for a dynamic
+    /// `import()` call (loadState undefined) and completes it later through
+    /// FinishLoadingImportedModule.
+    pub import_module_dynamically: Option<ImportModuleDynamicallyHook>,
 }
 
 impl<T: JsTypesWithRealm> HostHooks<T> {
@@ -1140,6 +1234,8 @@ impl<T: JsTypesWithRealm> HostHooks<T> {
             promise_rejection_tracker: None,
             enqueue_promise_job: None,
             load_imported_module: None,
+            resolve_module_specifier: None,
+            import_module_dynamically: None,
         }
     }
 }

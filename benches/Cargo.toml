@@ -1,0 +1,29 @@
+[package]
+name = "benches"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(codspeed)'] }
+
+[dependencies]
+webview = { path = "../webview" }
+log = "0.4"
+
+[dev-dependencies]
+codspeed = "6.1"
+criterion = { package = "codspeed-criterion-compat", version = "6.1" }
+env_logger = "0.11"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-foundation = "0.3"
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVDisplayLink", "CVReturn", "objc2"] }
+
+[[bench]]
+name = "frame_latency"
+harness = false
+
+[[bench]]
+name = "wpt_run"
+harness = false

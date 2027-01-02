@@ -13,6 +13,7 @@ use ipc_messages::content::{
 };
 use ipc_messages::indexeddb::IndexedDbRequest;
 use ipc_messages::network::{Request as NetworkRequest, ResponseRecipient};
+use ipc_messages::webgpu::WebGpuReply;
 use log::error;
 use url_crate::Url;
 use uuid::Uuid;
@@ -234,6 +235,8 @@ pub(crate) struct DedicatedWorkerAgentState {
     /// The worker's own command channel to the net process; the net process
     /// sends the script fetch completion commands here.
     pub(crate) net_command_sender: IpcSender<Command>,
+    /// The worker event loop's WebGPU reply channel receiver.
+    pub(crate) webgpu_reply_rx: crossbeam_channel::Receiver<ipc::IpcIncoming<WebGpuReply>>,
     /// The id of the worker's in-flight script fetch, matched against
     /// CompleteDocumentFetch/FailDocumentFetch on its net channel.
     pub(crate) pending_script_fetch: Option<DocumentFetchId>,
@@ -343,6 +346,11 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
     let (net_command_sender, net_command_receiver) = ipc::channel::<Command>()
         .map_err(|error| format!("worker {worker_id}: failed to create net channel: {error}"))?;
     let net_command_rx = ipc::crossbeam_proxy(net_command_receiver);
+    let (webgpu_reply_sender, webgpu_reply_receiver) =
+        ipc::channel::<WebGpuReply>().map_err(|error| {
+            format!("worker {worker_id}: failed to create WebGPU reply channel: {error}")
+        })?;
+    let webgpu_reply_rx = ipc::crossbeam_proxy(webgpu_reply_receiver);
     let indexed_db_document_id = DocumentId::new();
 
     // The worker realm's global scope gets its own event loop id (this
@@ -396,6 +404,10 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
                 .global_scope
                 .set_graphics_sender(graphics_sender);
         }
+        dedicated_scope
+            .worker_global_scope
+            .global_scope
+            .set_webgpu_reply_sender(webgpu_reply_sender.clone());
         dedicated_scope.set_inside_port(config.owner_inbox.clone());
         Ok(())
     })
@@ -413,6 +425,7 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
         network_partition_event_loop_id: config.network_partition_event_loop_id,
         network_extension_sender: config.network_extension_sender,
         net_command_sender,
+        webgpu_reply_rx,
         pending_script_fetch: None,
         epoch_anchor: config.epoch_anchor,
         epoch_anchor_wall_ms: config.epoch_anchor_wall_ms,
@@ -431,6 +444,16 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
     // Step 12.18: "Event loop: Run the responsible event loop specified by
     // inside settings until it is destroyed."
     let loop_result = run_worker_event_loop(&mut state, &net_command_rx, &ua_command_rx);
+    if let Err(error) = crate::webgpu::release_client(state.settings.ec()) {
+        error!(
+            "failed to release WebGPU client for exiting worker: {}",
+            state
+                .settings
+                .ec()
+                .to_rust_string(error)
+                .unwrap_or_default()
+        );
+    }
     if let Err(error) = state
         .network_extension_sender
         .send(NetworkRequest::IndexedDb(
@@ -496,6 +519,33 @@ pub(crate) fn run_a_worker(config: DedicatedWorkerAgentConfig) -> Result<(), Str
 }
 
 impl DedicatedWorkerAgentState {
+    fn queue_webgpu_reply(&mut self, reply: WebGpuReply) -> Result<(), String> {
+        let ec = self.settings.ec();
+        match reply {
+            WebGpuReply::GlobalTaskForDevice { device, steps, .. } => {
+                crate::webgpu::queue_a_global_task_for_gpudevice(ec, device, steps).map_err(
+                    |error| {
+                        format!(
+                            "worker {} failed to queue WebGPU global task for device {}: {}",
+                            self.worker_id,
+                            device.0,
+                            ec.to_rust_string(error).unwrap_or_default()
+                        )
+                    },
+                )
+            }
+            WebGpuReply::ContentTimeline { client, steps } => {
+                crate::webgpu::queue_content_timeline_steps(ec, client, steps).map_err(|error| {
+                    format!(
+                        "worker {} failed to queue WebGPU content timeline steps: {}",
+                        self.worker_id,
+                        ec.to_rust_string(error).unwrap_or_default()
+                    )
+                })
+            }
+        }
+    }
+
     /// Whether the worker's closing flag is set (close-a-worker, terminate-a
     /// -worker step 1): the event loop exits once it is.
     fn closing_flag(&mut self) -> bool {
@@ -951,6 +1001,18 @@ impl DedicatedWorkerAgentState {
                     )
                 })
             }
+            Task::RunWebGpuContentTimeline { steps, .. } => {
+                if self.closing_flag() {
+                    return Ok(());
+                }
+                let ec = self.settings.ec();
+                crate::webgpu::run_content_timeline_steps(ec, steps).map_err(|error| {
+                    format!(
+                        "WebGPU content timeline steps failed: {}",
+                        ec.to_rust_string(error).unwrap_or_default()
+                    )
+                })
+            }
 
             _ => Err(format!(
                 "worker {} event loop received a document task",
@@ -963,7 +1025,23 @@ impl DedicatedWorkerAgentState {
         // Note: `run_window_timer` performs its own checkpoint, so timer
         // tasks checkpoint twice; the extra checkpoint after an empty
         // microtask queue is a no-op.
-        self.settings.perform_a_microtask_checkpoint()
+        self.settings.perform_a_microtask_checkpoint()?;
+        let ec = self.settings.ec();
+        if let Err(error) = crate::webgpu::canvas::present_worker_canvases(ec) {
+            error!(
+                "worker {} WebGPU present failed: {}",
+                self.worker_id,
+                ec.to_rust_string(error).unwrap_or_default()
+            );
+        }
+        if let Err(error) = crate::webgpu::drain_collected(ec) {
+            error!(
+                "worker {} WebGPU collected object drain failed: {}",
+                self.worker_id,
+                ec.to_rust_string(error).unwrap_or_default()
+            );
+        }
+        Ok(())
     }
 
     /// The message task of one message the owner posted to this worker: run
@@ -1325,6 +1403,7 @@ fn run_worker_event_loop(
         // worker inbox (the events of its nested workers).
         let owner_to_worker = state.owner_to_worker.clone();
         let inbox = state.inbox.clone();
+        let webgpu_reply_rx = state.webgpu_reply_rx.clone();
 
         let mut select = crossbeam_channel::Select::new();
         let task_arm = select.recv(&task_queue);
@@ -1333,6 +1412,7 @@ fn run_worker_event_loop(
         let timer_arm = select.recv(&timer_expiry);
         let owner_arm = select.recv(&owner_to_worker);
         let inbox_arm = select.recv(&inbox);
+        let webgpu_arm = select.recv(&webgpu_reply_rx);
 
         let operation = select.select();
         let arm = operation.index();
@@ -1368,6 +1448,12 @@ fn run_worker_event_loop(
                 && let Err(error) = state.handle_inbox_event(event)
             {
                 error!("worker {} inbox event error: {error}", state.worker_id);
+            }
+        } else if arm == webgpu_arm {
+            if let Ok(incoming) = operation.recv(&webgpu_reply_rx)
+                && let Err(error) = state.queue_webgpu_reply(incoming.payload)
+            {
+                error!("worker {} WebGPU reply error: {error}", state.worker_id);
             }
         } else if arm == timer_arm && operation.recv(&timer_expiry).is_ok() {
             state.run_steps_after_a_timeout();

@@ -377,6 +377,19 @@ name = "bek-sys"
 version = "0.1.0"
 
 [[package]]
+name = "benches"
+version = "0.1.0"
+dependencies = [
+ "codspeed",
+ "codspeed-criterion-compat",
+ "env_logger",
+ "log",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "webview",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -422,6 +435,9 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "blitz-dom"
@@ -1126,6 +1142,7 @@ dependencies = [
  "uuid",
  "verification",
  "wasmtime",
+ "wgpu-types",
  "xml5ever",
 ]
 
@@ -2491,6 +2508,8 @@ dependencies = [
  "vello",
  "verification",
  "wgpu",
+ "wgpu-naga-bridge",
+ "wgpu-types",
  "wgpu_context",
 ]
 
@@ -3146,6 +3165,7 @@ dependencies = [
  "url",
  "uuid",
  "verification",
+ "wgpu-types",
 ]
 
 [[package]]
@@ -3696,6 +3716,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
  "rustc-hash 1.1.0",
+ "serde",
  "thiserror 2.0.21",
 ]
 
@@ -7472,15 +7493,10 @@ name = "webview"
 version = "0.1.0"
 dependencies = [
  "blitz-traits",
- "codspeed",
- "codspeed-criterion-compat",
- "env_logger",
  "ipc-channel",
  "ipc_messages",
  "keyboard-types",
  "log",
- "objc2-core-foundation",
- "objc2-core-video",
  "postcard",
  "serde",
  "serde_json",
@@ -7663,6 +7679,7 @@ dependencies = [
  "log",
  "naga-types",
  "raw-window-handle",
+ "serde",
  "static_assertions",
  "web-sys",
 ]
@@ -8228,7 +8245,6 @@ name = "wpt_runner"
 version = "0.1.0"
 dependencies = [
  "clap",
- "codspeed",
  "env_logger",
  "libc",
  "log",

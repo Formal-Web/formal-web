@@ -775,10 +775,7 @@ impl WindowedApp {
                 // texture. `write_texture` copies the shared-memory bytes
                 // into a staging buffer synchronously; no allocation or
                 // Vello re-registration is involved.
-                let LayerSurface::CpuUpload { texture, .. } = &surface else {
-                    error!("[render-pipe] Embedder CPU frame for non-CPU surface layer");
-                    return Some(surface);
-                };
+                let texture = surface.texture();
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture,

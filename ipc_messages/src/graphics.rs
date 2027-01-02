@@ -158,6 +158,9 @@ pub enum GraphicsCommand {
     /// Notify the compositor that a top-level navigation finalized.
     /// Resets the compositor so the next PaintFrame replaces the old root scene.
     NavigationFinalized { webview_id: WebviewId },
+    /// A WebGPU message for the graphics process's WebGPU thread. The
+    /// command's byte payloads, when any, travel in the IPC shared-memory map.
+    WebGpu(crate::webgpu::WebGpuCommand),
     /// Shut down the graphics process.
     Shutdown,
 }

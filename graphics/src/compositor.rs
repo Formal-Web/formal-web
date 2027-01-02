@@ -6,7 +6,8 @@ use anyrender::{PaintScene, Scene as RenderScene};
 use ipc::IpcSharedRegion;
 use ipc_messages::content::{
     CanvasId, EmbedBackgroundPolicy, EmbedSite, FontTransportReceiver, FrameCompositionMetadata,
-    FrameId, IframeEmbedSite, ImageIdentifier, ImagePaintId, PaintFrame, RecordedScene,
+    FrameId, IframeEmbedSite, ImageIdentifier, ImagePaintId, PaintCanvasPresentation, PaintFrame,
+    RecordedScene,
 };
 use ipc_messages::graphics::{
     CompositingLayerId, CompositionKind, FrameHitInfo, LayerTopology, SurfacePayload,
@@ -251,17 +252,37 @@ pub struct CompositorVideoFrame {
     pub dirty: bool,
 }
 
-/// The committed scene of an offscreen canvas: the owning worker draws into
-/// an anyrender scene and commits it; the compositor turns it into a canvas
-/// layer on the owner document's next composition. A canvas always has a
-/// backing store (initially blank), so — unlike a video — it never gates
-/// composition; a fresh commit re-notes a composition change instead.
+/// The content of a canvas layer: a 2D recorded scene, a captured CPU
+/// presentation, or a macOS shared presentation surface.
+#[derive(Clone)]
+pub enum CanvasFrameContent {
+    /// A recorded 2D canvas scene.
+    Scene(RecordedScene),
+    /// A captured CPU presentation of the canvas.
+    Pixels {
+        /// The presented width in pixels.
+        width: u32,
+        /// The presented height in pixels.
+        height: u32,
+        /// The presented pixel bytes.
+        bytes: std::sync::Arc<[u8]>,
+    },
+    /// A macOS shared presentation surface.
+    #[cfg(target_os = "macos")]
+    DirectSurface(SurfacePayload),
+}
+
+/// The committed content of an offscreen or WebGPU canvas: the owning worker
+/// or WebGPU backend draws into it; the compositor turns it into a canvas
+/// layer on the owner document's next composition.
 #[derive(Clone)]
 pub struct CompositorCanvasFrame {
     pub canvas_id: CanvasId,
     pub width: u32,
     pub height: u32,
-    pub scene: RecordedScene,
+    pub content: CanvasFrameContent,
+    /// The WebGPU presentation number this frame satisfies, if any.
+    pub presentation: Option<u64>,
     /// Set when a fresh commit arrived; cleared once the canvas's layer has
     /// been re-rendered. Mirrors CachedFrame::dirty.
     pub dirty: bool,
@@ -336,6 +357,11 @@ pub struct Compositor {
     /// since one will never arrive. Populated from UnregisterWebview for
     /// child navigables.
     removed_child_frames: HashSet<FrameId>,
+    /// Canvas presentations the current render cycle waits for.
+    expected_presentations: HashSet<(CanvasId, u64)>,
+    /// Canvas presentations that have arrived (or failed) and are waiting for
+    /// the composition that consumes them.
+    arrived_presentations: HashSet<(CanvasId, u64)>,
 }
 
 impl Compositor {
@@ -362,6 +388,8 @@ impl Compositor {
         self.clear_image_layers();
         self.presented_layers.clear();
         self.composing_presented_layers.clear();
+        self.expected_presentations.clear();
+        self.arrived_presentations.clear();
         // Canvas frames are NOT cleared here: a canvas is registered and its
         // first scene committed by the incoming document's script, which runs
         // before the navigation is finalized.  A stale canvas frame is keyed
@@ -421,6 +449,34 @@ impl Compositor {
 
     pub fn remove_canvas_frame(&mut self, canvas_id: CanvasId) {
         self.canvas_frames.remove(&canvas_id);
+    }
+
+    pub fn note_expected_presentations(&mut self, presentations: &[PaintCanvasPresentation]) {
+        for presentation in presentations {
+            self.expected_presentations
+                .insert((presentation.canvas_id, presentation.presentation));
+        }
+    }
+
+    pub fn note_presentation_arrived(&mut self, canvas_id: CanvasId, presentation: u64) {
+        self.arrived_presentations.insert((canvas_id, presentation));
+    }
+
+    pub fn has_pending_presentations(&self) -> bool {
+        !self.expected_presentations.is_empty()
+    }
+
+    pub fn abandon_expected_presentations(&mut self) {
+        self.expected_presentations.clear();
+        self.arrived_presentations.clear();
+    }
+
+    fn finish_expected_presentations(&mut self) {
+        let expected = self.expected_presentations.clone();
+        for presentation in expected {
+            self.expected_presentations.remove(&presentation);
+            self.arrived_presentations.remove(&presentation);
+        }
     }
 
     /// The number of stored offscreen canvas frames, for the retained-surface
@@ -809,6 +865,11 @@ impl Compositor {
                 }
             }
         }
+        for presentation in &self.expected_presentations {
+            if !self.arrived_presentations.contains(presentation) {
+                return false;
+            }
+        }
         true
     }
 
@@ -885,6 +946,7 @@ impl Compositor {
         self.resolved_tree_dirty = false;
 
         let frame_hit_info = self.build_frame_hit_info(webview_id);
+        self.finish_expected_presentations();
 
         Some(ComposedScene {
             webview_id,
@@ -1351,10 +1413,35 @@ impl Compositor {
                     // `canvas_transform` (scaled to the clip rect).
                     let layer_id = CompositingLayerId::Canvas(canvas_site.canvas_id);
                     let present = canvas_frame.dirty || self.re_enters_composition(layer_id);
-                    let render = if present {
-                        Some(canvas_frame.scene.clone().into_scene(&self.font_receiver))
+                    let (render, direct_surface) = if present {
+                        match &canvas_frame.content {
+                            CanvasFrameContent::Scene(scene) => {
+                                (Some(scene.clone().into_scene(&self.font_receiver)), None)
+                            }
+                            CanvasFrameContent::Pixels {
+                                width,
+                                height,
+                                bytes,
+                            } => {
+                                let image_data = ImageData {
+                                    data: peniko::Blob::from(bytes.to_vec()),
+                                    format: ImageFormat::Rgba8,
+                                    alpha_type: ImageAlphaType::AlphaPremultiplied,
+                                    width: *width,
+                                    height: *height,
+                                };
+                                let mut canvas_scene = RenderScene::new();
+                                canvas_scene
+                                    .draw_image(ImageBrushRef::from(&image_data), Affine::IDENTITY);
+                                (Some(canvas_scene), None)
+                            }
+                            #[cfg(target_os = "macos")]
+                            CanvasFrameContent::DirectSurface(surface) => {
+                                (None, Some(surface.clone()))
+                            }
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
 
                     layers.push(LayerUpdate {
@@ -1373,7 +1460,7 @@ impl Compositor {
                         width: canvas_frame.width,
                         height: canvas_frame.height,
                         render,
-                        direct_surface: None,
+                        direct_surface,
                     });
                     presented_layers.insert(layer_id);
                 }

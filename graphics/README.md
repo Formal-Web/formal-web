@@ -384,7 +384,128 @@ bounded by the fonts a webview draws, not by the documents that painted.
 A counter that ratchets up across navigations and never returns is retained; a
 counter that falls back to the same floor after each navigation is not.
 
+## WebGPU backend
+
+WebGPU device-timeline futures (`requestAdapter`, `requestDevice`,
+`getCompilationInfo`) must not block the WebGPU thread: submit the future to
+`FuturePool` in `src/webgpu/mod.rs` and deliver its completion as a
+`BackendEvent`; the WebGPU thread then updates the content timeline's object
+table and queues the content timeline steps. The continuation remains on the
+Device timeline; it is not a Queue timeline step. Each device-timeline handler
+and asynchronous continuation method carries its WebGPU spec anchor and the
+steps of the algorithm it implements.
+
+Each device-timeline handler validates and calls wgpu before returning:
+`queue.submit` with every command buffer of one script submit, `queue.write_buffer`,
+`queue.write_texture`, `buffer.unmap`, `map_async`, and
+`on_submitted_work_done`. Canvas presentation submits its own command buffer
+the same way. A handler that registers a map or work-done callback requests a
+poll on the WebGPU poll thread. `BufferResource.current_map` is the whole
+record of a map wait: the map callback issues the success or failure steps only
+while its request is still `current_map`, `lose_device` issues the failure
+steps for every buffer of the device with a `current_map` and clears it, and a
+cancelled map callback reports its aborted failure to content without emitting
+a trace event.
+
+Messages back to content use `WebGpuReply::GlobalTaskForDevice` for every
+operation on a `GPUDevice`: content runs
+<https://www.w3.org/TR/webgpu/#abstract-opdef-queue-a-global-task-for-gpudevice>
+to queue the steps as a global task on the WebGPU task source with the global
+object that was used to create the device. Only `GPU.requestAdapter` and
+`GPUAdapter.requestDevice` replies use `WebGpuReply::ContentTimeline`, because
+their steps run on the content timeline captured at call time, before a device
+exists. A new reply from an operation on a `GPUDevice` names its device so it
+is delivered through `queue_global_task_for_gpudevice`.
+
+The compositor's `formal-web:gpu-poll` thread polls only the shared graphics
+device. WebGPU devices are polled on their own `formal-web:webgpu-poll`
+thread inside `WebGpuRuntime`, so a lazy compute dispatch that holds a WebGPU
+`device.poll(Wait)` cannot delay a compositor frame behind it.
+
+A panic while handling a WebGPU command or backend event loses the client's
+devices and clears its object table, but keeps the client registered so later
+calls still settle their promises. If the WebGPU presentation channel closes,
+the graphics loop disables WebGPU instead of exiting. When a content process
+exits, the user agent sends `ReleaseClientsForEventLoop` so graphics drops the
+exited event loop's WebGPU clients even though the content process could not
+send `ReleaseClient`.
+
+Asynchronous timeline events (`getCompilationInfo`, `onSubmittedWorkDone`)
+register their subsequent steps through `listen_for_timeline_event` in
+`src/webgpu/mod.rs`, keyed by the request id the event completes with. The
+table keeps registration order, so `lose_device` issuing every still pending
+listener with the device-lost outcome preserves the call order of
+`onSubmittedWorkDone` promises; normal completion arrives through
+`BackendEvent::TimelineEvent`.
+An operation that completes synchronously on the WebGPU thread (pipeline
+creation in `createComputePipelineAsync` and `createRenderPipelineAsync`)
+issues its subsequent steps directly without registering a listener.
+
+Resource usage scopes live in `src/webgpu/usage.rs`: bind group layouts keep
+the internal usage of each binding, bind groups carry their `[[usedResources]]`
+scope, and command-buffer, pass and render-bundle replay merge and validate
+those scopes against the compatible usage list rules. Extend
+`binding_entry_usage` when a new binding type maps to an internal usage, and
+record input usages in `render_op_usage_scope` so a new command cannot skip
+scope validation. Each validation emits `UsageScopeEntry` and
+`UsageScopeResult` trace events for the WebGPU model.
+
+Content sends each command-encoder and render-bundle-encoder action as it
+happens and carries raw descriptor observations (such as binding-type counts)
+on the wire; graphics owns the encoder state, runs the device-timeline
+validation steps, and reports validation errors to content through the reply
+channel. Command-buffer validation runs in two stages: `handle_finish` runs
+the finish steps, encodes the recorded operations, and captures every used
+buffer, texture and query set in the command buffer's `resources`;
+`handle_submit` rechecks those resources' state (buffer available, texture and
+query set not destroyed) at submit. Never reject a destroyed or mapped
+resource in `handle_finish`.
+
+When content's JS wrapper for an object is collected it sends `ReleaseObjects`
+with the object id; graphics removes the entry from `client.objects` except for
+`Device` and `Queue`, which stay until `ReleaseClient` or
+`ReleaseClientsForEventLoop`. The removal waits in
+`pending_releases` while an open encoder, unsubmitted command buffer, open
+render-bundle encoder or render bundle still needs the table lookup, then runs
+after the call that finishes the work. Every object kind created through
+`content/src/webgpu` therefore has a release path here; a kind designed to stay
+in the table for its client's lifetime must be listed in `flush_pending_releases`
+so it does not leak.
+
+`createRenderPipeline` checks texture-format required features on the content
+timeline and throws a `TypeError`; `createRenderPipelineAsync` has no
+content-timeline format check, so `build_render_pipeline` checks the same format
+features against `webgpu_features` and returns a validation error that rejects
+the promise with a `GPUPipelineError`.
+
+Script-visible adapter and device features and limits are stored separately
+from the internal wgpu device capabilities (`limits.rs`). The internal device
+may enable shadow features the adapter exposes — `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`,
+`IMMEDIATES`, `EXTERNAL_TEXTURE` — and may request broader internal limits
+(`max_bind_groups`, `max_immediate_size`, `max_buffers_and_acceleration_structures_per_shader_stage`)
+so wgpu does not reject a valid descriptor before the WebGPU check runs. Never
+read `DeviceState.internal_features` or a wgpu device limit in validation; every
+rule uses `webgpu_features` / `webgpu_limits`. Shader modules are parsed,
+normalized (interpolation sampling defaults), and reflected in
+`shader_validation.rs`; pipeline validation uses that reflection for entry
+points, bind group indices and layout slots, immediate slots, workgroup rules,
+fragment outputs, inter-stage interfaces, and storage-texture access.
+
 ## Open risks and questions
+
+- **WebGPU destroyed buffers, textures and query sets keep their wgpu resource until release.**
+  `GPUBuffer.destroy()`, `GPUTexture.destroy()` and `GPUQuerySet.destroy()` mark the
+  object destroyed but do not call the wgpu destroy method: wgpu rejects bind
+  groups and views that reference destroyed resources, while WebGPU keeps them
+  valid to use with the device and reports their state as a submit error. The
+  wgpu allocation is freed when the object is released or its client closes.
+- **`snorm10-10-10-2` is not a `VertexFormat` in the pinned wgpu-types.** The
+  binding maps the spelling onto `unorm10-10-10-2` plus an IPC flag so the
+  WebGPU validation rules run, then rejects every pipeline containing it with
+  a validation error because the backend cannot receive the format. Valid
+  `snorm10-10-10-2` pipelines therefore still fail; the remaining CTS failures
+  are the valid-pipeline cases in
+  `webgpu:api,validation,render_pipeline,vertex_state:*` for that format.
 
 - **The graphics process's physical footprint reached gigabytes during a full
   WPT run.** Activity Monitor reported 2.45 GB / 2.23 GB for the run's

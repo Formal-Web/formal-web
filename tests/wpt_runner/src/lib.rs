@@ -1,3 +1,7 @@
+mod cts;
+
+pub use cts::{CtsArgs, run_cts};
+
 use clap::Args;
 use log::error;
 use serde::{Deserialize, Serialize};

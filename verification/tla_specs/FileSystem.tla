@@ -1213,6 +1213,20 @@ WriteCopyChunkFor(w) ==
     \E env \in Environments, value \in Values :
         WriteCopyChunk(env, w, value)
 
+Done ==
+    /\ \A key \in StorageKeys : fileSystemQueues[key] = <<>> /\ ~activeOperations[key]
+    /\ \A p \in PromiseIds :
+          ~promises[p].created \/ promises[p].state # "pending"
+          \/ ~alive[promises[p].env]
+    /\ \A s \in StreamIds : ~reads[s].active
+    /\ \A env \in Environments :
+          /\ taskQueues[env] = <<>>
+          /\ ~paused[env]
+          /\ ~alive[env] => env \in releasedEnvironments
+    /\ \A w \in WritableIds : ~writables[w].open
+    /\ \A a \in AccessIds : ~accessHandles[a].open
+    /\ UNCHANGED vars
+
 Next ==
     \/ ScriptStep
     \/ \E key \in StorageKeys :
@@ -1223,6 +1237,7 @@ Next ==
     \/ \E env \in Environments :
           \/ RunTask(env) \/ ResumeWorker(env)
           \/ Unload(env) \/ ReleaseEnvironment(env)
+    \/ Done
 
 \* Queued steps, reads, tasks, resumption and release eventually happen. Script is
 \* never forced to make a call or to unload.

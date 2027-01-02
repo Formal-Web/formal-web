@@ -12,7 +12,7 @@ pub(crate) use attribute::AttributeDef;
 pub(crate) use constant::ConstantDef;
 pub(crate) use interface::{
     InterfaceDefinition, RealmExposure, WebIdlInterface, WebIdlNamespace,
-    create_interface_instance, create_interface_instance_with_prototype,
+    create_interface_instance, create_interface_instance_with_prototype, create_interface_value,
     register_interface_spec_in_realm_with_secure_context, register_namespace_spec,
 };
 pub(crate) use operation::OperationDef;

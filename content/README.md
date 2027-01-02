@@ -322,6 +322,12 @@ demo page's "Animate sources".
 
 ## Known issues
 
+- **Module scripts only run from the navigation path.** `execute_parser_scripts`
+  still warns and skips module scripts, import maps and `import.meta` are
+  absent, and the document module map tracks completion and failure
+  document-wide: one failed graph fails every pending module script and dynamic
+  import in the document.
+
 - **A physical click repaints the whole document.** blitz focuses the clicked
   element on pointer-down (`set_focus_to`) and requests a repaint for it, so
   pressing a button re-records the page's scene. Separately, a document that
@@ -380,6 +386,8 @@ after generic utility buckets.
 - `content/src/ui_events` holds the UI Events Standard types (UIEvent, MouseEvent) and their constructors.  Note: `MouseEvent` and `MouseEventInit` are defined by the Pointer Events spec (`https://w3c.github.io/pointerevents/`), not UI Events; only `UIEvent` and its members live in `https://w3c.github.io/uievents/`.
 - `content/src/html` holds parser, document lifecycle, navigation helpers, and HTML global-object [platform objects](https://webidl.spec.whatwg.org/#dfn-platform-object).
 - `content/src/js` holds the content crate's JS integration layer: type aliases pointing to the concrete `js_engine` backend, generic platform-object resolution and downcast helpers, and JavaScript dispatch glue. The `js_engine` trait itself lives in the top-level `js_engine/` crate (see its `README.md`).
+- `content/src/webgpu` holds the WebGPU platform objects and algorithms. Domain objects hold `wgpu_types` values internally (`AdapterInfo`, `Limits`, and the buffer, texture, texture-view, sampler, query-set and texel-copy descriptors); `ipc_messages::webgpu` carries those `wgpu_types` values to graphics and adds only wire-only fields (object/request ids and the command action types with no `wgpu_types` equivalent). `GPUAdapterInfo` is created with the `new adapter info` algorithm and exposes its attributes through the domain getters the bindings call. `getCurrentTexture()` caches the JS wrapper under a per-canvas key and replaces it when the texture expires; caching by object id would retain every per-frame canvas texture and block its backend release.
+- `content/src/hr_time` holds the High Resolution Time `Performance` interface.
 - `content/src/webidl` holds shared Web IDL callback and promise algorithms (implements Web IDL §3 JavaScript binding).
 - `content/src/streams` holds native Streams [platform objects](https://webidl.spec.whatwg.org/#dfn-platform-object) and Streams Standard algorithms.
 - `content/src/filesystem` holds the File System Standard's handle, writable stream, sync access handle and directory iteration script objects and their net IPC.

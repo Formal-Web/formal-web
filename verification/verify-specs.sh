@@ -252,6 +252,16 @@ settle 40
 navigate "verification/filesystem-copy-trace-page.html"
 settle 30
 
+# A page exercising the WebGPU device-timeline constraints: map and
+# submitted-work promises and their call order, a submit error inside an open
+# error scope, work on a compute-only device while another device holds a
+# current canvas texture, submit/writeBuffer/submit read-back order, a device
+# destroyed with work-done promises pending, objects created from invalid
+# objects, resource state changes around finish and submit, queue-operation
+# validation, and error scopes.
+navigate "verification/webgpu-trace-page.html"
+settle 60
+
 webdriver_request DELETE "/session/${SESSION_ID}" >/dev/null
 SESSION_ID=""
 
@@ -282,5 +292,7 @@ done <<< "$spec_results"
 if [[ $any_failed -eq 1 ]]; then
     fail_with_log "one or more specifications failed verification"
 fi
+
+"$ROOT/verification/verify-webgpu-base-specs.sh"
 
 echo "All specifications verified successfully"

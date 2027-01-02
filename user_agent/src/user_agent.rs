@@ -25,6 +25,7 @@ use ipc_messages::network::Request as NetworkRequest;
 use ipc_messages::origin::{Origin, determine_the_origin};
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
 use ipc_messages::sandboxing::SandboxingFlagSet;
+use ipc_messages::webgpu::WebGpuCommand;
 use log::{debug, error, info, trace};
 
 /// The composition deadline the user agent sends to the graphics process with
@@ -3815,6 +3816,15 @@ impl UserAgentWorker {
                 },
             )) {
                 error!("failed to send IndexedDB force-close for exited content process: {error}");
+            }
+            if let Some(graphics_sender) = &self.graphics_extension_sender
+                && let Err(error) = graphics_sender.send(GraphicsCommand::WebGpu(
+                    WebGpuCommand::ReleaseClientsForEventLoop {
+                        event_loop: exited_event_loop_id,
+                    },
+                ))
+            {
+                error!("failed to release WebGPU clients for exited content process: {error}");
             }
         }
         if let Err(error) = self

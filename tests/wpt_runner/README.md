@@ -31,53 +31,42 @@ The WPT runner is also re-executable directly after the initial build:
 target/release/formal-web-wpt dom/nodes/Element-hasAttribute.html
 ```
 
-## CodSpeed benchmark
+## WebGPU CTS runner
 
-`benches/wpt_run.rs` runs the default WPT selection through
-`target/release/formal-web-wpt` once and reports the elapsed time per executed
-test to CodSpeed. Dividing by the executed test count keeps the benchmark's
-baseline comparable when tests are added to the default selection. Build the
-runner, embedder, and helper processes first; the benchmark launches them from
-`target/release`. On Linux use the Boa backend for content and build the
-embedder, because the V8 backend build is limited to aarch64-apple-darwin. It
-fails when the runner exits non-zero, so unexpected WPT results fail the job.
-Passing tests are not printed; a failing run prints the failure lines and
-messages only.
-
-A monitor thread samples the resident set of the benchmark's whole process
-tree every 500 ms, uses the first sample at least 5 seconds in as the settled
-baseline, and publishes the peak RSS and post-settle growth as separate
-CodSpeed benchmarks next to the per-test time. The run fails when post-settle
-RSS growth exceeds 128 MiB or when any process it saw is still alive after the
-runner exits; the WPT runner also kills the browser's process group on
-teardown so helper processes exit with it. The benchmark prints the per-test
-time, its change against the previous local run, and the process-tree memory
-summary. Set `CODSPEED_ENV=1` on a local run so the metrics are written to the
-CodSpeed results directory, matching what the CI action does.
-
-On macOS the process-tree monitor runs `ps`; if `/bin/ps` is rejected with
-`Operation not permitted` inside a sandbox, follow the non-setuid `ps`
-workaround in `webview/README.md` ("Frame latency benchmark") or run the
-benchmark outside the sandbox.
+The WebGPU Conformance Test Suite runs through a dedicated runner instead of
+the WPT harness. It serves the CTS checkout's built `out/` tree, drives the
+headless embedder over WebDriver, polls the CTS runner page's results as
+`window.__cts` progresses, and writes one JSON object per completed test case.
 
 ```bash
-# macOS default fast path (V8, IOSurface, AVFoundation)
-cargo build --release --locked -p content -p graphics -p net -p embedder -p wpt_runner
-cargo bench -p wpt_runner --bench wpt_run
+# Prepare the CTS checkout (default: scratchpad/cts)
+cd scratchpad/cts
+npm ci
+npm run standalone
+cd ../..
 
-# Linux cross-platform path (Boa, CPU readback, GStreamer, software Vulkan)
-cargo build --release --locked --no-default-features --features boa,media -p content
-cargo build --release --locked -p graphics -p net -p embedder -p wpt_runner
-cargo bench -p wpt_runner --bench wpt_run
+# Build the browser and helpers, then run a query
+rustup run 1.95.0 cargo build --release -p content -p graphics -p net -p embedder -p wpt_runner
+rustup run 1.95.0 cargo run --release -- cts 'webgpu:api,validation,error_scope:*' --output /tmp/cts.jsonl
 ```
 
-On Linux the embedder's winit event loop requires an X display, so the CI job
-starts `Xvfb` and sets `DISPLAY` before running the benchmark. The `Benchmarks`
-job in `.github/workflows/codspeed.yml` builds both the frame and WPT walltime
-benchmarks and runs them in the walltime pass of one action invocation on the
-CodSpeed macro runner `codspeed-macro-x64-ryzen-9950x-ubuntu-24-04` on push to
-`main`, on pull requests, and on manual `workflow_dispatch`. Keep that runner
-label fixed so CodSpeed compares against the same machine over time.
+`cargo run --release -- cts` uses the root binary; `cargo run --release -p
+wpt_runner --bin formal-web-cts` and `target/release/formal-web-cts` run the
+same CLI directly. Options include `--cts-root`, `--case-timeout-ms`,
+`--timeout-ms`, `--limit`, `--failfast`, `--headed`, and `--debug-build`.
+The runner exits nonzero when a case fails or times out; skipped cases are
+counted separately and do not fail the run. A timed-out case keeps running in
+the page and holds its pooled GPUDevice, so the runner stops at that case
+instead of letting later cases fail with `Device was in use on DevicePool.acquire`.
+
+Queries covering the device-timeline validation surface are
+`webgpu:api,validation,capability_checks,limits,*`,
+`webgpu:api,validation,compute_pipeline:*`,
+`webgpu:api,validation,render_pipeline,*`,
+`webgpu:api,validation,encoding,cmds,setImmediates:*`,
+`webgpu:api,validation,encoding,programmable,pipeline_immediate:*`, and
+`webgpu:api,validation,shader_module,*`. Remaining backend-specific failures
+are recorded in `graphics/README.md`.
 
 ## Architecture
 

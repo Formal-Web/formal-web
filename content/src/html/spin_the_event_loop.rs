@@ -58,7 +58,11 @@ impl Spin {
                         .deferred_scripts
                         .first()
                         .is_some_and(|script| {
-                            !matches!(script.state, DeferredScriptState::ExternalPending { .. })
+                            !matches!(
+                                script.state,
+                                DeferredScriptState::ExternalPending { .. }
+                                    | DeferredScriptState::ModulePending { .. }
+                            )
                         });
                 head_is_ready
                     && !content_document

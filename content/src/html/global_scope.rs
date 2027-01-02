@@ -28,6 +28,7 @@ use ipc_messages::content::{
 };
 use ipc_messages::media::{MediaPipelineId, VideoPaintId};
 use ipc_messages::network::Request as NetworkRequest;
+use ipc_messages::webgpu::{ClientId, ObjectId, RequestId, WebGpuReply};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, JsTypesGcExt, PromiseResolvers, gc_struct};
 use log::{debug, error};
@@ -45,6 +46,10 @@ use crate::html::images_processing_model::{
 use crate::indexeddb::IdbFactory;
 use crate::js::{Engine, Types};
 use crate::storage::StorageManager;
+use crate::webgpu::canvas::GpuCanvasState;
+use crate::webgpu::device::GpuDevice;
+use crate::webgpu::handle::ObjectHandle;
+use crate::webgpu::pending::WebGpuPending;
 use crate::webidl::Callback;
 use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::dom_exception::encoding_error_value;
@@ -432,6 +437,35 @@ pub struct GlobalScope {
     #[ignore_trace]
     graphics_sender: Rc<RefCell<Option<IpcSender<ipc_messages::graphics::GraphicsCommand>>>>,
 
+    /// The realm's [SameObject] `navigator.gpu` platform object.
+    webgpu_gpu: GcCell<Option<JsValue>>,
+
+    /// Pending WebGPU promise resolvers and captured state.
+    webgpu_pending: GcCell<Vec<WebGpuPending>>,
+
+    /// Map requests whose pending entry was cancelled by `unmap`, by device.
+    #[ignore_trace]
+    webgpu_cancelled_maps: Rc<RefCell<Vec<(RequestId, ObjectId)>>>,
+
+    /// The GPUDevice platform data created for this realm, by object id.
+    webgpu_devices: GcCell<Vec<(usize, GpuDevice)>>,
+
+    /// The WebGPU client id of this realm's GPU object, once created.
+    #[ignore_trace]
+    webgpu_client_id: Rc<RefCell<Option<ClientId>>>,
+
+    /// The event loop's WebGPU reply channel sender.
+    #[ignore_trace]
+    webgpu_reply_sender: Rc<RefCell<Option<IpcSender<WebGpuReply>>>>,
+
+    /// Object ids whose wrappers were collected and await release.
+    #[ignore_trace]
+    webgpu_collected: Rc<RefCell<Vec<ObjectId>>>,
+
+    /// Weak references to the WebGPU canvas contexts of this realm.
+    #[ignore_trace]
+    webgpu_canvases: Rc<RefCell<Vec<std::rc::Weak<RefCell<GpuCanvasState>>>>>,
+
     /// Monotonic-clock reading captured at the same moment as
     /// `epoch_anchor_wall_ms`; together they convert monotonic readings to
     /// epoch-relative milliseconds (HR Time "estimated monotonic time of the
@@ -552,6 +586,14 @@ impl GlobalScope {
             media_pipeline_registry: Rc::new(RefCell::new(None)),
             canvas_registry: Rc::new(RefCell::new(None)),
             graphics_sender: Rc::new(RefCell::new(None)),
+            webgpu_gpu: gc_cell_new(None, ec),
+            webgpu_pending: gc_cell_new(Vec::new(), ec),
+            webgpu_cancelled_maps: Rc::new(RefCell::new(Vec::new())),
+            webgpu_devices: gc_cell_new(Vec::new(), ec),
+            webgpu_client_id: Rc::new(RefCell::new(None)),
+            webgpu_reply_sender: Rc::new(RefCell::new(None)),
+            webgpu_collected: Rc::new(RefCell::new(Vec::new())),
+            webgpu_canvases: Rc::new(RefCell::new(Vec::new())),
             epoch_anchor: Rc::new(std::cell::Cell::new(None)),
             epoch_anchor_wall_ms: Rc::new(std::cell::Cell::new(None)),
             paint_dirty: Rc::new(RefCell::new(None)),
@@ -2235,6 +2277,129 @@ impl GlobalScope {
         self.wasm_state
             .as_ref()
             .and_then(|state| state.consume_wasm_request(request_id, ec))
+    }
+
+    pub(crate) fn set_webgpu_reply_sender(&self, sender: IpcSender<WebGpuReply>) {
+        self.webgpu_reply_sender.borrow_mut().replace(sender);
+    }
+
+    pub(crate) fn webgpu_reply_sender(&self) -> Option<IpcSender<WebGpuReply>> {
+        self.webgpu_reply_sender.borrow().clone()
+    }
+
+    pub(crate) fn webgpu_gpu(&self, ec: &mut dyn ExecutionContext<Types>) -> Option<JsValue> {
+        self.webgpu_gpu.get(ec)
+    }
+
+    pub(crate) fn set_webgpu_gpu(
+        &self,
+        object: JsValue,
+        client: ClientId,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) {
+        self.webgpu_gpu.set(Some(object), ec);
+        self.webgpu_client_id.borrow_mut().replace(client);
+    }
+
+    pub(crate) fn webgpu_client_id(&self) -> Option<ClientId> {
+        *self.webgpu_client_id.borrow()
+    }
+
+    pub(crate) fn add_webgpu_pending(
+        &self,
+        pending: WebGpuPending,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) {
+        self.webgpu_pending.borrow_mut(ec).push(pending);
+    }
+
+    pub(crate) fn take_webgpu_pending(
+        &self,
+        request: RequestId,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Option<WebGpuPending> {
+        let position = {
+            let pending = self.webgpu_pending.borrow(ec);
+            pending
+                .iter()
+                .position(|entry| entry.request_id() == Some(request))?
+        };
+        Some(self.webgpu_pending.remove(position, ec))
+    }
+
+    pub(crate) fn take_webgpu_pending_required(
+        &self,
+        request: RequestId,
+        ec: &mut dyn ExecutionContext<Types>,
+        operation: &str,
+    ) -> WebGpuPending {
+        match self.take_webgpu_pending(request, ec) {
+            Some(pending) => pending,
+            None => panic!(
+                "WebGPU {operation} reply for request {} has no pending entry",
+                request.0
+            ),
+        }
+    }
+
+    pub(crate) fn cancel_webgpu_map(&self, request: RequestId, device: ObjectId) {
+        self.webgpu_cancelled_maps
+            .borrow_mut()
+            .push((request, device));
+    }
+
+    pub(crate) fn take_webgpu_cancelled_map(&self, request: RequestId) -> bool {
+        let mut cancelled = self.webgpu_cancelled_maps.borrow_mut();
+        if let Some(position) = cancelled.iter().position(|(id, _)| *id == request) {
+            cancelled.remove(position);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn webgpu_object_handle(&self, id: ObjectId) -> ObjectHandle {
+        ObjectHandle::new(id, Rc::clone(&self.webgpu_collected))
+    }
+
+    pub(crate) fn take_webgpu_collected(&self) -> Vec<ObjectId> {
+        std::mem::take(&mut *self.webgpu_collected.borrow_mut())
+    }
+
+    pub(crate) fn register_webgpu_canvas(&self, state: &Rc<RefCell<GpuCanvasState>>) {
+        let mut canvases = self.webgpu_canvases.borrow_mut();
+        canvases.retain(|entry| entry.strong_count() > 0);
+        canvases.push(Rc::downgrade(state));
+    }
+
+    pub(crate) fn webgpu_canvas_states(&self) -> Vec<Rc<RefCell<GpuCanvasState>>> {
+        let mut canvases = self.webgpu_canvases.borrow_mut();
+        let states: Vec<_> = canvases.iter().filter_map(std::rc::Weak::upgrade).collect();
+        canvases.retain(|entry| entry.strong_count() > 0);
+        states
+    }
+
+    pub(crate) fn register_webgpu_device(
+        &self,
+        device: ObjectId,
+        platform: GpuDevice,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) {
+        self.webgpu_devices
+            .borrow_mut(ec)
+            .push((device.0, platform));
+    }
+
+    pub(crate) fn webgpu_device(
+        &self,
+        device: ObjectId,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Option<GpuDevice> {
+        let devices = self.webgpu_devices.get(ec);
+        devices
+            .into_iter()
+            .find(|(id, _)| *id == device.0)
+            .map(|(_, platform)| platform)
     }
 }
 

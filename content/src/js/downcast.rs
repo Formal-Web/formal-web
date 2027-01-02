@@ -20,6 +20,8 @@ use crate::indexeddb::{
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
 use crate::ui_events::{MouseEvent, UIEvent};
+use crate::webgpu::device::GpuDevice;
+use crate::webgpu::error::GpuUncapturedErrorEvent;
 use js_engine::gc::{Trace, store_traced};
 use js_engine::{Completion, ExecutionContext, JsTypes};
 use log::error;
@@ -55,6 +57,10 @@ pub(crate) fn event_from_js_object(
                 data.downcast_ref::<IdbVersionChangeEvent>()
                     .map(|version_event| version_event.event().clone())
             })
+            .or_else(|| {
+                data.downcast_ref::<GpuUncapturedErrorEvent>()
+                    .map(|event| event.event().clone())
+            })
     })
 }
 
@@ -75,6 +81,7 @@ fn with_platform_event_target_mut<R>(
         };
     }
     target!(Window, window, window.event_target);
+    target!(GpuDevice, device, device.event_target);
     target!(Document, document, document.node.event_target);
     target!(Element, element, element.node.event_target);
     target!(
@@ -218,6 +225,7 @@ fn with_platform_reflector_slot_mut<R>(
     slot!(IdbDatabase, database, database.event_target);
     slot!(IdbTransaction, transaction, transaction.event_target);
     slot!(Worker, worker, worker.event_target);
+    slot!(GpuDevice, device, device.event_target);
     slot!(
         DedicatedWorkerGlobalScope,
         dedicated_scope,
@@ -281,6 +289,9 @@ fn with_platform_reflector_slot_mut<R>(
     }
     if let Some(version_event) = data.downcast_mut::<IdbVersionChangeEvent>() {
         return Some(f(&mut version_event.event_mut().reflector));
+    }
+    if let Some(event) = data.downcast_mut::<GpuUncapturedErrorEvent>() {
+        return Some(f(&mut event.event_mut().reflector));
     }
     None
 }
@@ -476,6 +487,8 @@ pub(crate) fn event_target_from_js_object(
             Some(dedicated_scope.worker_global_scope.event_target.clone())
         } else if let Some(worker_global_scope) = data.downcast_ref::<WorkerGlobalScope>() {
             Some(worker_global_scope.event_target.clone())
+        } else if let Some(device) = data.downcast_ref::<GpuDevice>() {
+            Some(device.event_target.clone())
         } else {
             data.downcast_ref::<EventTarget>().cloned()
         }

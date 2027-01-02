@@ -13,6 +13,7 @@ use crate::html::HTMLElement;
 use crate::html::common_microsyntaxes::non_negative_integers::rules_for_parsing_non_negative_integers;
 use crate::js::Types;
 use crate::js::platform_objects::with_global_scope;
+use crate::webgpu::canvas::GpuCanvasContext;
 use crate::webidl::bindings::create_interface_instance;
 use crate::webidl::invalid_state_error_value;
 
@@ -23,7 +24,17 @@ use super::{CanvasRenderingContext2D, OffscreenCanvas};
 pub(crate) enum CanvasContextMode {
     None,
     Context2D,
+    WebGpu,
     Placeholder,
+}
+
+/// The context returned by HTMLCanvasElement.getContext.
+#[derive(Clone)]
+pub(crate) enum CanvasContext {
+    /// A `CanvasRenderingContext2D`.
+    Context2D(CanvasRenderingContext2D),
+    /// A `GPUCanvasContext`.
+    WebGpu(GpuCanvasContext),
 }
 
 /// <https://html.spec.whatwg.org/#htmlcanvaselement>
@@ -40,6 +51,27 @@ pub struct HTMLCanvasElement {
     /// The `CanvasRenderingContext2D` returned by a previous
     /// `getContext("2d")` call, so subsequent calls return the same object.
     context_2d: GcCell<Option<CanvasRenderingContext2D>>,
+
+    /// The `GPUCanvasContext` returned by a previous `getContext("webgpu")` call.
+    context_webgpu: GcCell<Option<GpuCanvasContext>>,
+}
+
+pub(crate) fn canvas_dimensions_from_element(element: &HTMLElement) -> (u32, u32) {
+    let width = element
+        .element
+        .get_attribute("width")
+        .as_deref()
+        .and_then(rules_for_parsing_non_negative_integers)
+        .map(|value| value as u32)
+        .unwrap_or(300);
+    let height = element
+        .element
+        .get_attribute("height")
+        .as_deref()
+        .and_then(rules_for_parsing_non_negative_integers)
+        .map(|value| value as u32)
+        .unwrap_or(150);
+    (width, height)
 }
 
 impl HTMLCanvasElement {
@@ -52,6 +84,7 @@ impl HTMLCanvasElement {
             html_element: HTMLElement::new(document, node_id, ec),
             context_mode: Rc::new(Cell::new(CanvasContextMode::None)),
             context_2d: gc_cell_new(None, ec),
+            context_webgpu: gc_cell_new(None, ec),
         }
     }
 
@@ -112,6 +145,11 @@ impl HTMLCanvasElement {
         self.html_element
             .element
             .set_attribute(name, &value.to_string());
+        if self.context_mode.get() == CanvasContextMode::WebGpu
+            && let Some(context) = self.context_webgpu.get(ec)
+        {
+            context.expire_current_texture();
+        }
         Ok(())
     }
 
@@ -120,7 +158,7 @@ impl HTMLCanvasElement {
         &self,
         context_id: &str,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<Option<CanvasRenderingContext2D>, Types> {
+    ) -> Completion<Option<CanvasContext>, Types> {
         // Step 1: "If options is not an object, then set options to null."
         // Step 2: "Set options to the result of converting options to a JavaScript value."
         // Note: options are not passed or modeled.
@@ -134,15 +172,55 @@ impl HTMLCanvasElement {
                 // the mode so a later call takes the "2d" row.
                 *self.context_2d.borrow_mut(ec) = Some(context.clone());
                 self.context_mode.set(CanvasContextMode::Context2D);
-                Ok(Some(context))
+                Ok(Some(CanvasContext::Context2D(context)))
             }
             // 2d / "2d": return the same object as was returned the last time.
-            (CanvasContextMode::Context2D, "2d") => Ok(self.context_2d.borrow(ec).clone()),
+            (CanvasContextMode::Context2D, "2d") => Ok(self
+                .context_2d
+                .borrow(ec)
+                .clone()
+                .map(CanvasContext::Context2D)),
+            // none / "webgpu": follow the WebGPU context creation algorithm.
+            (CanvasContextMode::None, "webgpu") => {
+                let context = self.create_webgpu_context(ec)?;
+                *self.context_webgpu.borrow_mut(ec) = Some(context.clone());
+                self.context_mode.set(CanvasContextMode::WebGpu);
+                Ok(Some(CanvasContext::WebGpu(context)))
+            }
+            // webgpu / "webgpu": return the same object as was returned the last time.
+            (CanvasContextMode::WebGpu, "webgpu") => Ok(self
+                .context_webgpu
+                .borrow(ec)
+                .clone()
+                .map(CanvasContext::WebGpu)),
             // placeholder / any: throw an "InvalidStateError" DOMException.
             (CanvasContextMode::Placeholder, _) => Err(invalid_state_error_value(ec)),
             // An unsupported value in the "2d" row and every other cell: return null.
             _ => Ok(None),
         }
+    }
+
+    /// <https://www.w3.org/TR/webgpu/#canvas-getcontext>
+    fn create_webgpu_context(
+        &self,
+        ec: &mut dyn ExecutionContext<Types>,
+    ) -> Completion<GpuCanvasContext, Types> {
+        // Step 1: Let context be a new GPUCanvasContext.
+        // Note: the context id and document identify the canvas texture to the
+        // graphics process.
+        let canvas_id = CanvasId::new();
+        let document_id = with_global_scope(ec, |global_scope, ec| {
+            global_scope
+                .document_id()
+                .ok_or_else(|| ec.new_type_error("canvas element has no associated document"))
+        })?;
+        let context =
+            GpuCanvasContext::new_html(canvas_id, self.html_element.clone(), document_id, ec);
+        // Step 2: Set context.canvas to canvas.
+        // Step 3: Replace the drawing buffer of context.
+        self.register_canvas_with_graphics(canvas_id, ec)?;
+        // Step 4: Return context.
+        Ok(context)
     }
 
     /// <https://html.spec.whatwg.org/#2d-context-creation-algorithm>

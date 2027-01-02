@@ -31,6 +31,12 @@ enum CommandKind {
         args: wpt_runner::TestWptArgs,
     },
 
+    #[command(name = "cts")]
+    Cts {
+        #[command(flatten)]
+        args: wpt_runner::CtsArgs,
+    },
+
     #[command(name = "webdriver")]
     WebDriver(automation::WebDriverArgs),
 
@@ -95,13 +101,23 @@ fn main() -> ExitCode {
         };
     }
 
+    if let Some(CommandKind::Cts { args }) = command {
+        return match wpt_runner::run_cts(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                error!("formal-web: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     let result = match command {
         None => embedder::run_default(cli.verify, cli.headless, cli.cdp_port),
         Some(CommandKind::WebDriver(args)) => {
             embedder::run_webdriver(args, cli.verify, cli.headless)
         }
         Some(CommandKind::Cdp(args)) => embedder::run_cdp(args, cli.verify, cli.headless),
-        Some(CommandKind::Wpt { .. }) => Ok(()),
+        Some(CommandKind::Wpt { .. } | CommandKind::Cts { .. }) => Ok(()),
     };
 
     if let Err(error) = result {

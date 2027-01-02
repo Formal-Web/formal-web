@@ -22,14 +22,15 @@ VARIABLES
   parent,                \* parent navigable of f (NoParent at the top level)
   queued,                \* update the rendering commands content was sent and has not run yet
   rendering_updated,     \* content ran update the rendering (UpdateTheRendering)
-  composed,              \* top-level content compositions that presented a render (GraphicsComputed)
+  composed,              \* renders consumed by a composition presenting their frame
+  stored,                \* rendered frames graphics stored and a composition has not consumed (FrameStored)
   dropped,               \* renders graphics discarded with a superseded cycle's frame (FrameDropped)
   pending_update,        \* the user agent waits for an update: its pending_update_the_rendering
   cycle,                 \* graphics holds the update's deadline: its cycle_deadline
   ui_state_update_count, \* a batched UI state update (UA queued_ui_state_updates, 0 or 1)
   rendering_opportunity  \* the embedder can present a frame (`frame_needed`, sent at each paint)
 
-vars == <<live, parent, queued, rendering_updated, composed, dropped, pending_update,
+vars == <<live, parent, queued, rendering_updated, composed, stored, dropped, pending_update,
           cycle, ui_state_update_count, rendering_opportunity>>
 
 \* ---- Helper operators ----
@@ -45,11 +46,12 @@ TopLevelFrames(top) == {f \in live: TopLevel(f) = top}
 
 \* ---- Type correctness ----
 
-\* The queued/rendered/composed counters are relative to the last paint (each
-\* paint rebases them by the compositions it consumed) and bounded by
-\* CommandDepth, the model's bound on what content may owe. Non-live frames
-\* keep default values (parent NoParent, zero counters, no flags); the live set
-\* and the parent relation carry the actual hierarchy.
+\* The queued/rendered/composed/stored/dropped counters are relative to the last
+\* paint (each paint rebases the queued/rendered/composed counters by the
+\* compositions it consumed) and bounded by CommandDepth, the model's bound on
+\* what content may owe. Non-live frames keep default values (parent NoParent,
+\* zero counters, no flags); the live set and the parent relation carry the
+\* actual hierarchy.
 TypeOK ==
   /\ live \subseteq Frame
   /\ parent \in [Frame -> Frame \cup {NoParent}]
@@ -60,11 +62,13 @@ TypeOK ==
   /\ queued \in [Frame -> 0..CommandDepth]
   /\ rendering_updated \in [Frame -> 0..CommandDepth]
   /\ composed \in [Frame -> 0..CommandDepth]
+  /\ stored \in [Frame -> 0..CommandDepth]
   /\ dropped \in [Frame -> 0..CommandDepth]
-  /\ \A f \in live: composed[f] + dropped[f] <= rendering_updated[f]
+  /\ \A f \in live: composed[f] + dropped[f] + stored[f] <= rendering_updated[f]
   /\ \A f \in Frame \ live: queued[f] = 0
   /\ \A f \in Frame \ live: rendering_updated[f] = 0
   /\ \A f \in Frame \ live: composed[f] = 0
+  /\ \A f \in Frame \ live: stored[f] = 0
   /\ \A f \in Frame \ live: dropped[f] = 0
   /\ pending_update \in [Frame -> BOOLEAN]
   /\ cycle \in [Frame -> BOOLEAN]
@@ -79,6 +83,7 @@ Init ==
   /\ queued = [f \in Frame |-> 0]
   /\ rendering_updated = [f \in Frame |-> 0]
   /\ composed = [f \in Frame |-> 0]
+  /\ stored = [f \in Frame |-> 0]
   /\ dropped = [f \in Frame |-> 0]
   /\ pending_update = [f \in Frame |-> FALSE]
   /\ cycle = [f \in Frame |-> FALSE]
@@ -95,7 +100,7 @@ CreateFrame(f, p) ==
   /\ p \in live \cup {NoParent}
   /\ live' = live \cup {f}
   /\ parent' = [parent EXCEPT ![f] = p]
-  /\ UNCHANGED <<queued, rendering_updated, composed, dropped, pending_update, cycle,
+  /\ UNCHANGED <<queued, rendering_updated, composed, stored, dropped, pending_update, cycle,
                  ui_state_update_count, rendering_opportunity>>
 
 \* The embedder started a paint: the top-level navigable has a rendering
@@ -133,7 +138,7 @@ RenderingOpportunity(top) ==
           IF any THEN FALSE ELSE TRUE]
      /\ ui_state_update_count' = [g \in Frame |->
           IF queues_update(g) THEN 0 ELSE ui_state_update_count[g]]
-     /\ UNCHANGED <<dropped, live, parent, cycle>>
+     /\ UNCHANGED <<stored, dropped, live, parent, cycle>>
 
 \* The UA noted a UI state update for f (input, navigation, viewport change,
 \* content request, the graphics process reporting a changed embedded layer, or
@@ -154,7 +159,7 @@ NoteUiStateUpdate(f) ==
      IN
      IF pending_update[f] \/ ~rendering_opportunity[top]
      THEN /\ ui_state_update_count' = [ui_state_update_count EXCEPT ![f] = 1]
-          /\ UNCHANGED <<queued, rendering_updated, composed, dropped, pending_update, cycle,
+          /\ UNCHANGED <<queued, rendering_updated, composed, stored, dropped, pending_update, cycle,
                          rendering_opportunity, live, parent>>
      ELSE /\ fits
           /\ queued' = [g \in Frame |->
@@ -164,7 +169,7 @@ NoteUiStateUpdate(f) ==
           /\ rendering_opportunity' = [rendering_opportunity EXCEPT ![top] = FALSE]
           /\ ui_state_update_count' = [g \in Frame |->
                IF queues_update(g) THEN 0 ELSE ui_state_update_count[g]]
-          /\ UNCHANGED <<rendering_updated, composed, dropped, live, parent, cycle>>
+          /\ UNCHANGED <<rendering_updated, composed, stored, dropped, live, parent, cycle>>
 
 \* Content runs one queued update the rendering: one queued command becomes one
 \* render, which is on its way to the graphics process — the cycle's deadline is
@@ -175,19 +180,39 @@ UpdateTheRendering(f) ==
   /\ rendering_updated[f] < queued[f]
   /\ rendering_updated' = [g \in Frame |->
        IF g = f THEN rendering_updated[g] + 1 ELSE rendering_updated[g]]
-  /\ UNCHANGED <<queued, composed, dropped, pending_update, cycle,
+  /\ UNCHANGED <<queued, composed, stored, dropped, pending_update, cycle,
                  ui_state_update_count, rendering_opportunity, live, parent>>
 
-\* Graphics stored the top-level frame for the cycle (PaintFrame, traced as
-\* FrameStored): the deadline graphics held for it is satisfied, so a deadline
-\* composition that would have composed the committed root can no longer fire.
-FrameStored(top) ==
-  /\ top \in live
-  /\ IsTopLevel(top)
-  /\ cycle' = [g \in Frame |->
-       IF g \in TopLevelFrames(top) THEN FALSE ELSE cycle[g]]
-  /\ UNCHANGED <<live, parent, queued, rendering_updated, composed, dropped,
-                 pending_update, ui_state_update_count, rendering_opportunity>>
+\* Graphics stored a frame for f whose render cycle was not superseded
+\* (PaintFrame, traced as FrameStored). A stored frame is a rendered frame
+\* graphics holds for the next composition; a composition consumes it as
+\* presented, and a stale incoming frame that is dropped instead never reaches
+\* this action. For the top-level frame the model also clears the cycle marker
+\* here: the deadline still stays armed while graphics waits for the WebGPU
+\* canvas presentations the PaintFrame listed, and if it expires the pending
+\* frame composes with the previous canvas surfaces as a GraphicsComputed
+\* action (or the committed root as a Deadline action when no top-level frame
+\* arrived). A child frame painted by its parent's update has no render of its
+\* own in the model, so storing it when no child render is pending stutters.
+FrameStored(f) ==
+  /\ f \in live
+  /\ LET pending == rendering_updated[f] > composed[f] + dropped[f] + stored[f]
+         stored_new == [g \in Frame |-> IF g = f THEN stored[g] + 1 ELSE stored[g]]
+         cycle_cleared == [g \in Frame |->
+              IF g \in TopLevelFrames(f) THEN FALSE ELSE cycle[g]]
+     IN
+     IF pending /\ IsTopLevel(f)
+     THEN /\ stored' = stored_new
+          /\ cycle' = cycle_cleared
+          /\ UNCHANGED <<live, parent, queued, rendering_updated, composed, dropped,
+                         pending_update, ui_state_update_count, rendering_opportunity>>
+     ELSE IF pending
+     THEN /\ stored' = stored_new
+          /\ UNCHANGED <<live, parent, queued, rendering_updated, composed, dropped,
+                         pending_update, cycle, ui_state_update_count, rendering_opportunity>>
+     ELSE IF IsTopLevel(f)
+     THEN FALSE
+     ELSE /\ UNCHANGED vars
 
 \* Graphics sent the top-level's frame (PixelFrameReady, composition kind
 \* ContentUpdate): the composition presents one rendered top-level frame and
@@ -202,6 +227,7 @@ FrameStored(top) ==
 GraphicsComputed(top) ==
   /\ top \in live
   /\ IsTopLevel(top)
+  /\ stored[top] > 0
   /\ rendering_updated[top] > composed[top] + dropped[top]
   /\ LET hierarchy == TopLevelFrames(top)
          released == pending_update[top]
@@ -215,8 +241,12 @@ GraphicsComputed(top) ==
      /\ fits
      /\ composed' = [g \in Frame |->
           IF g = top THEN composed[g] + 1
-          ELSE IF g \in hierarchy THEN rendering_updated[g]
+          ELSE IF g \in hierarchy THEN composed[g] + stored[g]
           ELSE composed[g]]
+     /\ stored' = [g \in Frame |->
+          IF g = top THEN stored[g] - 1
+          ELSE IF g \in hierarchy THEN 0
+          ELSE stored[g]]
      /\ queued' = [g \in Frame |->
           queued[g] + IF queues_update(g) THEN 1 ELSE 0]
      /\ pending_update' = [g \in Frame |->
@@ -232,9 +262,12 @@ GraphicsComputed(top) ==
      /\ UNCHANGED <<rendering_updated, dropped, live, parent>>
 
 \* The render cycle's deadline expired before the top-level frame arrived (the
-\* content event loop is blocked, so the frame is late): graphics composes the
-\* committed hierarchy against the last committed root, presenting a worker's
-\* OffscreenCanvas commit or a video frame. The composition presents no new
+\* content event loop is blocked, so the frame is late), or while the stored
+\* top-level frame waits for its WebGPU canvas presentations: graphics composes
+\* the committed hierarchy against the last committed root, presenting a
+\* worker's OffscreenCanvas commit, a video frame, or the previous WebGPU canvas
+\* surfaces. A stored pending frame composes as GraphicsComputed instead; this
+\* action is the path with no top-level frame. The composition presents no new
 \* content state, so no render counter moves; the late top-level frame
 \* composes separately when it arrives (GraphicsComputed). It releases the
 \* update the user agent waited for, so the next note queues an update (and
@@ -270,19 +303,25 @@ Deadline(top) ==
           IF any THEN FALSE ELSE rendering_opportunity[top]]
      /\ ui_state_update_count' = [g \in Frame |->
           IF queues_update(g) THEN 0 ELSE ui_state_update_count[g]]
-     /\ UNCHANGED <<rendering_updated, composed, dropped, live, parent>>
+     /\ UNCHANGED <<rendering_updated, composed, stored, dropped, live, parent>>
 
 \* Graphics dropped a frame whose render cycle the user agent had already
 \* superseded (its `PaintFrame` carried an older cycle): the render it carried
-\* never composes.
-FrameDropped(top) ==
-  /\ top \in live
-  /\ IsTopLevel(top)
-  /\ rendering_updated[top] > composed[top] + dropped[top]
-  /\ dropped' = [g \in Frame |->
-       IF g = top THEN dropped[g] + 1 ELSE dropped[g]]
-  /\ UNCHANGED <<live, parent, queued, rendering_updated, composed, pending_update,
-                 cycle, ui_state_update_count, rendering_opportunity>>
+\* never composes. A child frame painted by its parent's update has no render of
+\* its own in the model, so dropping it when no child render is pending
+\* stutters; a top-level drop with no pending render fails the trace.
+FrameDropped(f) ==
+  /\ f \in live
+  /\ LET pending == rendering_updated[f] > composed[f] + dropped[f] + stored[f]
+     IN
+     IF pending
+     THEN /\ dropped' = [g \in Frame |->
+               IF g = f THEN dropped[g] + 1 ELSE dropped[g]]
+          /\ UNCHANGED <<live, parent, queued, rendering_updated, composed, stored,
+                         pending_update, cycle, ui_state_update_count, rendering_opportunity>>
+     ELSE IF IsTopLevel(f)
+     THEN FALSE
+     ELSE /\ UNCHANGED vars
 
 \* The user agent asked the embedder for the next frame after a cycle's update
 \* stayed outstanding past its timeout: that frame is missed. The user agent stops
@@ -302,7 +341,7 @@ MissedFrame(top) ==
           IF g \in hierarchy THEN FALSE ELSE cycle[g]]
      /\ ui_state_update_count' = [g \in Frame |->
           IF g \in hierarchy THEN 0 ELSE ui_state_update_count[g]]
-     /\ UNCHANGED <<live, parent, queued, rendering_updated, composed, dropped,
+     /\ UNCHANGED <<live, parent, queued, rendering_updated, composed, stored, dropped,
                     rendering_opportunity>>
 
 \* The UA queued update the rendering for the top-level and armed graphics'
@@ -315,7 +354,7 @@ RenderStarted(top) ==
   /\ queued[top] > composed[top]
   /\ ~cycle[top]
   /\ cycle' = [cycle EXCEPT ![top] = TRUE]
-  /\ UNCHANGED <<live, parent, queued, rendering_updated, composed, dropped,
+  /\ UNCHANGED <<live, parent, queued, rendering_updated, composed, stored, dropped,
                  pending_update, ui_state_update_count, rendering_opportunity>>
 
 \* Graphics presented an out-of-band layer — a video frame — against the
@@ -346,10 +385,10 @@ Next ==
   \/ \E f \in live: NoteUiStateUpdate(f)
   \/ \E f \in live: IsTopLevel(f) /\ RenderingOpportunity(f)
   \/ \E f \in live: UpdateTheRendering(f)
-  \/ \E f \in live: IsTopLevel(f) /\ FrameStored(f)
+  \/ \E f \in live: FrameStored(f)
   \/ \E f \in live: IsTopLevel(f) /\ GraphicsComputed(f)
   \/ \E f \in live: IsTopLevel(f) /\ Deadline(f)
-  \/ \E f \in live: IsTopLevel(f) /\ FrameDropped(f)
+  \/ \E f \in live: FrameDropped(f)
   \/ \E f \in live: IsTopLevel(f) /\ MissedFrame(f)
   \/ \E f \in live: IsTopLevel(f) /\ RenderStarted(f)
   \/ \E f \in live: IsTopLevel(f) /\ OutOfBandComputed(f)
@@ -366,6 +405,7 @@ Next ==
 Fairness ==
   /\ \A f \in Frame: WF_vars(RenderingOpportunity(f))
   /\ \A f \in Frame: WF_vars(UpdateTheRendering(f))
+  /\ \A f \in Frame: WF_vars(FrameStored(f))
   /\ \A f \in Frame: WF_vars(GraphicsComputed(f))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -376,9 +416,10 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 QueuedLeadsRendering ==
   \A f \in live: rendering_updated[f] <= queued[f]
 
-\* A composition presents, and a drop discards, distinct rendered frames.
+\* A composition presents, a store holds, and a drop discards distinct
+\* rendered frames.
 RenderingLeadsComposed ==
-  \A f \in live: composed[f] + dropped[f] <= rendering_updated[f]
+  \A f \in live: composed[f] + dropped[f] + stored[f] <= rendering_updated[f]
 
 \* The user agent holds at most BufferCount updates per navigable: the one it
 \* waits for and the one batched for the next rendering opportunity. Content

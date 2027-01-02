@@ -1,7 +1,8 @@
 type JsValue = <crate::js::Types as JsTypes>::JsValue;
 type Types = crate::js::Types;
 
-use crate::html::HTMLCanvasElement;
+use crate::html::{CanvasContext, HTMLCanvasElement};
+use crate::js::bindings::webgpu::canvas_context_value;
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
 
 use js_engine::{Completion, ExecutionContext, JsTypes};
@@ -126,13 +127,14 @@ fn get_context(
     let canvas = canvas_from_js_object(this, ec)?;
     let context = canvas.get_context(&context_id, ec)?;
     match context {
-        Some(context) => {
+        Some(CanvasContext::Context2D(context)) => {
             let reflector = context
                 .reflector
                 .clone()
                 .ok_or_else(|| ec.new_type_error("CanvasRenderingContext2D has no reflector"))?;
             Ok(Types::value_from_object(reflector))
         }
+        Some(CanvasContext::WebGpu(context)) => canvas_context_value(context, ec),
         None => Ok(ec.value_null()),
     }
 }

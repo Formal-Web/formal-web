@@ -21,10 +21,306 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 | Spec | Events traced (producer) | Validates |
 |---|---|---|
 | `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled`/`AbandonNavigation`/`FinalizeCrossDocumentNavigation`, and content `ParsingDone`/`DomContentLoaded`/`NothingDelaysLoad`/`DocumentLoad` for the document load lifecycle | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, several navigations in flight at once, and every document's browsing context group, origin, site and agent cluster; and the asynchronous points of each document's load lifecycle |
-| `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
+| `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (a frame was stored under its own navigable id; the top-level frame's store satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle, under its own navigable id), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `IndexedDB` | content `IDBFactoryOpen`/`IDBFactoryDeleteDatabase`/`IDBFactoryDatabases`/`IDBDatabaseTransaction`/`IDBDatabaseClose`/`IDBDatabaseCreateObjectStore`/`IDBDatabaseDeleteObjectStore`/`IDBObjectStoreCreateIndex`/`IDBObjectStoreDeleteIndex`/`IDBTransactionCommit`/`IDBTransactionAbort`/`AsynchronouslyExecuteRequest`/`AsynchronouslyExecuteRequestAgain`, net `AddToConnectionQueue`/`CreateTransaction`/`UpdateParallelStoreAndIndexSets`/`AddToParallelRequestList`/`DispatchExecuteRequest`/`BeginCommitATransaction`/`AbortATransaction`/`RecordTransactionCommitted`/`SetClosePendingFlag`/`RecordDispatchedVersionChangeEvent`/`SnapshotTheSetOfDatabases`/`DescribeDatabase`/`CompleteDescribeDatabase`/`OpenADatabaseConnection`/`DeleteADatabase`/`WaitForAllEventsToBeFired`/`UpgradeADatabase`/`ExecuteRequest`/`StartATransaction`/`WriteOutstandingChanges`/`WaitForUpgradeTransactionToFinish`/`FinishDeletingADatabase`/`CloseADatabaseConnection`/`ForceCloseADatabaseConnection`/`RequestEventFinished`/`TransactionInactive`/`CopyRequested`/`CopyBytesDelivered`/`AutomaticallyCommitATransaction`, content `FireUpgradeNeededEvent`/`FireEventAtOpenRequest`/`FireVersionChangeEvent`/`FireASuccessEvent`/`FireAnErrorEvent`/`FireAbortErrorAtRequest`/`AbortTransactionSteps`/`FireCompleteEvent`/`FireAbortEvent`/`FireCloseEvent`/`SettlePromise`/`ReturnFromUpgradeNeededHandler`/`ReturnFromVersionChangeHandler`/`ReturnFromSuccessHandler`/`ReturnFromErrorHandler`/`ReturnFromCompleteHandler`/`ReturnFromAbortHandler`/`ReturnFromOtherHandler`/`CleanupATransaction` | the Indexed Database state machine from `IndexedDB.tla` (the design document's model): connection queues, open/upgrade/blocking waits, upgrade transactions, request execution and transaction commit, with transaction ids aliased from the implementation's ids to the model's creation sequence, and the copy pairing for requests whose stored value references file bytes |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 | `FileSystem` | content `StorageManagerGetDirectory`/`FileSystemDirectoryHandleGetFileHandle`/`FileSystemDirectoryHandleRemoveEntry`/`FileSystemFileHandleCreateWritable`/`WriteAChunkWithBufferSource`/`WriteAChunkWithFile`/`CloseAlgorithm`/`WriteAChunkRejectedInScript`/`WritableStreamAbort`/`FileSystemFileHandleCreateSyncAccessHandle`/`FileSystemSyncAccessHandleRead`/`FileSystemSyncAccessHandleWrite`/`FileSystemSyncAccessHandleClose`/`FileSystemFileHandleGetFile`/`BlobGetStream`/`RunTask`/`ResumeWorker`/`Unload`, net `StartFileSystemOperation`/`GetDirectorySteps`/`GetFileHandleSteps`/`RemoveEntrySteps`/`CreateWritableSteps`/`WriteAChunkSteps`/`WriteCopyChunk`/`CloseAlgorithmSteps`/`AbortAlgorithmSteps`/`CreateSyncAccessHandleSteps`/`ReadSteps`/`WriteSteps`/`CloseSteps`/`GetFileSteps`/`GetStreamSteps`/`ReadChunk`/`ReleaseEnvironment` | the File System Standard state machine from `FileSystem.tla`: per-storage-key file system queues and worker-pool operation dispatch/completion, locators, entries and locks, writable streams, sync access handles, get stream reads, script/parallel task queues and worker resumption, in a window, a child frame on a second storage key, and a dedicated worker |
+
+### WebGPU scope
+
+`WebGPU.tla` models the WebGPU timelines and object lifecycle:
+
+- Content timeline: there is one content timeline queue per global using
+  GPU (`client.uuid` in the trace). Script-visible WebGPU objects live in
+  `scriptObjects` (`scriptKinds`, `scriptDevices`, `scriptDeviceAdapter`,
+  `scriptTimelines`). Script calls are enabled by conditions on script objects
+  alone and append a message to the target device's device timeline queue.
+  The content resolution actions consume `contentTimelineQueues` in order and
+  perform every promise completion in the model: `AdapterCreated`,
+  `DeviceCreated`, `ResolveObject`, `MapAsyncRejectedCall`,
+  `DeviceLostResolved`, `UncapturedError`, and `Settle` (with
+  `completedRequests` updated only by these content actions). `Settle`
+  consumes a content completion message with the same resolved/rejected
+  outcome or settles a request already marked complete; it has no
+  content-only map shortcut, so a map settles only from a
+  `MapComplete`/`MapCompleteOnLoss`/`MapAsyncDevice` message or the direct
+  rejection in `BufferUnmapCall`/`MapAsyncRejectedCall`. `CreateObject` carries
+  the `mappedAtCreation` flag and installs the write mapping on the content
+  timeline, before any device step; `Create` reads the flag from the
+  `createObject` message and sets the buffer's device-timeline internal state
+  to unavailable (createBuffer device step 1.1). `MapAsyncRejectedCall`
+  enqueues the `mapAsyncEarlyReject` device message so `MapAsyncEarlyReject`
+  runs the device timeline early-reject steps named by content step 2.1
+  (distinct from the content timeline map failure steps). `BufferUnmapCall` models the content
+  timeline steps of `GPUBuffer.unmap`: rejecting the pending map, detaching
+  the mapping's ArrayBuffer views, clearing the active mapping, and issuing
+  the device timeline steps; `GetMappedRangeCall` records mapping view
+  creation within `QueueBound`. `AdapterCreated`, `DeviceCreated`,
+  `ResolveObject`, `MapCompleteOnLoss`, `WorkDoneCompleteOnLoss`,
+  `MapAsyncDevice`'s direct lost/error continuation, and `Settle` do not use
+  a promise-ordering guard; the ordering invariants check the recorded
+  settlement order instead.
+- Device timeline: there is one device timeline queue per device timeline
+  (adapter and device initialization use the new object's id until the
+  content device wrapper exists; device operations use the owning device's
+  id). It consumes `deviceTimelineQueues`, creates and updates internal
+  objects (`owners`, `kinds`, `invalid`, `lost`, `destroyed`, `unavailable`,
+  `dependencies`), appends Queue-timeline jobs (`queueTimelineQueues`) for
+  the wgpu calls that enqueue work, and appends the content-timeline steps
+  issued by device loss and device-lost listener completion. `waits` records
+  the mapAsync and onSubmittedWorkDone waits: `MapAsyncDevice` records the
+  buffer's last-use job number and the queue's last appended job number as
+  the allowed point range; `OnSubmittedWorkDoneDevice` records the last
+  appended job number; `WaitSatisfied` accepts a wait when an allowed point
+  has run (`QueueExecuted`). `Submit` validates and appends one `submit` job
+  for the whole command buffer list (an empty list holds nothing); `WriteBuffer`,
+  `WriteTexture`, and `UnmapDevice` append their queue jobs when accepted;
+  `MapAsyncDevice` creates a map wait instead of a queue job. `UnmapDevice`
+  cancels an active map wait for the buffer (the cancelled callback emits no
+  trace event) and has a cancel path that consumes an `unmap` message
+  without the unavailable assertion when content cancelled a pending map
+  whose validation failed. Device actions that fail validation call the
+  `DispatchErrorEffect` and `GenerateValidationErrorEffect` helpers
+  synchronously: the error is appended to the current matching error scope,
+  or, when no scope matches, the helper appends the pending error and queues
+  its content-timeline `uncapturedError` message. Only the queued content
+  steps run later (`UncapturedError`); the device-side generate/dispatch steps
+  are not separate scheduled actions. `DispatchError` is the standalone
+  device-timeline entry for wgpu backend errors drained outside a modeled
+  operation. `MapComplete` and `WorkDoneComplete` end waits whose point has
+  run while the device is live; `MapCompleteOnLoss` and
+  `WorkDoneCompleteOnLoss` end waits after device loss. Earlier
+  `onSubmittedWorkDone` waits and earlier unsettled `mapAsync` waits guard
+  `WorkDoneComplete`/`WorkDoneCompleteOnLoss` to preserve promise ordering;
+  a map promise rejected by `unmap()` is already in `Settled`, so its wait
+  holds nothing back. `LoseDevice` marks the device lost, invalidates it,
+  clears pending device events, and leaves waits for the loss actions to end.
+  `AdapterReady`, `DeviceReady`, `PipelineComplete`, and
+  `CompilationInfoComplete` are Device timeline continuations of the
+  asynchronous wgpu calls started by device timeline steps, tracked in
+  `pendingDeviceTimelineEvents`; they are not queue timeline steps.
+- Queue timeline (wgpu): there is one queue timeline queue per GPUQueue
+  (`queueTimelineQueues`). Jobs are numbered in append order (`queueLastJob`)
+  and each queue step action (`QueueSubmitSteps`, `QueueWriteBufferSteps`,
+  `QueueWriteTextureSteps`, `QueueUnmapWriteSteps`) removes the head job and
+  records `QueueExecuted`, updating `ran` for submit command buffers. A
+  completion issues the resulting steps: resolution steps append a message to
+  the owning global's content timeline queue, while device-timeline
+  continuations run directly. `completedRequests` and promise settlement
+  never change on the queue or device timeline.
+
+Adapter, device, queue and resource creation, script method calls
+(`destroy`, `unmap`, `pushErrorScope`, queue writes and submits, buffer
+mapping, shader compilation info, async pipeline creation), and device loss
+are separate traced actions. A script method can run only after the content
+timeline created its target object, and a device-timeline action can run only
+after the backend object exists.
+
+The model does not describe descriptor validation, limits, shader compilation,
+or GPU execution; an `errored` outcome means the device timeline generated a
+validation error. Trace validation reports whether the content and graphics
+processes kept each constraint in the recorded run.
+
+`Init` is `EmptyInit \/ PrecreatedInit`. `Spec` and `LivenessSpec` start from
+`PrecreatedInit` (adapter, device and queue already present) so device
+operations are reachable immediately. The small configurations each target
+one concern and finish in seconds:
+
+- `WebGPU.cfg` runs `SafetySpec` over the reduced `SafetyNext` object
+  lifecycle action set with two free object ids after the adapter and queue and
+  `QueueBound = 3`; `WebGPULiveness.cfg` checks `PromisesSettle` over the
+  reduced `LivenessNext` action set including `LoseDevice` and
+  `DeviceLostResolved`.
+- `WebGPUEmpty.cfg` starts from `EmptyInit` with the reduced `DeviceInitNext`
+  action set, so `RequestAdapterCall`, `RequestDeviceCall`, and the device
+  creation continuations are model checked.
+- `WebGPUMapWorkDone.cfg` checks the ordering invariants over the reduced
+  `MapWorkDoneNext` action set (map/work-done calls, device steps, buffer map
+  state, completions, and unmap cancellation);
+  `WebGPUMapWorkDoneLiveness.cfg` checks `PromisesSettle` over the smaller
+  `MapWorkDoneLivenessNext` action set.
+- `WebGPUQueueJobs.cfg` checks empty submit and submit/write job progress over
+  the reduced `QueueJobsNext` action set with both successful and rejected
+  submits, so a second submit of an invalidated command buffer reaches the
+  error branch with `QueueBound = 2`.
+
+`./verification/verify-webgpu-base-specs.sh` runs all these base
+configurations, and `verify-specs.sh` invokes it after trace validation.
+
+#### WebGPU action preconditions and postconditions
+
+In `WebGPU.tla` an action's guard is its precondition and its primed
+assignments are its postcondition. A content-timeline action is enabled by
+conditions on script objects (or the head of `contentTimelineQueues` for a
+resolution action) and appends a device message; a device-timeline action
+consumes the head of `DeviceQueue(device)`; a queue-timeline completion removes
+a job from `QueueTimeline(queueId)`. The tables below map each guard and each
+state change to the spec step or condition it implements, and record the
+places where the model is not a literal transcription.
+
+Model-only bookkeeping: `QueueBound` caps every queue and stack for
+finiteness; `errored` and `outcome` arguments are the error/success results
+observed from code and wgpu, with `errored => device \notin lost`; the
+`accepted*` and `*Violations` sets record what the run did so the invariants
+can check it; `lostResolved` records the `device.lost` resolution separately
+because that promise is not one of the method calls in `calls`/`settles`.
+
+Content timeline actions:
+
+| Action | Precondition (guard) | Postcondition (primed state) | Non-direct mapping |
+|---|---|---|---|
+| `RequestAdapterCall` | fresh promise and adapter id (steps 1–2) | call record plus `requestAdapter` device message (steps 2–4) | step 1's current timeline is stored on the call record; the adapter id doubles as the device timeline id until a device exists |
+| `RequestDeviceCall` | adapter has a timeline; fresh promise and device id; adapter id on the call (steps 1–3) | call record plus `requestDevice` device message (step 4; return step 5 implicit) | `requiredFeatures`/`requiredLimits` rejection is not modeled; early rejection settles the promise without a device step |
+| `MapAsyncCall` | buffer unmapped with no pending map; device/buffer agreement; mode is read or write (steps 1–3) | call record, `scriptPendingMaps` entry (step 4), `mapAsync` device message (step 5; return step 6 implicit) | range-size defaulting and content-side argument checks happen before the trace event |
+| `MapAsyncRejectedCall` | buffer is mapped or has a pending map (step 2.1) | call record, `mapAsyncEarlyReject` device message (step 2.1), immediate settlement and `completedRequests` entry (step 2.2) | the early-reject device steps run in `MapAsyncEarlyReject`; the rejected error value is not represented |
+| `GetMappedRangeCall` | active mapping and no pending map (step 2 conditions) | increments the buffer's mapped-view count (step 6) | steps 2–5 validation, view allocation and detach key are not modeled; the count only lets `BufferUnmapCall` clear views |
+| `OnSubmittedWorkDoneCall` | fresh promise; device with a timeline (steps 1–2) | call record plus `workDone` device message (step 3) | return step 4 is implicit; the queue is derived from the device in `QueueOfDevice` |
+| `PipelineAsyncCall` (`CreateComputePipelineAsyncCall`, `CreateRenderPipelineAsyncCall`) | fresh promise and pipeline id; device with a timeline (content steps 1–2) | call record plus `createComputePipelineAsync`/`createRenderPipelineAsync` device message (step 3) | two methods share the action; descriptor, layout and shader validation are abstracted into `PipelineComplete`'s outcome |
+| `GetCompilationInfoCall` | fresh promise; shader module owned by device (content steps 1–2) | call record plus `compilationInfo` device message (step 3) | return step 4 is implicit; compilation completion is a pending device event |
+| `PopErrorScopeCall` | fresh promise; device with a timeline (content steps 1–2) | call record plus `popErrorScope` device message (step 3) | the check steps run in `PopErrorScope` |
+| `CreateObject` | fresh object id on the device; kind is a WebGPU interface kind; `mappedAtCreation` only for buffers (create a new WebGPU object steps 2–3; createBuffer content steps 4.2) | script object with device/timeline, write mapping when mapped at creation, plus `createObject` device message carrying the flag | generic over all object kinds; descriptors, labels and creation validation are not modeled; command buffers are created by `Finish` instead |
+| `ResolveObject` | head `resolveObject` matches a pending async pipeline call; object owned by device and not yet script-visible (listener step 1.1) | exposes the pipeline script object and settles the promise (step 1.1.1) | success path only; error outcomes settle through `Settle` |
+| `AdapterCreated` | head `createAdapter` matches `requestAdapter`; backend adapter exists | exposes the adapter and settles the promise (resolution step 1.1) | the null-adapter outcome (step 1.2) settles through `Settle` |
+| `DeviceCreated` | head `createDevice` matches `requestDevice`; backend device and queue exist | exposes device and queue, records the adapter link, settles the promise (content steps 1–5) | created outcome only; failed creation settles through `Settle` |
+| `BufferUnmapCall` | buffer script object with a timeline (content step 1 condition) | settles pending map (step 1.1), clears pending map/views/mapping (1.2, 3, 6), enqueues `unmap` device message when mapping or pending existed (step 7) | detach/view bytes (step 3/5) are not modeled; the model follows the code in issuing step 7 when mapping is null but a pending map was rejected, where the spec returns at step 2.1 |
+| `BufferDestroyCall` | buffer script object with a timeline | enqueues `destroyBuffer` device message (step 2) | spec step 1 calls `unmap()`; that runs as a separate `BufferUnmapCall`, and the device-side availability clearing is in `DestroyObject` |
+| `TextureDestroyCall`, `QuerySetDestroyCall` | texture/query set script object with a timeline | enqueues `destroyTexture`/`destroyQuerySet` device message (content step 1) | the child destroy steps run in `DestroyObject` |
+| `DeviceDestroyCall` | device script object with a timeline | enqueues `destroyDevice` device message (content step 2) | spec step 1 unmaps all buffers as separate `BufferUnmapCall` events and is not folded here |
+| `PushErrorScopeCall` | device script object with a timeline; filter is a GPUErrorFilter | enqueues `pushErrorScope` device message with the filter (content step 1) | stack operations run in `PushErrorScope` |
+| `QueueSubmitCall` | queue script object with a timeline; every listed command buffer is a script command buffer (content step 1) | enqueues `submit` device message with the command buffer ids | empty lists are allowed and produce no held submit job; validation and invalidation run in `Submit` |
+| `QueueWriteBufferCall` | queue and buffer script objects with a timeline (step 7 condition) | enqueues `writeBuffer` device message (step 7) | steps 1–6 (element type, size/offset checks, byte copy) run in content and throw before tracing |
+| `QueueWriteTextureCall` | queue and texture script objects with a timeline (step 4 condition) | enqueues `writeTexture` device message (step 4) | steps 1–3 (origin/extent shape validation and byte copy) run in content before tracing |
+| `Settle` | promise is called on this timeline, unsettled, has the given resolved/rejected outcome, and either the head `resolveRequest` message names it with that outcome or `completedRequests` already contains it | settles the promise; consumes the message or records completion; clears `scriptPendingMaps`; installs the active mapping on a resolved map result | no content-only map settlement: a pending map settles only from a completion message or the direct rejection in `BufferUnmapCall`/`MapAsyncRejectedCall`; no ordering guard, so `WorkDoneInCallOrder`/`EarlierMapsSettleBeforeWorkDone` check the resulting order |
+| `DeviceLostResolved` | head `deviceLost` matches the lost device and is unresolved (content steps 2.1) | consumes the message and records `lostResolved` | `device.lost` is not a call in `calls`/`settles`, so its resolution is tracked separately |
+| `UncapturedError` | head `uncapturedError` matches device, kind and the head of that device's pending error queue (content step 1) | consumes the message and pops the pending error (step 1.1) | the code fires every uncaptured error; the spec's optional throttling is not modeled beyond `QueueBound` |
+| `UsageScopeEntry`, `UsageScopeResult` | usage is an internal usage; scope has no recorded result yet | records a usage list entry or validation result (usage scope add steps 1–2; usage scope validation) | driven by graphics' wgpu validation calls, not by script-visible methods; `UsageScopesCompatible` checks the recorded results |
+
+Device timeline actions:
+
+| Action | Precondition (guard) | Postcondition (primed state) | Non-direct mapping |
+|---|---|---|---|
+| `RequestAdapterDevice` | head `requestAdapter` for the call and adapter; not already pending | dequeues the message and marks the request pending | step 1 `featureLevel` check, step 2 downgrade and step 3 adapter selection are folded into the asynchronous `AdapterReady` continuation |
+| `RequestDeviceDevice` | head `requestDevice` matches the call, adapter and device; adapter is a valid backend adapter; queue id fresh | dequeues the message and marks the request pending | step 1/2 feature and limit checks are abstracted into `DeviceReady`'s outcome; expired-adapter/lost-device branch is not modeled; step 3.5 consumption happens in `DeviceReady` |
+| `OnSubmittedWorkDoneDevice` | head `workDone`; backend device | dequeues; live device records a `workDone` wait at the queue's last appended job number, lost device enqueues a direct resolve message after the earlier-wait ordering guards | the wait point represents device step 1's event on completion of currently-enqueued operations; step 2's listener becomes the content message |
+| `GetCompilationInfoDevice` | head `compilationInfo` for the call and module; backend device | live device records a pending device event; lost device enqueues a direct resolve message (device steps 1–2) | shader-module creation completion is abstracted into the pending event resolved by `CompilationInfoComplete`; lost-device resolution follows the skipped-steps rule |
+| `UnmapDevice` | head `unmap`; buffer owned with buffer kind; either buffer unavailable (normal path) or not unavailable with no write update (pending-map cancel path) | removes the buffer's map wait (its cancelled callback is untraced); normal path dequeues, appends an `unmapWrite` queue job when a write update is present, removes buffer from `unavailable`; cancel path dequeues without touching unavailable or the queue (device steps 1–4) | step 1 validity is approximated by ownership/kind; step 2's assertion is the `unavailable` guard on the normal path; the cancel path follows content issuing device cancellation steps for a pending map whose validation failed, where the spec's unmap returns before device steps; the queue job represents step 3.1.1's write |
+| `Submit` | head `submit` whose command buffer list equals `message.args`; backend queue belongs to the device | validation bookkeeping (step 1), command buffer invalidation (step 2.1), lost-device invalidation; accepted non-empty submits append one `submit` job to the queue timeline | step 3's Queue timeline steps are modeled by `QueueSubmitSteps`; an empty list holds nothing; `errored` dispatches a validation error through `GenerateValidationErrorEffect` inline |
+| `QueueSubmitSteps` | backend device and queue not lost; queue head is a `submit` job | removes the head `submit` job, records its job number as executed, adds its command buffers to `ran` | traces the Queue-timeline steps at the assumed execution point right after `queue.submit` |
+| `QueueWriteBufferSteps` | backend device and queue not lost; queue head is a `writeBuffer` job for the buffer | removes the head `writeBuffer` job and records its job number as executed | traces the Queue-timeline steps at the assumed execution point right after `queue.write_buffer` |
+| `QueueWriteTextureSteps` | backend device and queue not lost; queue head is a `writeTexture` job for the texture | removes the head `writeTexture` job and records its job number as executed | traces the Queue-timeline steps at the assumed execution point right after `queue.write_texture` |
+| `QueueUnmapWriteSteps` | backend device and queue not lost; queue head is an `unmapWrite` job for the buffer | removes the head `unmapWrite` job and records its job number as executed | traces the Queue-timeline steps at the assumed execution point right after `buffer.unmap` writes the mapping back |
+| `WriteBuffer` | head `writeBuffer`; backend queue belongs to the device | validation bookkeeping (step 1); accepted write appends a `writeBuffer` job (step 2 / queue step 1) | `errored` dispatches a validation error inline; the queue job is consumed by `QueueWriteBufferSteps` |
+| `WriteTexture` | head `writeTexture`; backend queue belongs to the device | validation bookkeeping for taint and destroyed texture (step 3); accepted write appends a `writeTexture` job (step 4 / queue step 9) | `errored` dispatches a validation error inline; `validating texture buffer copy` is not modeled; only the object and taint conditions are; the queue job is consumed by `QueueWriteTextureSteps` |
+| `MapAsyncEarlyReject` | head `mapAsyncEarlyReject`; device live | dequeues and dispatches a validation error through `GenerateValidationErrorEffect` (early-reject device steps 1–2) | the early-reject device steps generate the error and return without changing backend object state |
+| `MapAsyncDevice` | head `mapAsync` for the call, device and buffer | validation bookkeeping for steps 2–3; step 4 sets the buffer unavailable; accepted map records a map wait whose allowed point range runs from the buffer's last-use job to the queue's last appended job; error/lost case dispatches the validation error inline and enqueues a rejection message | range-size defaulting runs in content; step 5's completion is `MapComplete` (live) or `MapCompleteOnLoss` (lost), or the wait is removed by `UnmapDevice` when the map is cancelled |
+| `PushErrorScope` | head `pushErrorScope`; device; stack below `QueueBound` | dequeues and pushes a new scope with the filter (device steps 1–3) | the stack bound is model finiteness, not spec |
+| `Create` | head `createObject` or async pipeline creation for the device/object/kind; backend device; object not already owned | records owner, kind, dependencies and invalidity bookkeeping; a successful mappedAtCreation buffer enters `unavailable` (createBuffer device step 1.1); synchronous errors dispatch a validation error inline; async pipelines add a pending event | merges the object-creation initialisation steps of every create method; async pipeline creation captures validation errors instead of dispatching them; descriptors, limits and shader compilation are abstracted into `errored` and dependency taint; asynchronous pipeline creation resolves in `PipelineComplete`; contagious invalidity is the dependency set |
+| `Finish` | head `createObject` with kind `commandBuffer`; backend device; object fresh | records owner, kind, dependencies and invalidity; adds the object to `commandBuffers` (device steps 1–5); `errored` dispatches a validation error inline | command recording/command-list contents are not modeled, only dependencies and invalidity; validation conditions are abstracted into `errored` |
+| `PopErrorScope` | head `popErrorScope`; result constrained by lost, empty stack, or an error in the popped scope | dequeues; enqueues a resolve/reject content message; pops the scope when not lost/empty (device steps 1–5) | lost resolves `null`; empty stack rejects `OperationError`; any item in the scope's error set may be selected, matching the spec's unspecified choice |
+| `DestroyObject` | head `destroyBuffer`/`destroyTexture`/`destroyQuerySet` matches the owned object's kind and it is not already destroyed | dequeues; adds to `destroyed`; removes from `unavailable` (the three destroy algorithms' device step 1) | one action covers the three destroy methods; buffer destroy's content `unmap()` is a separate `BufferUnmapCall` |
+| `LoseDevice` | backend device not lost; `destroyed` reason needs head `destroyDevice`; `unknown` reason is spontaneous | invalidates/loses the device (step 1); clears pending device events (step 3); queues `deviceLost` and pending compilation-info completion messages (step 2); leaves active waits for `MapCompleteOnLoss`/`WorkDoneCompleteOnLoss` | `unknown` models the backend device-lost event without a script call; `device.lost` is resolved by `DeviceLostResolved` |
+| `AdapterReady` | pending requestAdapter event; outcome is adapter or null | enqueues the resolution message; success records the backend adapter and state (remaining steps of requestAdapter) | asynchronous continuation of device step 3; not a Queue timeline step |
+| `DeviceReady` | pending requestDevice event; outcome created or operation-error | enqueues the resolution message; success records backend device/queue and consumes the adapter (requestDevice steps 3.4–3.5) | asynchronous continuation of device step 3.4; feature/limit validation outcomes are collapsed into `operation-error` |
+| `PipelineComplete` | pending compute/render pipeline event; object owned with matching kind | enqueues the pipeline resolution or error message (pipeline listener steps 1–3) | asynchronous continuation of pipeline creation; not a Queue timeline step |
+| `CompilationInfoComplete` | pending compilation-info event; device live | enqueues the resolved message and clears the pending event (device listener step 2) | asynchronous continuation of shader module creation; not a Queue timeline step |
+| `MapComplete` | map wait exists; device live; an allowed wait point has run; buffer unavailable and not destroyed; request may already be settled by `unmap()` | removes the wait; runs the live-device wait completion steps 1, 2 Otherwise, 2.2 and 2.3; step 2.4 enqueues the content map-success message unless the request is already settled/uncompleted; `mapped` records `lastUse` in `mapSuccesses` and leaves the buffer unavailable; `failed` restores the buffer to available and enqueues a rejection | standard live branch has only the map success steps; the `failed` outcome models the code's live map-callback failure path (rejecting through the content map failure steps and restoring available), and a cancelled map callback emits no trace because `UnmapDevice` removes its wait |
+| `MapCompleteOnLoss` | map wait exists; device lost; request may already be settled by `unmap()` | removes the wait; step 1 sets deviceLost true, step 2.1 enqueues the rejected content message when the request was not already settled | device step 5 completion step 2.1 on device loss; the content failure steps run in content |
+| `WorkDoneComplete` | work-done wait exists; device live; an allowed point has run; earlier `onSubmittedWorkDone` waits have ended and no earlier unsettled map wait is active; request unsettled | removes the wait and enqueues the resolved content message (device steps 1–2) | promise-ordering guards implement the `#promise-ordering` constraints before the content timeline settles the promise |
+| `WorkDoneCompleteOnLoss` | work-done wait exists; device lost; earlier `onSubmittedWorkDone` waits have ended and no earlier unsettled map wait is active | removes the wait; enqueues the resolved content message when the request was not already settled | device-loss completion of the wait with the same `#promise-ordering` guards |
+| `DispatchError` | backend device; live device; captured status matches the current error scope; uncaptured queue below `QueueBound` | records attribution violations; runs `DispatchErrorEffect` to append to the matching scope or queue an uncaptured-error message (device steps 1–2; content steps 1–1.1) | standalone trace entry for wgpu backend errors drained outside a modeled operation; validation errors generated by device actions run the helper inline; the spec's optional event throttling is only a bound |
+| `UsageScopeEntry`, `UsageScopeResult` | scope has no result yet; entry usage is internal | records usage entries or the validation outcome | records graphics-side usage scope validations, not a script method; `UsageScopesCompatible` checks the outcome against `CompatibleUsageList` |
+
+For the WebGPU object properties in `#webgpu-objects`, the model covers
+`[[device]]` ownership (`owners`, `scriptDevices`), the device-timeline
+`[[valid]]` flag (`invalid` and the invalidity invariants), content-timeline
+interface objects and their global (`scriptObjects`, `scriptTimelines`), and
+per-timeline queue access. Labels, descriptor attributes, descriptor and
+pipeline-layout validation, shader compilation, and queue-timeline execution
+state stay inside `wgpu` (or are carried as opaque data in content); the
+device-timeline queue models the order of the steps our graphics process runs
+around those `wgpu` calls, not `wgpu`'s internal object storage.
+
+| Invariant | Constraint |
+|---|---|
+| `WorkDoneInCallOrder` | `onSubmittedWorkDone` promises of one queue settle in call order |
+| `EarlierMapsSettleBeforeWorkDone` | a `mapAsync` promise settles before a later `onSubmittedWorkDone` promise of the same device |
+| `MapDependencies` | when a map completes as `mapped`, every job that used the buffer before the `mapAsync` call has run (`QueueExecuted` is at least the recorded last-use job number) |
+| `InvalidityContagious` | on a device that is not lost, creating from or using an invalid or foreign object in a submit, queue write, or `mapAsync` generates an error |
+| `ResourceStateCheckedAtSubmit` | on a device that is not lost, submitting a command buffer whose used buffer is unavailable or whose used texture or query set is destroyed generates an error |
+| `ResourceStateCheckedAtUse` | `writeBuffer`, `writeTexture`, and `mapAsync` require an available buffer, or a live texture, respectively |
+| `SubmitCommandBuffersUnique` | a submit listing the same command buffer twice generates an error |
+| `ErrorScopesFollowSpec` | an error is captured by the current matching scope, a pop returns an error from the popped scope or null, and an empty stack rejects with OperationError |
+| `LostDeviceGeneratesNoError` | no error is generated for a device that is lost |
+| `UsageScopesCompatible` | every recorded usage scope validation result agrees with the compatible usage list rules for its stored subresource usage lists |
+| `TypeOK` | buffer unavailable/destroyed states are disjoint, every tracked resource, command buffer and completed request belongs to a created object/call, every owned resource belongs to a backend device, and every script device/queue belongs to a created content device |
+| `InvalidStaysInvalid` | a run cannot treat an object invalidated earlier as valid: a successful `writeBuffer`, `writeTexture` or `mapAsync` removes that object from `invalid`, so accepting an invalid object violates the property |
+| `SettledOnce`, `AllPromisesSettled`, `AllUncapturedErrorsDelivered` | each traced promise settles exactly once, every promise settles, and every uncaptured error is delivered |
+
+`WebGPUTrace.cfg` also checks `MapAndWorkDoneCallsTraced`: the recorded run
+must contain a `mapAsync` call followed later by an `onSubmittedWorkDone` call
+on the same device, so `WorkDoneInCallOrder` and
+`EarlierMapsSettleBeforeWorkDone` are not vacuous. The validation and
+invalidity invariants (`InvalidityContagious`, `ResourceStateCheckedAtSubmit`,
+`ResourceStateCheckedAtUse`, `SubmitCommandBuffersUnique`,
+`ErrorScopesFollowSpec`, `LostDeviceGeneratesNoError` and
+`InvalidStaysInvalid`) are checked against the observed trace outcomes; the
+base `Next` does not force `errored` to satisfy them. Graphics drains pending
+wgpu errors before a traced call and attributes an error to the operation only
+when it was raised for that operation's device during the call.
+
+Content traces script calls and settlements (`MapAsyncCall`,
+`MapAsyncRejectedCall`, `GetMappedRangeCall`, `OnSubmittedWorkDoneCall`,
+`RequestAdapterCall`, `RequestDeviceCall`,
+`CreateComputePipelineAsyncCall`, `CreateRenderPipelineAsyncCall`,
+`GetCompilationInfoCall`, `PopErrorScopeCall`, `CreateObject`, `ResolveObject`,
+`AdapterCreated`, `DeviceCreated`, `BufferUnmapCall`, `BufferDestroyCall`,
+`TextureDestroyCall`, `QuerySetDestroyCall`, `DeviceDestroyCall`,
+`PushErrorScopeCall`, `QueueSubmitCall`, `QueueWriteBufferCall`,
+`QueueWriteTextureCall`, `Settle` with its resolved/rejected outcome,
+`UncapturedError` and `DeviceLostResolved`). `CreateObject` carries the
+`mappedAtCreation` flag before the timeline argument. Graphics traces
+device-timeline calls (`Create`,
+`Finish`, `Submit`, `WriteBuffer`, `WriteTexture`, `MapAsyncDevice`,
+`UnmapDevice`, `RequestAdapterDevice`, `RequestDeviceDevice`,
+`OnSubmittedWorkDoneDevice`, `GetCompilationInfoDevice`, `MapAsyncEarlyReject`,
+`DestroyObject`, `LoseDevice`, `DeviceLostResolved`,
+`PushErrorScope`, `PopErrorScope`, and `DispatchError` for wgpu backend
+errors drained outside a modeled operation), device-timeline
+asynchronous continuations
+(`AdapterReady`, `DeviceReady`, `PipelineComplete`, `CompilationInfoComplete`),
+queue-timeline steps (`QueueSubmitSteps`, `QueueWriteBufferSteps`,
+`QueueWriteTextureSteps`, `QueueUnmapWriteSteps`, emitted immediately after
+the wgpu call that enqueues the work as an assumed execution point),
+wait completions (`MapComplete`, `WorkDoneComplete`), loss
+completions (`MapCompleteOnLoss`, `WorkDoneCompleteOnLoss`), and resource
+usage scope validations (`UsageScopeEntry` and `UsageScopeResult`, emitted at
+compute dispatch, render pass end and render bundle finish). `Submit` traces
+the device timeline when graphics validates the command buffers;
+`QueueSubmitSteps` traces the Queue timeline right after `queue.submit` calls
+it for every command buffer of one script submit; `WriteBuffer`, `WriteTexture`,
+and the write-back unmap are followed by their own queue-step events the same
+way. Canvas presentation submits its own command buffer directly and its queue
+steps are not traced. A map callback for a map cancelled by `unmap()` or
+`destroy()` reports its failure to content but emits no trace event. Every
+WebGPU trace event carries the client's content timeline id as its last
+argument. The model comments map each action to the corresponding WebGPU
+algorithm steps, and each property quotes the spec prose or step it checks.
+
+`Finish` and `FinishRenderBundle` trace the objects named by the recorded
+operations as dependencies. Content-side promise rejections that return
+before reaching graphics are not traced, nor are graphics-side early
+rejections that reply without a backend completion event (an invalid
+`featureLevel`, a missing or consumed adapter, or a rejected `requestDevice`
+required feature or limit); the promise call and its settlement are still
+recorded. Encoder recording methods, `copyExternalImageToTexture`, canvas
+presentation, a dedicated worker page, and a submit that writes to a mapped
+buffer are not traced, so a validation error generated by a recording method
+appears as an `Error` event without a traced call that caused it. Resource
+usage scopes abstract texture subresources to the texture id and aspect, and
+the standalone copy-command self-race validation is not modeled.
+`ReleaseObjects` and `ReleaseClient` are not traced; the model keeps script
+and backend objects resident for the client lifetime. The trace page runs only
+in a window.
 
 ### Navigation scope
 
@@ -302,8 +598,14 @@ presents the top-level content frame advances the number. A cycle whose update
 stays outstanding past the user agent's timeout is a missed frame: the user
 agent stops waiting for it, drops the cycle and starts the next one
 (`MissedFrame`), so the abandoned cycle's late frames are dropped instead of
-composing. Frames are accounted for as presented (`GraphicsComputed`) or
-dropped (`FrameDropped`), which is what keeps the pipeline bounded.
+composing. A stored frame is accounted for once (`FrameStored`), then consumed
+by a composition (`GraphicsComputed`) or dropped instead of stored
+(`FrameDropped`), which is what keeps the pipeline bounded. `FrameStored` and
+`FrameDropped` carry the stored frame's own navigable id even though graphics
+composes a child frame in its root's compositor: a child's store or drop is a
+child render's outcome, not the top-level's. A child frame painted by its
+parent's update has no render of its own in the model, so its store or drop
+stutters when no child render is pending.
 
 The model keeps its state space finite with a cap (`CommandDepth`) on the
 updates content was sent and has not run, and a `Done` action that stutters
@@ -343,7 +645,7 @@ finish in time or have a dirty out-of-band layer: the deadline composition ends
 the wait and starts the next one, so an out-of-band-animated page keeps the
 pipeline alive while its content event loop is blocked and never misses.
 
-`FrameDropped` has no session coverage yet. A page whose worker-driven
+The session has no dedicated `FrameDropped` coverage. A page whose worker-driven
 offscreen canvas keeps arming cycles while the document blocks its event loop
 records drops, but its trace does not replay: content falls far enough behind
 that the model's counter abstraction stops matching. The counters are relative
@@ -460,6 +762,13 @@ system queue, and the version check that turns a changed or removed
 
 ### Spec file style
 
+- **Deadlock checking stays on.** Never set `CHECK_DEADLOCK FALSE`. A capped
+  model whose terminal state has no enabled action adds a `Done` stutter
+  action guarded by its completed condition (`trace_index > TraceLength`, or
+  `trace_index > Len(Trace)` for a trace consumer without a generated length)
+  and leaves TLC's deadlock check at its default. A state with no successor
+  then means the model or the code under validation is stuck, while the capped
+  terminal state is a valid successor.
 - The spec anchor URLs and `Step N:` comments in the `.tla` files are checked
   by the web-standards skill's `spec.mjs verify`: a quoted phrase is matched as
   a fragment of the rendered step, and a step comment that names another
@@ -483,10 +792,12 @@ system queue, and the version check that turns a changed or removed
   explores a temporal property over the entire reachable state graph, so
   attaching a liveness check to the full safety model (all actions and constant
   universes) makes TLC run for minutes over hundreds of thousands of states
-  even after shrinking the constants.  Keep the full `Next`/`Spec` and
-  invariants for safety, and define a `*Next`/`*Spec` (for example `LivenessNext` /
-  `LivenessSpec` in `IndexedDB.tla`) whose actions include only those required
-  to check the liveness property, with a separate liveness config.  Universes
+  even after shrinking the constants.  Keep the full `Next`/`Spec` definitions,
+  and give a liveness or safety config its own `*Next`/`*Spec` (for example
+  `LivenessNext`/`LivenessSpec` in `IndexedDB.tla`, or `SafetyNext`/`SafetySpec`
+  and `LivenessNext`/`LivenessSpec` in `WebGPU.tla`) whose actions include only
+  those required to check that config's properties, with a separate config.
+  Universes
   the property does not distinguish (one environment, storage key and database
   for a per-transaction liveness property) may be collapsed in the liveness
   config, and the state count must stay small enough to finish in seconds;
@@ -560,3 +871,9 @@ These hold for every action added to a trace model:
 - **A trace that overflows a model bound is the bound's problem if the code is
   right.** `TraceCommandDepth` is a replay bound, not a property of the
   pipeline: it has to exceed the deepest backlog the recorded pages reach.
+- **Trace a frame under its own navigable id.** Graphics composes child frames
+  in the root's compositor, but a child's frame is stored and dropped under the
+  child's navigable; logging both under the remapped root attributes a child
+  frame's outcome to the top-level's render count. A composition consumes only
+  stored frames, so a store or drop the model had not seen stays separate from
+  the parent's composition.

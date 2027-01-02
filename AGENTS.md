@@ -541,9 +541,8 @@ embedder finds them by default.
 Formal-web supports three testing interfaces. See `automation/README.md`
 for detailed documentation.
 
-Benchmarking and its CodSpeed workflows are documented in `webview/README.md`
-("Frame latency benchmark") and `tests/wpt_runner/README.md` ("CodSpeed
-benchmark").
+Benchmarking and its CodSpeed workflows are documented in
+`benches/README.md`.
 
 # Naming Conventions
 
@@ -621,6 +620,7 @@ fact rather than an inference from the test result.  Report both.
 - **Reading the spec is a gate, not a reference.** Before you write or change code, an anchor URL, a `// Step N:` comment or a `// Note:`, and before you review or correct any of those, read the algorithm itself with the skill (`lookup`, `refs --read`). Quoting step text, numbering steps, or asserting what a step requires from memory is a violation even when the conclusion turns out right — you cannot claim a step that you have not just read.
 - Consult the spec **iteratively** as you write code: read the algorithm first to understand the structure, implement the corresponding code, then re-read the spec and compare each step against what you wrote. The spec is the source of truth for both the algorithm logic and the documentation annotations (`// Step N:`, anchor URLs, `// Note:` for discrepancies) that code must carry. The end-of-task spec-mapping review (step 5 below) is the final checkpoint that every algorithm in the changeset is consistently implemented and properly annotated, using the skill's `verify` command on every changed file.
 - **Step numbering uses the spec's own path.** A step nested under another step is numbered with its full dotted path (`// Step 3.14:` for step 14 of the algorithm nested under step 3), and `spec.mjs verify` checks step comments against exactly that numbering. Code written against an older rendering of the algorithm keeps its old step numbers only if the spec still numbers the step that way — re-read the algorithm and renumber.
+- **Timeline-split algorithms name the block once, at the top.** A spec that splits an algorithm's steps into per-timeline blocks (WebGPU's Content, Device and Queue timeline steps) numbers each block from 1. The item's top doc comment states the block label the spec uses, next to the anchor URL (`/// Device timeline steps:`, `\* Content timeline steps:`), and the step comments in the body stay unqualified (`// Step N: …`, `\* Step N: …`). `spec.mjs verify` checks an unqualified comment against any block.
 - **A blocked skill is a task.** When the skill cannot answer a question the task needs — an anchor that `lookup` truncates, a step list the extraction misses, a step numbering that `verify` rejects — fix the skill (`SKILLS.md`, `.agents/skills/web-standards/`) as part of the task and record the fix there, rather than working around it from memory or falling back to fetching the spec by hand.
 - **Reference URLs vs canonical URLs.** In web standards, every definition (`#dfn-foo`) has corresponding reference links (`#ref-for-dfn-foo`, `#ref-for-dfn-foo①`, …) at each usage site. When documenting code that implements a specific algorithm step, prefer the *reference URL* over the canonical concept URL — your code implements "the thing as used in a particular algorithm", not the thing itself. Use the skill's `refs` command to find all reference URLs for a concept.
 - Treat `vendor/` and vendored WPT resources as read-only unless the task explicitly requires vendor changes.
@@ -880,10 +880,9 @@ At the end of each task, run the following steps **in order**:
    use macOS with the default fast-path features (V8, IOSurface/AVFoundation,
    CoreVideo display link, CPU readback only where the platform requires it);
    `.github/workflows/codspeed.yml` runs both benchmarks in one `Benchmarks`
-   job on Ubuntu through a single CodSpeed action invocation with
-   `mode: walltime,memory`, using Boa, GStreamer, CPU readback and software
-   Vulkan; walltime runs the frame and WPT benchmarks and memory runs the
-   frame benchmark.  Run Boa locally with
+   job on Ubuntu, each benchmark and mode in its own CodSpeed action
+   invocation (frame walltime, frame memory, WPT walltime), using Boa,
+   GStreamer, CPU readback and software Vulkan.  Run Boa locally with
    `--no-default-features --features boa,media` when checking that backend.
    `CODSPEED_ENV=1` makes local `cargo codspeed run` write the raw walltime
    results and synthetic metrics to the CodSpeed results directory instead of
@@ -895,8 +894,8 @@ At the end of each task, run the following steps **in order**:
 
      ```bash
      rustup run 1.95.0 cargo build --release --locked -p content -p graphics -p net
-     rustup run 1.95.0 cargo codspeed build --locked -m walltime -p webview --bench frame_latency
-     CODSPEED_ENV=1 rustup run 1.95.0 cargo codspeed run -m walltime -p webview --bench frame_latency
+     rustup run 1.95.0 cargo codspeed build --locked -m walltime -p benches --bench frame_latency
+     CODSPEED_ENV=1 rustup run 1.95.0 cargo codspeed run -m walltime -p benches --bench frame_latency
      ```
 
      Review Criterion's change against the previous local run, the printed
@@ -913,8 +912,8 @@ At the end of each task, run the following steps **in order**:
 
      ```bash
      rustup run 1.95.0 cargo build --release --locked -p content -p graphics -p net -p embedder -p wpt_runner
-     rustup run 1.95.0 cargo codspeed build --locked -m walltime -p wpt_runner --bench wpt_run
-     CODSPEED_ENV=1 rustup run 1.95.0 cargo codspeed run -m walltime -p wpt_runner --bench wpt_run
+     rustup run 1.95.0 cargo codspeed build --locked -m walltime -p benches --bench wpt_run
+     CODSPEED_ENV=1 rustup run 1.95.0 cargo codspeed run -m walltime -p benches --bench wpt_run
      ```
 
      The benchmark reports time per executed test, so adding tests to the

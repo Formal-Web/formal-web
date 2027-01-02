@@ -306,6 +306,15 @@ fn define_window_or_worker_global_scope_members(def: &mut InterfaceDefinition<Ty
         exposed: None,
     });
     def.add_operation(OperationDef {
+        id: "queueMicrotask",
+        length: 1,
+        method: queue_microtask_method,
+        static_: false,
+        unforgeable: false,
+        promise_type: false,
+        exposed: None,
+    });
+    def.add_operation(OperationDef {
         id: "requestAnimationFrame",
         length: 1,
         method: request_animation_frame_method,
@@ -376,6 +385,19 @@ fn clear_interval_method(
     let timer_id = ec.to_number(args.first().cloned().unwrap_or(undefined))?;
     let worker_global_scope = worker_global_scope_domain_from(this, ec)?;
     worker_global_scope.clear_interval(timer_id as u32, ec);
+    Ok(ec.value_undefined())
+}
+
+/// <https://html.spec.whatwg.org/#dom-queuemicrotask>
+fn queue_microtask_method(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let undefined = ec.value_undefined();
+    let callback = callback_function_value(args.first().unwrap_or(&undefined), ec)?;
+    let worker_global_scope = worker_global_scope_domain_from(this, ec)?;
+    worker_global_scope.queue_microtask(callback, ec)?;
     Ok(ec.value_undefined())
 }
 

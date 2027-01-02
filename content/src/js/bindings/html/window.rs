@@ -319,6 +319,15 @@ impl WebIdlInterface<Types> for Window {
             promise_type: false,
             exposed: None,
         });
+        def.add_operation(OperationDef {
+            id: "queueMicrotask",
+            length: 1,
+            method: queue_microtask_method,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            exposed: None,
+        });
     }
 }
 
@@ -333,6 +342,19 @@ fn window_domain_from(
     ec.with_object_any(&window_object)
         .and_then(|data| data.downcast_ref::<Window>().cloned())
         .ok_or_else(|| ec.new_type_error("receiver is not a Window"))
+}
+
+/// <https://html.spec.whatwg.org/#dom-queuemicrotask>
+fn queue_microtask_method(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<JsValue, Types> {
+    let undefined = ec.value_undefined();
+    let callback = callback_function_value(args.first().unwrap_or(&undefined), ec)?;
+    let window = window_domain_from(this, ec)?;
+    window.queue_microtask(callback, ec)?;
+    Ok(ec.value_undefined())
 }
 
 fn structured_clone_method(

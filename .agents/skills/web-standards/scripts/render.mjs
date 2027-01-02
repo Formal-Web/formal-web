@@ -90,6 +90,14 @@ export function renderAlgorithmSteps($, $orderedList, parentNumber, links) {
   return lines;
 }
 
+/** The display label for a WebGPU `data-timeline` attribute value. */
+export function timelineLabel(value) {
+  const timeline = (value || "").trim().toLowerCase();
+  if (timeline === "const") return "Timeline-agnostic";
+  if (timeline.endsWith(" timeline")) return `${timeline[0].toUpperCase()}${timeline.slice(1)}`;
+  return `${timeline[0].toUpperCase()}${timeline.slice(1)} timeline`;
+}
+
 /** Render a `div[data-algorithm]` or `ol.algorithm` container. */
 export function renderAlgorithmContainer($, $algorithm, links) {
   const algorithmTag = ($algorithm.prop("tagName") || "").toLowerCase();
@@ -100,15 +108,66 @@ export function renderAlgorithmContainer($, $algorithm, links) {
   let output = `Algorithm: ${algorithmName}`;
 
   if (algorithmTag === "div") {
-    // div[data-algorithm] — child <p> for header, child <ol> for steps
-    const $paragraph = $algorithm.children("p").first();
-    const $orderedList = $algorithm.children("ol").first();
-    const header = $paragraph.length ? $paragraph.text().trim() : "";
-    if (header) output += `\n${header}`;
-    if ($orderedList.length) {
-      const steps = renderAlgorithmSteps($, $orderedList, "", links);
-      if (steps.length) output += `\n${steps.join("\n")}`;
-    }
+    // div[data-algorithm] — direct <p> headers/prose, <ol> steps, <ul>
+    // condition bullets, and WebGPU <div data-timeline> step blocks, all
+    // rendered in document order.
+    const ownTimeline = $algorithm.attr("data-timeline");
+    const blockTags = new Set([
+      "p",
+      "ol",
+      "ul",
+      "div",
+      "dl",
+      "table",
+      "pre",
+      "blockquote",
+    ]);
+    let inlineText = "";
+    const flushInline = () => {
+      const text = inlineText.replace(/\s+/g, " ").trim();
+      if (text) output += `\n${text}`;
+      inlineText = "";
+    };
+    $algorithm.contents().each((_index, child) => {
+      if (child.type === "text") {
+        inlineText += $(child).text();
+        return;
+      }
+      const $child = $(child);
+      const tag = ($child.prop("tagName") || "").toLowerCase();
+      if (!blockTags.has(tag)) {
+        inlineText += $child.text();
+        return;
+      }
+      flushInline();
+      if (tag === "p") {
+        const text = $child.text().replace(/\s+/g, " ").trim();
+        if (text) output += `\n${text}`;
+      } else if (tag === "ol") {
+        mergeLinks(links, collectLinks($, $child));
+        if (ownTimeline) output += `\n${timelineLabel(ownTimeline)} steps:`;
+        const steps = renderAlgorithmSteps($, $child, "", links);
+        if (steps.length) output += `\n${steps.join("\n")}`;
+      } else if (tag === "ul") {
+        mergeLinks(links, collectLinks($, $child));
+        const bullets = $child
+          .children("li")
+          .map((_index, item) => `- ${$(item).text().replace(/\s+/g, " ").trim()}`)
+          .get();
+        if (bullets.length) output += `\n${bullets.join("\n")}`;
+      } else if (tag === "div" && $child.attr("data-timeline") !== undefined) {
+        const timeline = $child.attr("data-timeline");
+        const $blockLists = $child.children("ol");
+        if (!$blockLists.length) return;
+        mergeLinks(links, collectLinks($, $child));
+        output += `\n${timelineLabel(timeline)} steps:`;
+        $blockLists.each((_listIndex, list) => {
+          const steps = renderAlgorithmSteps($, $(list), "", links);
+          if (steps.length) output += `\n${steps.join("\n")}`;
+        });
+      }
+    });
+    flushInline();
   } else {
     // ol.algorithm — the list itself contains the steps
     const steps = renderAlgorithmSteps($, $algorithm, "", links);
@@ -141,17 +200,7 @@ export function walkSiblingContent($, startElement, links, stopAtLevel) {
     mergeLinks(links, collectLinks($, element));
 
     if (tag === "div" && element.attr("data-algorithm") !== undefined) {
-      // Render algorithm box with full recursive step numbering.
-      const algorithmName = element.attr("data-algorithm") || "(unnamed)";
-      const $paragraph = element.children("p").first();
-      const $orderedList = element.children("ol").first();
-      const header = $paragraph.length ? $paragraph.text().trim() : "";
-      let algorithmBlock = `\n── Algorithm: ${algorithmName} ──\n${header}`;
-      if ($orderedList.length) {
-        const steps = renderAlgorithmSteps($, $orderedList, "", links);
-        algorithmBlock += `\n${steps.join("\n")}`;
-      }
-      parts.push(algorithmBlock);
+      parts.push(`\n${renderAlgorithmContainer($, element, links)}`);
     } else {
       const text = element.text().trim();
       if (text) parts.push(text);

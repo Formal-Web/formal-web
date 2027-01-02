@@ -19,6 +19,7 @@ pub mod dom;
 pub mod encoding;
 #[cfg(test)]
 mod generic_js_test;
+pub mod hr_time;
 pub mod html;
 pub mod indexeddb;
 pub mod storage;
@@ -26,6 +27,7 @@ pub mod streams;
 pub mod ui_events;
 #[cfg(all(boa_backend, feature = "wasm"))]
 pub mod wasm;
+pub mod webgpu;
 pub mod webidl;
 
 use crate::dom::document::DocumentReadiness;
@@ -52,8 +54,11 @@ use crate::html::workers::dedicated_worker_agent::{
 };
 use crate::html::{
     EnvironmentSettingsObject, HTMLImageElement, HTMLVideoElement, JsHtmlParserProvider,
-    MessageEvent, PendingParserScript, SandboxingFlagSet, Window, execute_parser_scripts,
-    fire_a_page_transition_event, parse_html_into_document, process_iframe_attributes,
+    MessageEvent, PendingParserScript, SandboxingFlagSet, Window,
+    environment_settings_object::DynamicImportRequest,
+    execute_parser_scripts, fire_a_page_transition_event,
+    module_script::resolve_a_module_specifier,
+    parse_html_into_document, process_iframe_attributes,
     run_dom_post_connection_steps_for_document, run_dom_removing_steps_for_document,
     run_iframe_load_event_steps_for_traversable, run_iframe_post_connection_steps,
     run_iframe_removing_steps,
@@ -87,7 +92,7 @@ use blitz_traits::shell::{ClipboardError, ColorScheme, ShellProvider, Viewport};
 use data_url::DataUrl;
 use html5ever::local_name;
 use ipc_messages::filesystem::FileSystemRequest;
-use js_engine::{EcmascriptHost, ExecutionContext, JsTypes};
+use js_engine::{EcmascriptHost, ExecutionContext, JsEngine, JsTypes};
 
 use crate::fetch::{FetchContext, InternalFetchRequest, fetch};
 use ipc_messages::content::Command::{
@@ -116,6 +121,7 @@ use ipc_messages::media::{
 };
 use ipc_messages::network::Request as NetworkRequest;
 use ipc_messages::safe_passing_of_structured_data::PostMessageRequest;
+use ipc_messages::webgpu::{ClientId, ContentTimelineSteps, ObjectId, WebGpuReply};
 use log::{debug, error, info, warn};
 use std::{
     cell::{Cell, RefCell},
@@ -205,6 +211,11 @@ pub(crate) enum PendingNetworkHandler {
         document_id: DocumentId,
         script_id: u64,
     },
+    /// One node of a module script graph being fetched.
+    ModuleScript {
+        document_id: DocumentId,
+        url: String,
+    },
 }
 
 pub(crate) struct LocalContentState {
@@ -292,10 +303,71 @@ impl ShellProvider for ContentShellProvider {
 
 #[derive(Clone)]
 enum DeferredScriptState {
-    Inline { source: String },
-    ExternalPending { src: String },
-    ExternalReady { source: String },
-    ExternalFailed { src: String },
+    /// An inline classic script awaiting execution.
+    Inline {
+        /// The inline script source.
+        source: String,
+    },
+    /// A classic external script whose fetch is pending.
+    ExternalPending {
+        /// The script's source URL.
+        src: String,
+    },
+    /// A fetched classic external script awaiting execution.
+    ExternalReady {
+        /// The fetched script source.
+        source: String,
+    },
+    /// A classic external script whose fetch failed.
+    ExternalFailed {
+        /// The script's source URL.
+        src: String,
+    },
+    /// A module script whose graph is being fetched.
+    ModulePending {
+        /// The document module map key for the root module.
+        key: String,
+        /// The base URL of the root module.
+        base_url: String,
+        /// The inline root module source, when the module is inline.
+        source: Option<String>,
+    },
+    /// A module script whose graph compiled and is ready to execute.
+    ModuleReady {
+        /// The document module map key for the root module.
+        key: String,
+    },
+    /// A module script whose graph failed to load or compile.
+    ModuleFailed {
+        /// The document module map key for the root module.
+        key: String,
+    },
+}
+
+/// <https://html.spec.whatwg.org/#concept-document-module-map>
+struct ModuleRecord {
+    /// The base URL the module was fetched or compiled against.
+    base_url: String,
+    /// The module's record state in the document module map.
+    state: ModuleRecordState,
+}
+
+/// A dynamic `import()` waiting for its module graph to settle.
+struct PendingDynamicImport {
+    /// The id the engine assigned to the pending dynamic-import promise.
+    id: u64,
+    /// The document module map key the dynamic import requested.
+    key: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModuleRecordState {
+    /// The module script is being fetched.
+    Fetching,
+    /// The module script compiled successfully.
+    Compiled,
+    /// The module script fetch or compile failed.
+    Failed,
 }
 
 /// One entry of a document's list of scripts that will execute when the
@@ -305,6 +377,7 @@ struct DeferredScript {
     /// Identifies the script for its fetch and its load event delay holder,
     /// which outlive its place at the head of the list.
     script_id: u64,
+    /// The script's current fetch and execution state.
     state: DeferredScriptState,
     /// Whether the parser must execute this script before it passes the
     /// element: an inline script, or an external one without `defer` and
@@ -429,6 +502,14 @@ pub(crate) struct ContentDocument {
     deferred_scripts: Vec<DeferredScript>,
     /// <https://html.spec.whatwg.org/#set-of-scripts-that-will-execute-as-soon-as-possible>
     async_scripts: Vec<DeferredScript>,
+    /// <https://html.spec.whatwg.org/#concept-document-module-map>
+    module_map: HashMap<String, ModuleRecord>,
+    /// The number of outstanding module-graph fetches for this document.
+    pending_module_fetches: usize,
+    /// Whether module loading failed for this document.
+    module_load_failed: bool,
+    /// Dynamic imports waiting for this document's module graph to settle.
+    pending_dynamic_imports: Vec<PendingDynamicImport>,
     /// <https://html.spec.whatwg.org/#has-a-style-sheet-that-is-blocking-scripts>
     /// <https://html.spec.whatwg.org/#delay-the-load-event>
     /// Shared with the document's `DocumentProviders`, whose hooks add and
@@ -660,6 +741,10 @@ pub(crate) struct ContentProcess {
     /// `ContentBootstrap` and fixed for the life of the process. A fetch for
     /// one of them goes to the user agent instead of to net.
     embedder_schemes: Rc<HashSet<String>>,
+    /// Sender handed to each realm's GPU client to register with the backend.
+    webgpu_reply_sender: ipc::IpcSender<WebGpuReply>,
+    /// The window event loop's WebGPU reply channel receiver.
+    webgpu_reply_rx: crossbeam_channel::Receiver<ipc::IpcIncoming<WebGpuReply>>,
 }
 
 impl ContentProcess {
@@ -674,7 +759,10 @@ impl ContentProcess {
         content_command_sender: ipc::IpcSender<Command>,
         trace_sender: Option<TraceSender>,
         embedder_schemes: Vec<String>,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        let (webgpu_reply_sender, webgpu_reply_receiver) = ipc::channel::<WebGpuReply>()
+            .map_err(|error| format!("failed to create WebGPU reply channel: {error}"))?;
+        let webgpu_reply_rx = ipc::crossbeam_proxy(webgpu_reply_receiver);
         let clipboard_cache = new_clipboard_cache();
         // HR Time "estimated monotonic time of the Unix epoch": simultaneous
         // wall-clock and monotonic readings at process start, so epoch
@@ -687,7 +775,7 @@ impl ContentProcess {
             .unwrap_or(0.0);
         let (worker_event_sender, worker_event_receiver) = crossbeam_channel::unbounded();
         let workers = Vec::new();
-        Self {
+        Ok(Self {
             event_sender,
             event_loop_id,
             local_state: Rc::new(RefCell::new(LocalContentState {
@@ -730,7 +818,9 @@ impl ContentProcess {
             task_queue: TaskQueue::new(),
             pending_spins: PendingSpins::new(),
             embedder_schemes: Rc::new(embedder_schemes.into_iter().collect()),
-        }
+            webgpu_reply_sender,
+            webgpu_reply_rx,
+        })
     }
 
     /// Build the realm, its Window and the environment settings object as one
@@ -786,10 +876,12 @@ impl ContentProcess {
         let new_document_registry = Rc::clone(&self.new_document_registry);
         let content_command_sender = self.content_command_sender.clone();
         let indexed_db_next_id = Rc::clone(&self.indexed_db_next_id);
+        let webgpu_reply_sender = self.webgpu_reply_sender.clone();
         with_global_scope(
             &mut settings.realm_execution_context,
             |global_scope, _ec| {
                 global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_webgpu_reply_sender(webgpu_reply_sender);
                 global_scope.set_file_system_environment_id(EventLoopId::new());
                 global_scope.set_content_command_sender(content_command_sender.clone());
                 global_scope.set_indexed_db_next_id(indexed_db_next_id);
@@ -1041,7 +1133,8 @@ impl ContentProcess {
         let document_id = match &pending {
             PendingNetworkHandler::Asset { document_id, .. }
             | PendingNetworkHandler::Image { document_id, .. }
-            | PendingNetworkHandler::DeferredScript { document_id, .. } => Some(*document_id),
+            | PendingNetworkHandler::DeferredScript { document_id, .. }
+            | PendingNetworkHandler::ModuleScript { document_id, .. } => Some(*document_id),
         };
         let blob_url = document_id
             .and_then(|document_id| self.documents.get(&document_id))
@@ -1065,12 +1158,44 @@ impl ContentProcess {
         )
     }
 
-    fn deferred_script_state(script: PendingParserScript) -> DeferredScriptState {
+    fn deferred_script_state(
+        script: PendingParserScript,
+        script_id: u64,
+        document_base_url: &Url,
+    ) -> DeferredScriptState {
         match script {
-            PendingParserScript::Inline { source } => DeferredScriptState::Inline { source },
-            PendingParserScript::External { src, .. } => {
-                DeferredScriptState::ExternalPending { src }
-            }
+            PendingParserScript::Inline {
+                source,
+                is_module: false,
+            } => DeferredScriptState::Inline { source },
+            PendingParserScript::Inline {
+                source,
+                is_module: true,
+            } => DeferredScriptState::ModulePending {
+                key: format!("inline-module-{script_id}"),
+                base_url: document_base_url.as_str().to_owned(),
+                source: Some(source),
+            },
+            PendingParserScript::External {
+                src,
+                is_module: false,
+                ..
+            } => DeferredScriptState::ExternalPending { src },
+            PendingParserScript::External {
+                src,
+                is_module: true,
+                ..
+            } => match document_base_url.join(&src) {
+                Ok(url) => {
+                    let url = url.as_str().to_owned();
+                    DeferredScriptState::ModulePending {
+                        key: url.clone(),
+                        base_url: url,
+                        source: None,
+                    }
+                }
+                Err(_) => DeferredScriptState::ModuleFailed { key: src },
+            },
         }
     }
 
@@ -1136,13 +1261,24 @@ impl ContentProcess {
             match script {
                 DeferredScriptState::ExternalPending { src }
                 | DeferredScriptState::ExternalFailed { src } => src.clone(),
-                DeferredScriptState::Inline { .. } | DeferredScriptState::ExternalReady { .. } => {
-                    return;
-                }
+                DeferredScriptState::ModulePending { key, .. }
+                | DeferredScriptState::ModuleFailed { key } => key.clone(),
+                DeferredScriptState::Inline { .. }
+                | DeferredScriptState::ExternalReady { .. }
+                | DeferredScriptState::ModuleReady { .. } => return,
             }
         };
+        let is_module = matches!(
+            self.script_state(document_id, script_id),
+            Some(DeferredScriptState::ModulePending { .. })
+                | Some(DeferredScriptState::ModuleFailed { .. })
+        );
         if let Some(script) = self.deferred_script_state_mut(document_id, script_id) {
-            *script = DeferredScriptState::ExternalFailed { src: failed_src };
+            *script = if is_module {
+                DeferredScriptState::ModuleFailed { key: failed_src }
+            } else {
+                DeferredScriptState::ExternalFailed { src: failed_src }
+            };
         }
         if self.is_async_script(document_id, script_id) {
             self.run_unblocked_async_scripts(document_id);
@@ -1201,6 +1337,8 @@ impl ContentProcess {
                     script.state,
                     DeferredScriptState::ExternalReady { .. }
                         | DeferredScriptState::ExternalFailed { .. }
+                        | DeferredScriptState::ModuleReady { .. }
+                        | DeferredScriptState::ModuleFailed { .. }
                 )
             })
             .filter(|script| {
@@ -1226,10 +1364,16 @@ impl ContentProcess {
             DeferredScriptState::ExternalReady { source } => {
                 self.run_script_source(document_id, script_id, source);
             }
+            DeferredScriptState::ModuleReady { key } => {
+                self.run_module_script(document_id, script_id, key);
+            }
             // Note: The spec fires an event named `error` at the script element
             // whose fetch failed; the element's `error` event is not implemented.
-            DeferredScriptState::ExternalFailed { .. } => {}
-            DeferredScriptState::Inline { .. } | DeferredScriptState::ExternalPending { .. } => {}
+            DeferredScriptState::ExternalFailed { .. }
+            | DeferredScriptState::ModuleFailed { .. } => {}
+            DeferredScriptState::Inline { .. }
+            | DeferredScriptState::ExternalPending { .. }
+            | DeferredScriptState::ModulePending { .. } => {}
         }
         if let Some(content_document) = self.documents.get_mut(&document_id) {
             content_document
@@ -1292,6 +1436,455 @@ impl ContentProcess {
         Ok(())
     }
 
+    /// <https://html.spec.whatwg.org/#run-a-module-script>
+    fn run_module_script(&mut self, document_id: DocumentId, script_id: u64, key: &str) {
+        // To run a module script given script (a module script) and
+        // preventErrorReporting (a boolean) with default false:
+        // Note: the module script record is compiled and evaluated by the engine;
+        // error reporting and preventErrorReporting are not modeled.
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return;
+        };
+        if !content_document.settings.scripts_allowed() {
+            return;
+        }
+        let engine = &mut content_document.settings.realm_execution_context;
+        let realm = engine.current_realm();
+        if let Err(error) = JsEngine::evaluate_compiled_module(engine, key, &realm) {
+            let message = engine
+                .to_rust_string(error)
+                .unwrap_or_else(|_| String::from("unknown module evaluation error"));
+            error!("[module eval #{script_id}] content error: {message}");
+        }
+        if let Err(error) = content_document.settings.perform_a_microtask_checkpoint() {
+            error!("failed to run the module script's microtask checkpoint: {error}");
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/#fetch-a-module-script-tree>
+    // Note: this root also serves fetch an inline module script graph when the
+    // source is present; graph nodes use fetch a single module script.
+    fn start_module_script(
+        &mut self,
+        document_id: DocumentId,
+        script_id: u64,
+        key: String,
+        base_url: String,
+        source: Option<String>,
+    ) {
+        if let Some(content_document) = self.documents.get(&document_id) {
+            content_document
+                .load_state
+                .borrow_mut()
+                .delay_the_load_event(LoadEventDelayHolder::Script { script_id });
+        }
+        let Some(source) = source else {
+            let existing = self
+                .documents
+                .get(&document_id)
+                .and_then(|content_document| content_document.module_map.get(&key))
+                .map(|record| record.state);
+            match existing {
+                Some(ModuleRecordState::Compiled) => {
+                    self.maybe_complete_module_graph(document_id);
+                }
+                Some(ModuleRecordState::Failed) => {
+                    self.fail_module_graph(document_id, &key, false);
+                }
+                Some(ModuleRecordState::Fetching) => {}
+                None => {
+                    let Some(traversable_id) = self
+                        .documents
+                        .get(&document_id)
+                        .map(|content_document| content_document.traversable_id)
+                    else {
+                        return;
+                    };
+                    if let Some(content_document) = self.documents.get_mut(&document_id) {
+                        content_document.module_map.insert(
+                            key.clone(),
+                            ModuleRecord {
+                                base_url: base_url.clone(),
+                                state: ModuleRecordState::Fetching,
+                            },
+                        );
+                        content_document.pending_module_fetches += 1;
+                    }
+                    let request_url = match Url::parse(&key) {
+                        Ok(url) => url,
+                        Err(error) => {
+                            error!("module script URL could not be parsed: {key}: {error}");
+                            self.fail_module_graph(document_id, &key, true);
+                            return;
+                        }
+                    };
+                    let handler_id = DocumentFetchId::new();
+                    if let Err(error) = self.request_remote_fetch(
+                        handler_id,
+                        traversable_id,
+                        PendingNetworkHandler::ModuleScript {
+                            document_id,
+                            url: key.clone(),
+                        },
+                        Request::get(request_url),
+                    ) {
+                        error!("failed to start module fetch for `{key}`: {error}");
+                        self.fail_module_graph(document_id, &key, true);
+                    }
+                }
+            }
+            return;
+        };
+        let already_registered = self
+            .documents
+            .get(&document_id)
+            .is_some_and(|content_document| content_document.module_map.contains_key(&key));
+        if !already_registered && let Some(content_document) = self.documents.get_mut(&document_id)
+        {
+            content_document.module_map.insert(
+                key.clone(),
+                ModuleRecord {
+                    base_url: base_url.clone(),
+                    state: ModuleRecordState::Fetching,
+                },
+            );
+        }
+        if let Err(error) = self.compile_module_node(document_id, &key, &base_url, source) {
+            error!("[module fetch] content error: {error}");
+            self.fail_module_graph(document_id, &key, false);
+            return;
+        }
+        self.maybe_complete_module_graph(document_id);
+    }
+
+    /// <https://html.spec.whatwg.org/#fetch-a-single-module-script>
+    // Note: the response fetch is started by the caller; this compiles the
+    // fetched source and starts the fetches for its requested modules.
+    fn compile_module_node(
+        &mut self,
+        document_id: DocumentId,
+        key: &str,
+        base_url: &str,
+        source: String,
+    ) -> Result<(), String> {
+        let requests = {
+            let content_document = self
+                .documents
+                .get_mut(&document_id)
+                .ok_or_else(|| format!("unknown document id: {document_id}"))?;
+            if !content_document.settings.scripts_allowed() {
+                return Ok(());
+            }
+            let engine = &mut content_document.settings.realm_execution_context;
+            let realm = engine.current_realm();
+            match JsEngine::compile_module(engine, key, base_url, &source, &realm) {
+                Ok(requests) => requests,
+                Err(error) => {
+                    let message = engine
+                        .to_rust_string(error)
+                        .unwrap_or_else(|_| String::from("unknown module compile error"));
+                    return Err(format!("failed to compile module `{key}`: {message}"));
+                }
+            }
+        };
+        let mut child_fetches = Vec::new();
+        let mut resolve_error = None;
+        {
+            let content_document = self
+                .documents
+                .get_mut(&document_id)
+                .ok_or_else(|| format!("unknown document id: {document_id}"))?;
+            if let Some(record) = content_document.module_map.get_mut(key) {
+                record.state = ModuleRecordState::Compiled;
+            }
+            for specifier in requests {
+                let Some(url) = resolve_a_module_specifier(base_url, &specifier) else {
+                    resolve_error = Some(format!(
+                        "failed to resolve module specifier `{specifier}` from `{base_url}`"
+                    ));
+                    break;
+                };
+                if !content_document.module_map.contains_key(&url) {
+                    content_document.module_map.insert(
+                        url.clone(),
+                        ModuleRecord {
+                            base_url: url.clone(),
+                            state: ModuleRecordState::Fetching,
+                        },
+                    );
+                    content_document.pending_module_fetches += 1;
+                    child_fetches.push(url);
+                }
+            }
+        }
+        if let Some(error) = resolve_error {
+            return Err(error);
+        }
+        for url in child_fetches {
+            let Some(traversable_id) = self
+                .documents
+                .get(&document_id)
+                .map(|content_document| content_document.traversable_id)
+            else {
+                return Err(format!("unknown document id: {document_id}"));
+            };
+            let request_url = Url::parse(&url)
+                .map_err(|error| format!("module URL could not be parsed `{url}`: {error}"))?;
+            let handler_id = DocumentFetchId::new();
+            if let Err(error) = self.request_remote_fetch(
+                handler_id,
+                traversable_id,
+                PendingNetworkHandler::ModuleScript {
+                    document_id,
+                    url: url.clone(),
+                },
+                Request::get(request_url),
+            ) {
+                if let Some(content_document) = self.documents.get_mut(&document_id) {
+                    content_document.pending_module_fetches =
+                        content_document.pending_module_fetches.saturating_sub(1);
+                    content_document.module_load_failed = true;
+                }
+                return Err(format!("failed to start module fetch for `{url}`: {error}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn complete_module_fetch(&mut self, document_id: DocumentId, url: &str, body: Vec<u8>) {
+        let Some(base_url) = self
+            .documents
+            .get(&document_id)
+            .and_then(|content_document| content_document.module_map.get(url))
+            .map(|record| record.base_url.clone())
+        else {
+            return;
+        };
+        let failed = self
+            .documents
+            .get(&document_id)
+            .is_none_or(|content_document| content_document.module_load_failed);
+        if failed {
+            if let Some(content_document) = self.documents.get_mut(&document_id) {
+                content_document.pending_module_fetches =
+                    content_document.pending_module_fetches.saturating_sub(1);
+            }
+            return;
+        }
+        let source = String::from_utf8_lossy(&body).into_owned();
+        let result = self.compile_module_node(document_id, url, &base_url, source);
+        match result {
+            Ok(()) => {
+                if let Some(content_document) = self.documents.get_mut(&document_id) {
+                    content_document.pending_module_fetches =
+                        content_document.pending_module_fetches.saturating_sub(1);
+                }
+                self.maybe_complete_module_graph(document_id);
+            }
+            Err(error) => {
+                error!("[module fetch] content error: {error}");
+                self.fail_module_graph(document_id, url, true);
+            }
+        }
+    }
+
+    fn fail_module_graph(
+        &mut self,
+        document_id: DocumentId,
+        url: &str,
+        decrement_pending_fetch: bool,
+    ) {
+        let pending_dynamic_imports = {
+            let Some(content_document) = self.documents.get_mut(&document_id) else {
+                return;
+            };
+            if let Some(record) = content_document.module_map.get_mut(url) {
+                record.state = ModuleRecordState::Failed;
+            }
+            if decrement_pending_fetch {
+                content_document.pending_module_fetches =
+                    content_document.pending_module_fetches.saturating_sub(1);
+            }
+            content_document.module_load_failed = true;
+            std::mem::take(&mut content_document.pending_dynamic_imports)
+        };
+        for pending in pending_dynamic_imports {
+            self.reject_dynamic_import(document_id, pending.id, "module failed to load");
+        }
+        self.fail_pending_module_scripts(document_id);
+    }
+
+    fn fail_pending_module_scripts(&mut self, document_id: DocumentId) {
+        let mut script_ids = Vec::new();
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return;
+        };
+        for script in content_document.deferred_scripts.iter_mut() {
+            if let DeferredScriptState::ModulePending { key, .. } = &script.state {
+                script.state = DeferredScriptState::ModuleFailed { key: key.clone() };
+                script_ids.push(script.script_id);
+            }
+        }
+        for script in content_document.async_scripts.iter_mut() {
+            if let DeferredScriptState::ModulePending { key, .. } = &script.state {
+                script.state = DeferredScriptState::ModuleFailed { key: key.clone() };
+                script_ids.push(script.script_id);
+            }
+        }
+        for script_id in script_ids {
+            self.release_the_load_event(document_id, LoadEventDelayHolder::Script { script_id });
+        }
+        self.notify_spins(SpinEvent::ScriptReady { document_id });
+    }
+
+    fn maybe_complete_module_graph(&mut self, document_id: DocumentId) {
+        let (script_ids, dynamic_imports) = {
+            let Some(content_document) = self.documents.get_mut(&document_id) else {
+                return;
+            };
+            if content_document.pending_module_fetches != 0 || content_document.module_load_failed {
+                return;
+            }
+            let mut script_ids = Vec::new();
+            for script in content_document.deferred_scripts.iter_mut() {
+                if let DeferredScriptState::ModulePending { key, .. } = &script.state {
+                    script.state = DeferredScriptState::ModuleReady { key: key.clone() };
+                    script_ids.push(script.script_id);
+                }
+            }
+            for script in content_document.async_scripts.iter_mut() {
+                if let DeferredScriptState::ModulePending { key, .. } = &script.state {
+                    script.state = DeferredScriptState::ModuleReady { key: key.clone() };
+                    script_ids.push(script.script_id);
+                }
+            }
+            (
+                script_ids,
+                std::mem::take(&mut content_document.pending_dynamic_imports),
+            )
+        };
+        for script_id in script_ids {
+            self.release_the_load_event(document_id, LoadEventDelayHolder::Script { script_id });
+        }
+        for pending in dynamic_imports {
+            self.complete_dynamic_import(document_id, pending.id, &pending.key);
+        }
+        self.notify_spins(SpinEvent::ScriptReady { document_id });
+    }
+
+    fn drain_dynamic_import_requests(&mut self) {
+        let mut requests = Vec::new();
+        for (document_id, content_document) in self.documents.iter_mut() {
+            for request in content_document.settings.take_dynamic_import_requests() {
+                requests.push((*document_id, request));
+            }
+        }
+        for (document_id, request) in requests {
+            self.start_dynamic_import(document_id, request);
+        }
+    }
+
+    fn start_dynamic_import(&mut self, document_id: DocumentId, request: DynamicImportRequest) {
+        let Some(key) = resolve_a_module_specifier(&request.referrer_base_url, &request.specifier)
+        else {
+            self.reject_dynamic_import(
+                document_id,
+                request.id,
+                &format!(
+                    "Failed to resolve module specifier \"{}\"",
+                    request.specifier
+                ),
+            );
+            return;
+        };
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return;
+        };
+        if content_document.module_load_failed {
+            self.reject_dynamic_import(document_id, request.id, "module graph failed to load");
+            return;
+        }
+        let state = content_document
+            .module_map
+            .get(&key)
+            .map(|record| record.state);
+        content_document
+            .pending_dynamic_imports
+            .push(PendingDynamicImport {
+                id: request.id,
+                key: key.clone(),
+            });
+        match state {
+            Some(ModuleRecordState::Compiled) => {
+                self.maybe_complete_module_graph(document_id);
+            }
+            Some(ModuleRecordState::Failed) => {
+                self.fail_module_graph(document_id, &key, false);
+            }
+            Some(ModuleRecordState::Fetching) => {}
+            None => {
+                let traversable_id = content_document.traversable_id;
+                content_document.module_map.insert(
+                    key.clone(),
+                    ModuleRecord {
+                        base_url: key.clone(),
+                        state: ModuleRecordState::Fetching,
+                    },
+                );
+                content_document.pending_module_fetches += 1;
+                let request_url = match Url::parse(&key) {
+                    Ok(url) => url,
+                    Err(error) => {
+                        error!("dynamic import URL could not be parsed: {key}: {error}");
+                        self.fail_module_graph(document_id, &key, true);
+                        return;
+                    }
+                };
+                let handler_id = DocumentFetchId::new();
+                if let Err(error) = self.request_remote_fetch(
+                    handler_id,
+                    traversable_id,
+                    PendingNetworkHandler::ModuleScript {
+                        document_id,
+                        url: key.clone(),
+                    },
+                    Request::get(request_url),
+                ) {
+                    error!("failed to start dynamic module fetch for `{key}`: {error}");
+                    self.fail_module_graph(document_id, &key, true);
+                }
+            }
+        }
+    }
+
+    fn complete_dynamic_import(&mut self, document_id: DocumentId, id: u64, key: &str) {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return;
+        };
+        let engine = &mut content_document.settings.realm_execution_context;
+        let realm = engine.current_realm();
+        if let Err(error) = JsEngine::complete_dynamic_import(engine, id, key, &realm) {
+            let message = engine
+                .to_rust_string(error)
+                .unwrap_or_else(|_| String::from("unknown dynamic import error"));
+            error!("[dynamic import #{id}] error: {message}");
+        }
+    }
+
+    fn reject_dynamic_import(&mut self, document_id: DocumentId, id: u64, message: &str) {
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return;
+        };
+        let engine = &mut content_document.settings.realm_execution_context;
+        let realm = engine.current_realm();
+        if let Err(error) = JsEngine::reject_dynamic_import(engine, id, message, &realm) {
+            let display = engine
+                .to_rust_string(error)
+                .unwrap_or_else(|_| String::from("unknown dynamic import rejection error"));
+            error!("[dynamic import #{id}] rejection error: {display}");
+        }
+    }
+
     fn allocate_navigable_id(&self) -> Result<NavigableId, String> {
         Ok(NavigableId::new())
     }
@@ -1337,6 +1930,10 @@ impl ContentProcess {
                     page_showing: false,
                     deferred_scripts: Vec::new(),
                     async_scripts: Vec::new(),
+                    module_map: HashMap::new(),
+                    pending_module_fetches: 0,
+                    module_load_failed: false,
+                    pending_dynamic_imports: Vec::new(),
                     load_state: Rc::new(RefCell::new(DocumentLoadState::new())),
                     ready_for_post_load_tasks: false,
                     navigable_container_states: HashMap::new(),
@@ -1422,12 +2019,17 @@ impl ContentProcess {
             | DeferredScriptState::ExternalReady { source } => {
                 self.run_script_source(document_id, script_id, source);
             }
+            DeferredScriptState::ModuleReady { key } => {
+                self.run_module_script(document_id, script_id, key);
+            }
             // Note: The spec fires an event named `error` at the script element
             // whose fetch failed; the element's `error` event is not implemented.
-            DeferredScriptState::ExternalFailed { .. } => {}
+            DeferredScriptState::ExternalFailed { .. }
+            | DeferredScriptState::ModuleFailed { .. } => {}
             // Note: The spin only resumes once the head script is ready, so a
             // pending fetch is never executed.
-            DeferredScriptState::ExternalPending { .. } => {}
+            DeferredScriptState::ExternalPending { .. }
+            | DeferredScriptState::ModulePending { .. } => {}
         }
         // Step 1.3: Remove the first script element from document's list of scripts
         // that will execute when the document has finished parsing (i.e. shift out
@@ -1853,6 +2455,10 @@ impl ContentProcess {
                 page_showing: false,
                 deferred_scripts: Vec::new(),
                 async_scripts: Vec::new(),
+                module_map: HashMap::new(),
+                pending_module_fetches: 0,
+                module_load_failed: false,
+                pending_dynamic_imports: Vec::new(),
                 load_state: Rc::new(RefCell::new(DocumentLoadState::new())),
                 ready_for_post_load_tasks: false,
                 navigable_container_states: HashMap::new(),
@@ -2090,8 +2696,10 @@ impl ContentProcess {
             let new_document_registry = Rc::clone(&self.new_document_registry);
             let content_command_sender = self.content_command_sender.clone();
             let indexed_db_next_id = Rc::clone(&self.indexed_db_next_id);
+            let webgpu_reply_sender = self.webgpu_reply_sender.clone();
             with_global_scope(settings.ec(), |global_scope, _ec| {
                 global_scope.set_event_loop_id(self.event_loop_id);
+                global_scope.set_webgpu_reply_sender(webgpu_reply_sender);
                 global_scope.set_file_system_environment_id(EventLoopId::new());
                 global_scope.set_content_command_sender(content_command_sender);
                 global_scope.set_trace_sender(trace_sender);
@@ -2247,16 +2855,30 @@ impl ContentProcess {
         let (deferred_scripts, async_scripts) = if settings.scripts_allowed() {
             let mut deferred_scripts = Vec::new();
             let mut async_scripts = Vec::new();
+            let document_base_url = settings.creation_url.clone();
             for (index, parser_script) in parser_scripts.into_iter().enumerate() {
                 let (is_async, parser_blocking) = match &parser_script {
                     PendingParserScript::External {
-                        is_async, is_defer, ..
-                    } => (*is_async, !is_async && !is_defer),
-                    PendingParserScript::Inline { .. } => (false, true),
+                        is_async,
+                        is_defer,
+                        is_module,
+                        ..
+                    } => {
+                        if *is_module {
+                            (*is_async, false)
+                        } else {
+                            (*is_async, !is_async && !is_defer)
+                        }
+                    }
+                    PendingParserScript::Inline { is_module, .. } => (false, !is_module),
                 };
                 let script = DeferredScript {
                     script_id: index as u64,
-                    state: Self::deferred_script_state(parser_script),
+                    state: Self::deferred_script_state(
+                        parser_script,
+                        index as u64,
+                        &document_base_url,
+                    ),
                     parser_blocking,
                 };
                 if is_async {
@@ -2287,6 +2909,10 @@ impl ContentProcess {
                 page_showing: false,
                 deferred_scripts,
                 async_scripts,
+                module_map: HashMap::new(),
+                pending_module_fetches: 0,
+                module_load_failed: false,
+                pending_dynamic_imports: Vec::new(),
                 load_state: load_state_for_document,
                 ready_for_post_load_tasks: false,
                 navigable_container_states: HashMap::new(),
@@ -2340,7 +2966,10 @@ impl ContentProcess {
                         }
                         DeferredScriptState::Inline { .. }
                         | DeferredScriptState::ExternalReady { .. }
-                        | DeferredScriptState::ExternalFailed { .. } => None,
+                        | DeferredScriptState::ExternalFailed { .. }
+                        | DeferredScriptState::ModulePending { .. }
+                        | DeferredScriptState::ModuleReady { .. }
+                        | DeferredScriptState::ModuleFailed { .. } => None,
                     })
                     .collect::<Vec<_>>()
             })
@@ -2351,6 +2980,40 @@ impl ContentProcess {
                 error!("[deferred fetch] content error: {error}");
                 self.mark_deferred_script_failed(document_id, script_id);
             }
+        }
+
+        let module_starts = self
+            .documents
+            .get(&document_id)
+            .map(|content_document| {
+                content_document
+                    .deferred_scripts
+                    .iter()
+                    .chain(content_document.async_scripts.iter())
+                    .filter_map(|script| match &script.state {
+                        DeferredScriptState::ModulePending {
+                            key,
+                            base_url,
+                            source,
+                        } => Some((
+                            script.script_id,
+                            key.clone(),
+                            base_url.clone(),
+                            source.clone(),
+                        )),
+                        DeferredScriptState::Inline { .. }
+                        | DeferredScriptState::ExternalPending { .. }
+                        | DeferredScriptState::ExternalReady { .. }
+                        | DeferredScriptState::ExternalFailed { .. }
+                        | DeferredScriptState::ModuleReady { .. }
+                        | DeferredScriptState::ModuleFailed { .. } => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        for (script_id, key, base_url, source) in module_starts {
+            self.start_module_script(document_id, script_id, key, base_url, source);
         }
 
         self.report_document_title(traversable_id, top_level_traversable_id, document_id);
@@ -2541,6 +3204,16 @@ impl ContentProcess {
             // alive after the document is gone.
             if let Err(error) = Self::clear_document_event_listeners(&mut content_document) {
                 error!("failed to clear event listeners during document teardown: {error}");
+            }
+            if let Err(error) = crate::webgpu::release_client(content_document.settings.ec()) {
+                error!(
+                    "failed to release WebGPU client for destroyed document: {}",
+                    content_document
+                        .settings
+                        .ec()
+                        .to_rust_string(error)
+                        .unwrap_or_default()
+                );
             }
             if let Err(error) = with_global_scope(
                 content_document.settings.ec(),
@@ -2735,6 +3408,10 @@ impl ContentProcess {
                     ..
                 }
                 | PendingNetworkHandler::DeferredScript {
+                    document_id: pending_document_id,
+                    ..
+                }
+                | PendingNetworkHandler::ModuleScript {
                     document_id: pending_document_id,
                     ..
                 } => *pending_document_id != document_id,
@@ -3432,6 +4109,44 @@ impl ContentProcess {
                 document.settings.has_pending_animation_frame_callbacks();
         }
 
+        // Issue the WebGPU canvas presentations the render cycle will wait for
+        // and expire the current textures.
+        let mut presentations_by_document: HashMap<
+            DocumentId,
+            Vec<ipc_messages::content::PaintCanvasPresentation>,
+        > = HashMap::new();
+        {
+            let document_ids: Vec<DocumentId> = rendering_documents
+                .iter()
+                .map(|rendering_document| rendering_document.document_id)
+                .collect();
+            for document_id in document_ids {
+                let Some(document) = self.documents.get_mut(&document_id) else {
+                    continue;
+                };
+                let ec = document.settings.ec();
+                let taken = match crate::webgpu::canvas::take_presentations(ec) {
+                    Ok(taken) => taken,
+                    Err(error) => {
+                        error!(
+                            "failed to take WebGPU presentations: {}",
+                            ec.to_rust_string(error).unwrap_or_default()
+                        );
+                        continue;
+                    }
+                };
+                for (presentation_document_id, canvas_id, presentation) in taken {
+                    presentations_by_document
+                        .entry(presentation_document_id)
+                        .or_default()
+                        .push(ipc_messages::content::PaintCanvasPresentation {
+                            canvas_id,
+                            presentation,
+                        });
+                }
+            }
+        }
+
         // Step 3.16.2.1: "Recalculate styles and update layout for doc."
         // `resolve` advances style, layout, and resource-driven document updates.
         for rendering_document in &mut rendering_documents {
@@ -3647,7 +4362,11 @@ impl ContentProcess {
             // The render this note asked for has happened; a later change to the
             // document notes the user agent again.
             document.ui_state_update_noted.set(false);
-            paint_frames.push(frame);
+            let (mut paint_frame, shmem_data) = frame;
+            paint_frame.presentations = presentations_by_document
+                .remove(&document_id)
+                .unwrap_or_default();
+            paint_frames.push((paint_frame, shmem_data));
         }
 
         if self
@@ -4793,6 +5512,26 @@ impl ContentProcess {
                 self.note_ui_state_update(traversable_id);
                 Ok(())
             }
+            PendingNetworkHandler::ModuleScript { document_id, url } => {
+                if deferred_script_response_is_executable(&response) {
+                    self.complete_module_fetch(document_id, &url, response.body);
+                } else {
+                    warn!(
+                        "content module script rejected: url={} status={} content-type={}",
+                        response.final_url, response.status, response.content_type,
+                    );
+                    self.fail_module_graph(document_id, &url, true);
+                }
+                let Some(content_document) = self.documents.get(&document_id) else {
+                    error!(
+                        "[content] complete_document_fetch (module script): document {document_id} not found"
+                    );
+                    return Ok(());
+                };
+                let traversable_id = content_document.traversable_id;
+                self.note_ui_state_update(traversable_id);
+                Ok(())
+            }
         }
     }
 
@@ -4844,6 +5583,18 @@ impl ContentProcess {
                     "fail deferred-script fetch handler={} traversable={} document={} script_id={}",
                     handler_id, traversable_id, document_id, script_id,
                 ));
+                self.note_ui_state_update(traversable_id);
+                Ok(())
+            }
+            PendingNetworkHandler::ModuleScript { document_id, url } => {
+                self.fail_module_graph(document_id, &url, true);
+                let Some(content_document) = self.documents.get(&document_id) else {
+                    error!(
+                        "[content] fail_document_fetch (module script): document {document_id} not found"
+                    );
+                    return Ok(());
+                };
+                let traversable_id = content_document.traversable_id;
                 self.note_ui_state_update(traversable_id);
                 Ok(())
             }
@@ -5422,6 +6173,11 @@ impl ContentProcess {
             Task::RunFileReader { document_id, task } => {
                 self.run_file_reader_task(document_id, task)
             }
+            Task::RunWebGpuContentTimeline {
+                client,
+                device,
+                steps,
+            } => self.run_webgpu_content_timeline_task(client, device, steps),
         };
 
         #[cfg(all(boa_backend, feature = "wasm"))]
@@ -5432,6 +6188,7 @@ impl ContentProcess {
             self.drain_wasm_results();
         }
         steps?;
+        self.drain_dynamic_import_requests();
 
         // Run the iframe DOM mutation steps the task's DOM work recorded.
         self.drain_dom_hook_steps();
@@ -5445,7 +6202,125 @@ impl ContentProcess {
         // Note: Not implemented, as for step 2.5.
         // Step 2.8: "Perform a microtask checkpoint."
         self.perform_microtask_checkpoint()?;
+        self.drain_dynamic_import_requests();
+        self.drain_webgpu_after_task();
         Ok(())
+    }
+
+    fn run_webgpu_content_timeline_task(
+        &mut self,
+        client: ClientId,
+        device: Option<ObjectId>,
+        steps: ContentTimelineSteps,
+    ) -> Result<(), String> {
+        let Some(document_id) = self.webgpu_document(client, device) else {
+            return Ok(());
+        };
+        let Some(content_document) = self.documents.get_mut(&document_id) else {
+            return Ok(());
+        };
+        let traversable_id = content_document.traversable_id;
+        let ec = content_document.settings.ec();
+        let result = crate::webgpu::run_content_timeline_steps(ec, steps).map_err(|error| {
+            format!(
+                "WebGPU content timeline steps failed: {}",
+                ec.to_rust_string(error).unwrap_or_default()
+            )
+        });
+        // The steps resolve a WebGPU promise or fire a device event, so the
+        // script that follows can change the document and request animation
+        // frames outside any UA-driven command. Note a UI state update so the
+        // UA schedules the render.
+        self.note_ui_state_update(traversable_id);
+        result
+    }
+
+    fn queue_webgpu_reply(&mut self, reply: WebGpuReply) -> Result<(), String> {
+        match reply {
+            WebGpuReply::GlobalTaskForDevice {
+                client,
+                device,
+                steps,
+            } => {
+                let Some(document_id) = self.webgpu_document(client, Some(device)) else {
+                    return Ok(());
+                };
+                let Some(content_document) = self.documents.get_mut(&document_id) else {
+                    return Ok(());
+                };
+                let ec = content_document.settings.ec();
+                crate::webgpu::queue_a_global_task_for_gpudevice(ec, device, steps).map_err(
+                    |error| {
+                        format!(
+                            "failed to queue WebGPU global task for device {}: {}",
+                            device.0,
+                            ec.to_rust_string(error).unwrap_or_default()
+                        )
+                    },
+                )
+            }
+            WebGpuReply::ContentTimeline { client, steps } => {
+                let Some(document_id) = self.webgpu_document(client, None) else {
+                    return Ok(());
+                };
+                let Some(content_document) = self.documents.get_mut(&document_id) else {
+                    return Ok(());
+                };
+                let ec = content_document.settings.ec();
+                crate::webgpu::queue_content_timeline_steps(ec, client, steps).map_err(|error| {
+                    format!(
+                        "failed to queue WebGPU content timeline steps: {}",
+                        ec.to_rust_string(error).unwrap_or_default()
+                    )
+                })
+            }
+        }
+    }
+
+    fn webgpu_document(
+        &mut self,
+        client: ClientId,
+        device: Option<ObjectId>,
+    ) -> Option<DocumentId> {
+        let document_ids: Vec<DocumentId> = self.documents.keys().copied().collect();
+        for document_id in document_ids {
+            let Some(content_document) = self.documents.get_mut(&document_id) else {
+                continue;
+            };
+            let ec = content_document.settings.ec();
+            let matches = with_global_scope(ec, |global_scope, ec| {
+                Ok(global_scope.webgpu_client_id() == Some(client)
+                    && match device {
+                        Some(device) => global_scope.webgpu_device(device, ec).is_some(),
+                        None => true,
+                    })
+            });
+            match matches {
+                Ok(true) => return Some(document_id),
+                Ok(false) => {}
+                Err(error) => error!(
+                    "failed to inspect WebGPU client on document {document_id:?}: {}",
+                    ec.to_rust_string(error).unwrap_or_default()
+                ),
+            }
+        }
+        None
+    }
+
+    fn drain_webgpu_after_task(&mut self) {
+        let document_ids: Vec<DocumentId> = self.documents.keys().copied().collect();
+        for document_id in document_ids {
+            let Some(content_document) = self.documents.get_mut(&document_id) else {
+                continue;
+            };
+            let ec = content_document.settings.ec();
+            if let Err(error) = crate::webgpu::drain_collected(ec) {
+                error!(
+                    "WebGPU collected object drain failed: {}",
+                    ec.to_rust_string(error).unwrap_or_default()
+                );
+            }
+        }
     }
 
     fn run_indexed_db_task(
@@ -6272,19 +7147,17 @@ pub fn run_content_process_with_server(
         }
     };
 
-    let mut process = {
-        ContentProcess::new(
-            event_sender.clone(),
-            wasm_signal_sender,
-            event_loop_id,
-            network_process_token,
-            network_extension_sender,
-            graphics_sender,
-            content_command_sender,
-            trace_sender,
-            embedder_schemes,
-        )
-    };
+    let mut process = ContentProcess::new(
+        event_sender.clone(),
+        wasm_signal_sender,
+        event_loop_id,
+        network_process_token,
+        network_extension_sender,
+        graphics_sender,
+        content_command_sender,
+        trace_sender,
+        embedder_schemes,
+    )?;
 
     run_content_message_loop(&cmd_rx, &wasm_rx, &mut process)
 }
@@ -6374,6 +7247,7 @@ fn run_content_message_loop(
                 // realm.  Worker-owned (nested) workers report to their owner
                 // worker agent's own inbox instead.
                 let worker_event_arm = select.recv(&process.worker_event_receiver);
+                let webgpu_reply_arm = select.recv(&process.webgpu_reply_rx);
 
                 let operation = select.select();
                 let arm = operation.index();
@@ -6417,6 +7291,15 @@ fn run_content_message_loop(
                         Ok(event) => {
                             if let Err(error) = process.handle_worker_event(event) {
                                 error!("worker event error: {error}");
+                            }
+                        }
+                        Err(_) => return Ok(()),
+                    }
+                } else if arm == webgpu_reply_arm {
+                    match operation.recv(&process.webgpu_reply_rx) {
+                        Ok(incoming) => {
+                            if let Err(error) = process.queue_webgpu_reply(incoming.payload) {
+                                error!("WebGPU reply error: {error}");
                             }
                         }
                         Err(_) => return Ok(()),
